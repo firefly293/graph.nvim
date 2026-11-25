@@ -1,0 +1,51 @@
+--- `:checkhealth graph` diagnostics for graph.nvim.
+
+local binary = require("graph.binary")
+local config = require("graph.config")
+local providers = require("graph.providers")
+
+local M = {}
+
+--- Runs Neovim health checks for `graph.nvim`.
+function M.check()
+    vim.health.start("graph.nvim")
+
+    if vim.fn.has("nvim-0.10") == 1 then
+        local ver = vim.version()
+        vim.health.ok(
+            string.format("Neovim %d.%d.%d", ver.major, ver.minor, ver.patch)
+        )
+    else
+        vim.health.error("Neovim >= 0.10.0 is required")
+    end
+
+    local cfg = config.get()
+    local bin_path, bin_err = binary.find(cfg)
+    if bin_path then
+        local ver = binary.version(bin_path) or "unknown version"
+        vim.health.ok(string.format("graph-engine: %s (%s)", bin_path, ver))
+    else
+        vim.health.error(
+            bin_err or "graph-engine binary not found",
+            { "Run :GraphBuild or cargo build --release" }
+        )
+    end
+
+    if vim.fn.executable("cargo") == 1 then
+        vim.health.ok("cargo available on $PATH")
+    else
+        vim.health.warn("cargo not found (needed only for :GraphBuild)")
+    end
+
+    if vim.fn.executable("git") == 1 then
+        vim.health.ok("git available (fast .gitignore-aware scanning enabled)")
+    else
+        vim.health.info("git not found; using built-in vim.uv file walker")
+    end
+
+    vim.health.info(
+        "Registered providers: " .. table.concat(providers.list(), ", ")
+    )
+end
+
+return M

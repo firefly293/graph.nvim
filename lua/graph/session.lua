@@ -1,0 +1,515 @@
+--- Terminal process lifecycle and bidirectional NDJSON IPC session manager.
+
+local binary = require("graph.binary")
+local config_mod = require("graph.config")
+local providers = require("graph.providers")
+local theme_mod = require("graph.theme")
+local window_mod = require("graph.window")
+
+local M = {}
+
+local uv = vim.uv or vim.loop
+
+---@class GraphSession
+---@field id integer Monotonic session counter.
+---@field cfg GraphConfig Effective session configuration.
+---@field provider GraphProvider|nil Active data provider (`nil` in demo mode).
+---@field root string|nil Workspace root path.
+---@field win_handle GraphWindowHandle Terminal window handle.
+---@field job_id integer|nil Neovim terminal job ID.
+---@field keep_open boolean Whether node activation keeps the graph open.
+---@field demo boolean Whether running in `--demo` mode.
+---@field paths table<string, string> Temporary IPC file paths.
+---@field events_offset integer Byte offset read in `events.ndjson`.
+---@field events_pending string Partial NDJSON line buffer.
+---@field fs_watcher userdata|nil `uv_fs_event_t` watching `events.ndjson`.
+---@field poll_timer userdata|nil Fallback `uv_timer_t` polling events.
+---@field save_timer userdata|nil Debounce timer for `BufWritePost` rescans.
+---@field augroup integer|nil Autocmd group ID for live hooks.
+---@field stopped boolean Guard preventing double cleanup.
+
+---@type GraphSession|nil
+local active_session = nil
+local session_seq = 0
+
+--- Writes `text` to `path` via `vim.uv`.
+---@param path string
+---@param text string
+local function write_text(path, text)
+    local fd = assert(uv.fs_open(path, "w", 420), "failed to open " .. path)
+    uv.fs_write(fd, text, 0)
+    uv.fs_close(fd)
+end
+
+--- Appends a single line to `path` via `vim.uv`.
+---@param path string
+---@param line string
+local function append_line(path, line)
+    local fd = uv.fs_open(path, "a", 420)
+    if not fd then
+        return
+    end
+    uv.fs_write(fd, line .. "\n", -1)
+    uv.fs_close(fd)
+end
+
+--- Stops and closes a `vim.uv` handle safely.
+---@param handle userdata|nil
+local function close_uv(handle)
+    if not handle then
+        return
+    end
+    pcall(function()
+        if not handle:is_closing() then
+            handle:stop()
+            handle:close()
+        end
+    end)
+end
+
+--- Converts a path to relative ID within `session.root`, or `nil` if outside.
+---@param session GraphSession
+---@param abs_path string|nil
+---@return string|nil
+local function to_rel_id(session, abs_path)
+    if not session.root or not abs_path or abs_path == "" then
+        return nil
+    end
+    if session.provider and session.provider.to_relative then
+        return session.provider.to_relative(session.root, abs_path)
+    end
+    local clean_root = session.root:gsub("\\", "/"):gsub("/+$", "")
+    local clean_path = abs_path:gsub("\\", "/")
+    local prefix = clean_root .. "/"
+    if clean_path:sub(1, #prefix) == prefix then
+        return clean_path:sub(#prefix + 1)
+    end
+    return nil
+end
+
+--- Builds the engine config payload for `--config`, preventing double borders
+--- when Neovim draws its own floating window border.
+---@param cfg GraphConfig
+---@param has_nvim_border boolean
+---@return table
+local function build_engine_config(cfg, has_nvim_border)
+    local engine_cfg = vim.deepcopy(cfg.engine or {})
+    engine_cfg.theme = theme_mod.resolve(cfg)
+    engine_cfg.ui = engine_cfg.ui or {}
+    if has_nvim_border and engine_cfg.ui.show_border == nil then
+        engine_cfg.ui.show_border = false
+    end
+    return engine_cfg
+end
+
+--- Tears down `session`, releasing watchers, timers, autocmds, and temp files.
+---@param session GraphSession|nil
+local function cleanup_session(session)
+    if not session or session.stopped then
+        return
+    end
+    session.stopped = true
+
+    if active_session and active_session.id == session.id then
+        active_session = nil
+    end
+
+    close_uv(session.fs_watcher)
+    close_uv(session.poll_timer)
+    close_uv(session.save_timer)
+    session.fs_watcher = nil
+    session.poll_timer = nil
+    session.save_timer = nil
+
+    if session.augroup then
+        pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
+        session.augroup = nil
+    end
+
+    if session.job_id and session.job_id > 0 then
+        pcall(vim.fn.jobstop, session.job_id)
+    end
+
+    window_mod.close(session.win_handle)
+
+    for _, path in pairs(session.paths) do
+        pcall(uv.fs_unlink, path)
+    end
+end
+
+--- Dispatches a single decoded `EngineEvent` from `events.ndjson`.
+---@param session GraphSession
+---@param ev table
+local function handle_engine_event(session, ev)
+    if session.stopped or type(ev) ~= "table" then
+        return
+    end
+    if ev.event == "node_action" then
+        local path = ev.metadata and ev.metadata.path or ev.id
+        local action = ev.action or "open"
+        local origin = session.win_handle.origin_win
+        if not session.keep_open and action ~= "select" then
+            cleanup_session(session)
+        end
+        if type(path) == "string" and path ~= "" then
+            window_mod.open_file(origin, path, action)
+        end
+    elseif ev.event == "quit" then
+        cleanup_session(session)
+    end
+end
+
+--- Reads newly appended NDJSON lines from `session.paths.events`.
+---@param session GraphSession
+local function drain_events(session)
+    if session.stopped then
+        return
+    end
+    local path = session.paths.events
+    local stat = uv.fs_stat(path)
+    if not stat then
+        return
+    end
+    if stat.size < session.events_offset then
+        session.events_offset = 0
+        session.events_pending = ""
+    end
+    if stat.size <= session.events_offset then
+        return
+    end
+
+    local fd = uv.fs_open(path, "r", 420)
+    if not fd then
+        return
+    end
+    local chunk = uv.fs_read(
+        fd,
+        stat.size - session.events_offset,
+        session.events_offset
+    )
+    uv.fs_close(fd)
+    if type(chunk) ~= "string" or chunk == "" then
+        return
+    end
+
+    session.events_offset = session.events_offset + #chunk
+    session.events_pending = session.events_pending .. chunk
+
+    while true do
+        local nl = session.events_pending:find("\n", 1, true)
+        if not nl then
+            break
+        end
+        local line = vim.trim(session.events_pending:sub(1, nl - 1))
+        session.events_pending = session.events_pending:sub(nl + 1)
+        if line ~= "" then
+            local ok, ev = pcall(vim.json.decode, line)
+            if ok and type(ev) == "table" then
+                handle_engine_event(session, ev)
+            end
+        end
+    end
+end
+
+--- Starts watching `events.ndjson` for outbound engine events.
+---@param session GraphSession
+local function start_event_watcher(session)
+    local watcher = uv.new_fs_event()
+    if watcher then
+        local ok = pcall(function()
+            watcher:start(session.paths.events, {}, function(err)
+                if not err then
+                    vim.schedule(function()
+                        drain_events(session)
+                    end)
+                end
+            end)
+        end)
+        if ok then
+            session.fs_watcher = watcher
+        else
+            close_uv(watcher)
+        end
+    end
+
+    local timer = uv.new_timer()
+    if timer then
+        timer:start(50, 50, vim.schedule_wrap(function()
+            drain_events(session)
+        end))
+        session.poll_timer = timer
+    end
+end
+
+--- Sends an `EngineCommand` table to the active session's command stream.
+---@param cmd_tbl table
+---@return boolean
+function M.send(cmd_tbl)
+    local session = active_session
+    if not session or session.stopped or not session.paths.commands then
+        return false
+    end
+    local ok, encoded = pcall(vim.json.encode, cmd_tbl)
+    if not ok or type(encoded) ~= "string" then
+        return false
+    end
+    append_line(session.paths.commands, encoded)
+    return true
+end
+
+--- Re-scans the workspace using the active provider and pushes `replace_graph`.
+---@return boolean
+function M.refresh()
+    local session = active_session
+    if
+        not session
+        or session.stopped
+        or session.demo
+        or not session.provider
+    then
+        return false
+    end
+    local active_path = vim.api.nvim_buf_get_name(0)
+    if
+        session.win_handle
+        and vim.api.nvim_get_current_buf() == session.win_handle.buf
+    then
+        active_path = nil
+    end
+    local graph_data = session.provider.scan({
+        root = session.root,
+        active_path = active_path,
+        config = session.cfg,
+    })
+    return M.send({
+        cmd = "replace_graph",
+        nodes = graph_data.nodes or {},
+        edges = graph_data.edges or {},
+        initial_focus = graph_data.initial_focus,
+        fit = false,
+    })
+end
+
+--- Attaches Neovim autocmds for live buffer focus, save rescans, and theme
+--- syncing to `session`.
+---@param session GraphSession
+local function attach_live_autocmds(session)
+    local group = vim.api.nvim_create_augroup(
+        "GraphNvimLive_" .. session.id,
+        { clear = true }
+    )
+    session.augroup = group
+
+    if session.cfg.live.follow_buffer and not session.demo then
+        vim.api.nvim_create_autocmd("BufEnter", {
+            group = group,
+            callback = function(args)
+                if session.stopped then
+                    return
+                end
+                if
+                    args.buf == session.win_handle.buf
+                    or vim.bo[args.buf].buftype ~= ""
+                then
+                    return
+                end
+                local name = vim.api.nvim_buf_get_name(args.buf)
+                local rel = to_rel_id(session, name)
+                if rel then
+                    M.send({
+                        cmd = "set_active",
+                        id = rel,
+                        center = session.cfg.live.center_on_buf_enter,
+                    })
+                end
+            end,
+        })
+    end
+
+    if session.cfg.live.rescan_on_save and not session.demo then
+        vim.api.nvim_create_autocmd("BufWritePost", {
+            group = group,
+            callback = function(args)
+                if session.stopped or args.buf == session.win_handle.buf then
+                    return
+                end
+                local name = vim.api.nvim_buf_get_name(args.buf)
+                if not to_rel_id(session, name) then
+                    return
+                end
+                close_uv(session.save_timer)
+                local timer = uv.new_timer()
+                if not timer then
+                    return
+                end
+                session.save_timer = timer
+                local delay = math.max(50, session.cfg.live.debounce_ms or 250)
+                timer:start(delay, 0, vim.schedule_wrap(function()
+                    close_uv(session.save_timer)
+                    session.save_timer = nil
+                    M.refresh()
+                end))
+            end,
+        })
+    end
+
+    if session.cfg.live.sync_colorscheme then
+        vim.api.nvim_create_autocmd("ColorScheme", {
+            group = group,
+            callback = function()
+                if session.stopped then
+                    return
+                end
+                M.send({
+                    cmd = "update_config",
+                    config = { theme = theme_mod.resolve(session.cfg) },
+                })
+            end,
+        })
+    end
+end
+
+--- Starts a new `graph-engine` terminal session, replacing any existing one.
+---@param opts? table
+---@return GraphSession|nil
+function M.start(opts)
+    opts = opts or {}
+    if active_session then
+        M.stop()
+    end
+
+    local cfg = config_mod.merge(opts.config)
+    local bin_path, bin_err = binary.find(cfg)
+    if not bin_path then
+        vim.notify("graph.nvim: " .. bin_err, vim.log.levels.ERROR)
+        return nil
+    end
+
+    local demo = opts.demo == true
+    local mode = opts.mode or cfg.window.mode or "float"
+    local keep_open = opts.keep_open
+    if keep_open == nil then
+        keep_open = mode ~= "float"
+    end
+    local use_live = (cfg.live and cfg.live.enabled) and keep_open
+
+    local active_path = vim.api.nvim_buf_get_name(0)
+    local provider, root, graph_input
+    if not demo then
+        local prov_name = opts.provider or cfg.provider
+        local provisional = providers.resolve(prov_name, nil)
+        root = opts.root
+            or (provisional.find_root and provisional.find_root(active_path))
+            or vim.fn.getcwd()
+        provider = providers.resolve(prov_name, root)
+        graph_input = provider.scan({
+            root = root,
+            active_path = active_path,
+            config = cfg,
+        })
+    end
+
+    local win_handle = window_mod.open(cfg.window, mode)
+    local base_tmp = vim.fn.tempname()
+    local paths = {
+        config = base_tmp .. ".cfg.json",
+        events = base_tmp .. ".events.ndjson",
+    }
+    write_text(paths.events, "")
+
+    local engine_cfg = build_engine_config(cfg, win_handle.has_nvim_border)
+    write_text(paths.config, vim.json.encode(engine_cfg))
+
+    local cmd = {
+        bin_path,
+        "--config",
+        paths.config,
+        "--output",
+        paths.events,
+    }
+    if demo then
+        table.insert(cmd, "--demo")
+    else
+        paths.input = base_tmp .. ".input.json"
+        write_text(paths.input, vim.json.encode(graph_input))
+        table.insert(cmd, "--input")
+        table.insert(cmd, paths.input)
+    end
+
+    if keep_open then
+        table.insert(cmd, "--keep-open")
+    end
+    if use_live then
+        paths.commands = base_tmp .. ".cmd.ndjson"
+        write_text(paths.commands, "")
+        table.insert(cmd, "--commands")
+        table.insert(cmd, paths.commands)
+    end
+
+    session_seq = session_seq + 1
+    ---@type GraphSession
+    local session = {
+        id = session_seq,
+        cfg = cfg,
+        provider = provider,
+        root = root,
+        win_handle = win_handle,
+        job_id = nil,
+        keep_open = keep_open,
+        demo = demo,
+        paths = paths,
+        events_offset = 0,
+        events_pending = "",
+        fs_watcher = nil,
+        poll_timer = nil,
+        save_timer = nil,
+        augroup = nil,
+        stopped = false,
+    }
+    active_session = session
+
+    local job_id = vim.fn.jobstart(cmd, {
+        term = true,
+        on_exit = function()
+            vim.schedule(function()
+                drain_events(session)
+                cleanup_session(session)
+            end)
+        end,
+    })
+
+    if not job_id or job_id <= 0 then
+        cleanup_session(session)
+        vim.notify(
+            "graph.nvim: failed to start graph-engine terminal",
+            vim.log.levels.ERROR
+        )
+        return nil
+    end
+
+    session.job_id = job_id
+    start_event_watcher(session)
+    if use_live then
+        attach_live_autocmds(session)
+    end
+
+    if vim.api.nvim_win_is_valid(win_handle.win) then
+        vim.api.nvim_set_current_win(win_handle.win)
+        pcall(vim.cmd, "startinsert")
+    end
+
+    return session
+end
+
+--- Returns `true` if a graph session is currently open.
+---@return boolean
+function M.is_open()
+    return active_session ~= nil and not active_session.stopped
+end
+
+--- Stops and cleans up the active graph session, if any.
+function M.stop()
+    cleanup_session(active_session)
+end
+
+return M

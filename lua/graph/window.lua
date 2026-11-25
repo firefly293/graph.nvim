@@ -1,0 +1,168 @@
+--- Window creation, sizing, cleanup, and file-opening helpers for graph.nvim.
+
+local M = {}
+
+---@class GraphWindowHandle
+---@field buf integer Scratch terminal buffer handle.
+---@field win integer Window handle displaying `buf`.
+---@field origin_win integer Editor window active before opening the graph.
+---@field mode string Window layout mode ("float"|"vsplit"|"split"|"tab").
+---@field has_nvim_border boolean True when Neovim renders a float border.
+
+--- Resolves a fractional (`<= 1`) or absolute (`> 1`) dimension in cells.
+---@param value number|nil
+---@param total integer
+---@param min_val integer
+---@return integer
+local function resolve_dim(value, total, min_val)
+    local raw = value or 0.85
+    local size = raw <= 1 and math.floor(total * raw) or math.floor(raw)
+    return math.max(min_val, math.min(total, size))
+end
+
+--- Returns `true` if `win` is valid and not a floating window.
+---@param win integer|nil
+---@return boolean
+local function is_normal_win(win)
+    if not win or not vim.api.nvim_win_is_valid(win) then
+        return false
+    end
+    local cfg = vim.api.nvim_win_get_config(win)
+    return (cfg.relative or "") == ""
+end
+
+--- Finds an editable non-floating window, preferring `preferred`.
+---@param preferred integer|nil
+---@return integer|nil
+local function find_target_win(preferred)
+    if is_normal_win(preferred) then
+        return preferred
+    end
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if is_normal_win(win) then
+            return win
+        end
+    end
+    return nil
+end
+
+--- Opens a scratch buffer in the configured window layout (`float`, `vsplit`,
+--- `split`, or `tab`).
+---@param win_cfg GraphWindowConfig
+---@param mode_override? string
+---@return GraphWindowHandle
+function M.open(win_cfg, mode_override)
+    local origin_win = vim.api.nvim_get_current_win()
+    local mode = mode_override or win_cfg.mode or "float"
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "wipe"
+
+    local win
+    local has_nvim_border = false
+
+    if mode == "vsplit" then
+        local vcfg = win_cfg.vsplit or {}
+        local cmd = vcfg.side == "left" and "topleft vsplit"
+            or "botright vsplit"
+        vim.cmd(cmd)
+        win = vim.api.nvim_get_current_win()
+        vim.api.nvim_win_set_buf(win, buf)
+        local w = resolve_dim(vcfg.width or 0.38, vim.o.columns, 24)
+        pcall(vim.api.nvim_win_set_width, win, w)
+        vim.wo[win].winfixwidth = true
+    elseif mode == "split" then
+        local scfg = win_cfg.split or {}
+        local cmd = scfg.side == "top" and "topleft split" or "botright split"
+        vim.cmd(cmd)
+        win = vim.api.nvim_get_current_win()
+        vim.api.nvim_win_set_buf(win, buf)
+        local h = resolve_dim(scfg.height or 0.40, vim.o.lines, 10)
+        pcall(vim.api.nvim_win_set_height, win, h)
+        vim.wo[win].winfixheight = true
+    elseif mode == "tab" then
+        vim.cmd("tabnew")
+        win = vim.api.nvim_get_current_win()
+        vim.api.nvim_win_set_buf(win, buf)
+    else
+        mode = "float"
+        local fcfg = win_cfg.float or {}
+        local total_w = math.max(20, vim.o.columns)
+        local total_h = math.max(8, vim.o.lines - vim.o.cmdheight - 1)
+        local w = resolve_dim(fcfg.width or 0.85, total_w, 20)
+        local h = resolve_dim(fcfg.height or 0.85, total_h, 8)
+        local row = math.max(0, math.floor((total_h - h) / 2))
+        local col = math.max(0, math.floor((total_w - w) / 2))
+        local border = fcfg.border or "none"
+        has_nvim_border = border ~= "none" and border ~= ""
+
+        win = vim.api.nvim_open_win(buf, true, {
+            relative = "editor",
+            width = w,
+            height = h,
+            row = row,
+            col = col,
+            style = "minimal",
+            border = border,
+        })
+    end
+
+    if vim.api.nvim_win_is_valid(win) then
+        vim.wo[win].number = false
+        vim.wo[win].relativenumber = false
+        vim.wo[win].signcolumn = "no"
+        vim.wo[win].foldcolumn = "0"
+    end
+
+    return {
+        buf = buf,
+        win = win,
+        origin_win = origin_win,
+        mode = mode,
+        has_nvim_border = has_nvim_border,
+    }
+end
+
+--- Closes the graph window and deletes its scratch terminal buffer if valid.
+---@param handle GraphWindowHandle|nil
+function M.close(handle)
+    if not handle then
+        return
+    end
+    if handle.win and vim.api.nvim_win_is_valid(handle.win) then
+        pcall(vim.api.nvim_win_close, handle.win, true)
+    end
+    if handle.buf and vim.api.nvim_buf_is_valid(handle.buf) then
+        pcall(vim.api.nvim_buf_delete, handle.buf, { force = true })
+    end
+end
+
+--- Opens `file_path` in `origin_win` using `action` (`open`, `vsplit`,
+--- `split`, `tab`, or `select`).
+---@param origin_win integer|nil
+---@param file_path string
+---@param action string
+function M.open_file(origin_win, file_path, action)
+    if action == "select" or type(file_path) ~= "string" or file_path == "" then
+        return
+    end
+
+    local target = find_target_win(origin_win)
+    if target then
+        vim.api.nvim_set_current_win(target)
+    else
+        vim.cmd("enew")
+    end
+
+    local escaped = vim.fn.fnameescape(file_path)
+    if action == "vsplit" then
+        vim.cmd("vsplit " .. escaped)
+    elseif action == "split" then
+        vim.cmd("split " .. escaped)
+    elseif action == "tab" then
+        vim.cmd("tabedit " .. escaped)
+    else
+        vim.cmd("edit " .. escaped)
+    end
+end
+
+return M

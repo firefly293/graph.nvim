@@ -1,0 +1,87 @@
+--- Public Lua API for graph.nvim.
+
+local binary = require("graph.binary")
+local config = require("graph.config")
+local providers = require("graph.providers")
+local session = require("graph.session")
+
+local M = {}
+
+--- Configures graph.nvim with user options.
+---@param opts? table
+---@return GraphConfig
+function M.setup(opts)
+    return config.setup(opts)
+end
+
+--- Opens the graph viewer using the configured or overridden options.
+---@param opts? table
+---@return GraphSession|nil
+function M.open(opts)
+    return session.start(opts)
+end
+
+--- Toggles the graph viewer open or closed.
+---@param opts? table
+function M.toggle(opts)
+    if session.is_open() then
+        session.stop()
+    else
+        session.start(opts)
+    end
+end
+
+--- Closes any active graph viewer session.
+function M.close()
+    session.stop()
+end
+
+--- Opens a persistent, live-updating vertical split graph sidebar.
+---@param opts? table
+---@return GraphSession|nil
+function M.sidebar(opts)
+    local merged = vim.tbl_deep_extend("force", {
+        mode = "vsplit",
+        keep_open = true,
+    }, opts or {})
+    return session.start(merged)
+end
+
+--- Opens the built-in multi-cluster demo graph in a floating window.
+---@param opts? table
+---@return GraphSession|nil
+function M.demo(opts)
+    local merged = vim.tbl_deep_extend("force", {
+        demo = true,
+        mode = "float",
+    }, opts or {})
+    return session.start(merged)
+end
+
+--- Forces an immediate live project re-scan on the active session.
+---@return boolean
+function M.refresh()
+    return session.refresh()
+end
+
+--- Sends a raw `EngineCommand` table to the active live session.
+---@param cmd_tbl table
+---@return boolean
+function M.send(cmd_tbl)
+    return session.send(cmd_tbl)
+end
+
+--- Builds `graph-engine` in release mode via Cargo.
+---@param opts? table
+function M.build(opts)
+    binary.build(opts)
+end
+
+--- Registers a custom graph provider (e.g. Obsidian vault or LSP call graph).
+---@param name string
+---@param provider GraphProvider
+function M.register_provider(name, provider)
+    providers.register(name, provider)
+end
+
+return M
