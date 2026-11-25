@@ -26,8 +26,8 @@ function M.plugin_root()
         source = source:sub(2)
     end
     local abs = vim.fn.fnamemodify(source, ":p")
-    -- `lua/graph/binary.lua` sits three levels below the repo root.
-    return vim.fn.fnamemodify(abs, ":h:h:h:h")
+    -- `lua/graph/binary.lua` sits three directory hops below the repo root.
+    return vim.fn.fnamemodify(abs, ":h:h:h")
 end
 
 --- Locates the `graph-engine` executable using configured, local, and `$PATH`
