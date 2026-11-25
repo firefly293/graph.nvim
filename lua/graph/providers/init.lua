@@ -1,0 +1,84 @@
+--- Extensible provider registry for converting data sources into GraphInput.
+---
+--- Providers produce tables matching the `graph-engine` JSON input schema:
+--- `{ nodes = {...}, edges = {...}, initial_focus = ... }`.
+
+local M = {}
+
+---@class GraphProvider
+---@field name string Unique provider identifier.
+---@field detect? fun(root: string): boolean Optional auto-detection predicate.
+---@field find_root? fun(start_path: string|nil): string Optional root resolver.
+---@field scan fun(ctx: table): table Produces a GraphInput table.
+
+---@type table<string, GraphProvider>
+local registry = {}
+
+--- Registers a graph provider by name.
+---@param name string
+---@param provider GraphProvider
+function M.register(name, provider)
+    assert(
+        type(name) == "string" and name ~= "",
+        "graph.nvim: provider name must be a non-empty string"
+    )
+    assert(
+        type(provider) == "table" and type(provider.scan) == "function",
+        "graph.nvim: provider must expose a scan(ctx) function"
+    )
+    registry[name] = provider
+end
+
+--- Looks up a registered provider by `name`.
+---@param name string
+---@return GraphProvider|nil
+function M.get(name)
+    return registry[name]
+end
+
+--- Returns sorted names of all registered providers.
+---@return string[]
+function M.list()
+    local names = {}
+    for name in pairs(registry) do
+        table.insert(names, name)
+    end
+    table.sort(names)
+    return names
+end
+
+--- Resolves a provider by explicit `preferred` name, `detect(root)`, or the
+--- default `"project"` provider.
+---@param preferred? string
+---@param root? string
+---@return GraphProvider
+function M.resolve(preferred, root)
+    if preferred and preferred ~= "" then
+        local found = registry[preferred]
+        if found then
+            return found
+        end
+        error("graph.nvim: unknown provider '" .. preferred .. "'")
+    end
+
+    if root then
+        for _, name in ipairs(M.list()) do
+            if name ~= "project" then
+                local prov = registry[name]
+                if prov.detect and prov.detect(root) then
+                    return prov
+                end
+            end
+        end
+    end
+
+    return assert(
+        registry["project"],
+        "graph.nvim: default 'project' provider is missing"
+    )
+end
+
+-- Register built-in providers.
+M.register("project", require("graph.providers.project"))
+
+return M
