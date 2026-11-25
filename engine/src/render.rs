@@ -1,0 +1,838 @@
+//! Terminal canvas and chrome renderer using Ratatui.
+//!
+//! Renders an optional hairline Neovim-style frame with embedded metadata,
+//! four canvas layers (dot grid, edges, styled nodes/halos, and labels), and a
+//! centered help overlay.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Circle, Line as Segment, Points};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, InputMode};
+use crate::data::{BorderStyle, LabelMode, LabelPosition, NodeStyle};
+use crate::search::search_nodes;
+use crate::theme::mix;
+
+/// Default header keybinding hint string used in borderless mode.
+const DEFAULT_HEADER_HINTS: &str =
+    "  / search · g grid · L labels · ? help · q quit";
+
+/// Maximum grid points drawn per frame to keep zoomed-out rendering fast.
+const MAX_GRID_POINTS: i64 = 1200;
+
+/// Maximum concentric rings drawn when filling a solid Braille node orb.
+const MAX_FILL_RINGS: usize = 8;
+
+/// Computed layout regions for borderless or framed rendering.
+enum FrameMode {
+    /// Outer hairline border wrapping the canvas with embedded border titles.
+    Framed {
+        /// Full area occupied by the outer border block.
+        outer: Rect,
+        /// Inner canvas area inside the border.
+        canvas: Rect,
+        /// Border line style (`Rounded` or `Plain`).
+        border_type: BorderType,
+    },
+    /// Borderless layout with optional 1-row top header and bottom footer bars.
+    Flat {
+        /// Optional 1-row top header bar.
+        header: Option<Rect>,
+        /// Main graph canvas area.
+        canvas: Rect,
+        /// Optional 1-row bottom footer bar.
+        footer: Option<Rect>,
+    },
+}
+
+/// Computes framing geometry while guaranteeing at least 1 row for the canvas.
+fn compute_layout(app: &App, area: Rect) -> Option<FrameMode> {
+    let use_border = app.ui.show_border
+        && app.ui.border_style != BorderStyle::None
+        && area.width >= 6
+        && area.height >= 4;
+
+    if use_border {
+        let border_type = match app.ui.border_style {
+            BorderStyle::Plain => BorderType::Plain,
+            BorderStyle::Rounded | BorderStyle::None => BorderType::Rounded,
+        };
+        let canvas = Rect::new(
+            area.x + 1,
+            area.y + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+        return Some(FrameMode::Framed {
+            outer: area,
+            canvas,
+            border_type,
+        });
+    }
+
+    let has_header = app.ui.show_header && area.height >= 2;
+    let header_rows = u16::from(has_header);
+    let has_footer =
+        app.ui.show_footer && area.height.saturating_sub(header_rows) >= 2;
+    let footer_rows = u16::from(has_footer);
+    let canvas_height = area.height.saturating_sub(header_rows + footer_rows);
+
+    if area.width < 4 || canvas_height == 0 {
+        return None;
+    }
+
+    let header = has_header.then(|| Rect::new(area.x, area.y, area.width, 1));
+    let canvas =
+        Rect::new(area.x, area.y + header_rows, area.width, canvas_height);
+    let footer = has_footer.then(|| {
+        Rect::new(area.x, area.y + header_rows + canvas_height, area.width, 1)
+    });
+
+    Some(FrameMode::Flat {
+        header,
+        canvas,
+        footer,
+    })
+}
+
+/// Renders the entire graph TUI (frame/bars, canvas, and optional help popup)
+/// into `buf` within `area`.
+pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
+    let Some(layout) = compute_layout(app, area) else {
+        return;
+    };
+
+    Clear.render(area, buf);
+    buf.set_style(area, Style::new().bg(app.theme.bg));
+
+    match layout {
+        FrameMode::Framed {
+            outer,
+            canvas,
+            border_type,
+        } => {
+            app.set_canvas_area(canvas);
+            render_frame_border(app, outer, border_type, buf);
+            render_canvas(app, canvas, buf);
+        }
+        FrameMode::Flat {
+            header,
+            canvas,
+            footer,
+        } => {
+            app.set_canvas_area(canvas);
+            render_canvas(app, canvas, buf);
+            if let Some(header_area) = header {
+                render_flat_header(app, header_area, buf);
+            }
+            if let Some(footer_area) = footer {
+                render_flat_footer(app, footer_area, buf);
+            }
+        }
+    }
+
+    if app.show_help {
+        render_help_overlay(app, area, buf);
+    }
+}
+
+/// Renders the outer hairline border with embedded header and footer spans.
+fn render_frame_border(
+    app: &App,
+    area: Rect,
+    border_type: BorderType,
+    buf: &mut Buffer,
+) {
+    let border_style = Style::new().fg(app.theme.border).bg(app.theme.bg);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(border_style)
+        .style(Style::new().bg(app.theme.bg));
+
+    if app.ui.show_header {
+        block = block.title_top(build_top_left_line(app, app.theme.bg));
+        let top_right = build_top_right_line(app, app.theme.bg);
+        if !top_right.spans.is_empty() {
+            block = block.title_top(top_right.right_aligned());
+        }
+    }
+
+    if app.ui.show_footer {
+        let bottom_left = build_bottom_left_line(app, app.theme.bg);
+        if !bottom_left.spans.is_empty() {
+            block = block.title_bottom(bottom_left);
+        }
+        let bottom_right = build_bottom_right_line(app, app.theme.bg);
+        if !bottom_right.spans.is_empty() {
+            block = block.title_bottom(bottom_right.right_aligned());
+        }
+    }
+
+    block.render(area, buf);
+}
+
+/// Builds the top-left title line with icon, title, and node/link counts.
+fn build_top_left_line(app: &App, bg: ratatui::style::Color) -> Line<'static> {
+    let icon = format!(" {} ", app.ui.badge_icon);
+    let title = format!("{} ", app.ui.title);
+    let counts = format!(
+        " {} nodes · {} links ",
+        app.graph.nodes.len(),
+        app.graph.edges.len(),
+    );
+
+    Line::from(vec![
+        Span::styled(
+            icon,
+            Style::new()
+                .fg(app.theme.accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            title,
+            Style::new()
+                .fg(app.theme.fg)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(counts, Style::new().fg(app.theme.dim).bg(bg)),
+    ])
+}
+
+/// Builds the top-right status line (search prompt, live indicator, settling).
+fn build_top_right_line(app: &App, bg: ratatui::style::Color) -> Line<'static> {
+    let mut spans = Vec::new();
+
+    if app.mode == InputMode::Search || !app.query.is_empty() {
+        let n = search_nodes(&app.graph, &app.query).len();
+        let text = format!(
+            " /{} ({} match{}) ",
+            app.query,
+            n,
+            if n == 1 { "" } else { "es" },
+        );
+        let color = if n == 0 {
+            app.theme.dim
+        } else {
+            app.theme.accent2
+        };
+        spans.push(Span::styled(
+            text,
+            Style::new().fg(color).bg(bg).add_modifier(Modifier::BOLD),
+        ));
+        return Line::from(spans);
+    }
+
+    if app.live_connected {
+        spans.push(Span::styled(
+            " ● live ",
+            Style::new().fg(app.theme.accent).bg(bg),
+        ));
+    }
+
+    if app.ui.show_settling && !app.sim.is_settled() {
+        spans.push(Span::styled(
+            format!(" ◌ {} ", app.ui.settling_text),
+            Style::new().fg(app.theme.accent2).bg(bg),
+        ));
+    }
+
+    Line::from(spans)
+}
+
+/// Builds the bottom-left focus subtitle or empty-graph message.
+fn build_bottom_left_line(
+    app: &App,
+    bg: ratatui::style::Color,
+) -> Line<'static> {
+    if let Some(idx) = app.focus_node() {
+        let node = &app.graph.nodes[idx];
+        let dot_color = if app.hover_or_selected_is_active(idx) {
+            app.theme.accent2
+        } else {
+            app.theme.node_color(node.color, node.group.as_deref())
+        };
+        let mut spans = vec![
+            Span::styled(" ● ", Style::new().fg(dot_color).bg(bg)),
+            Span::styled(
+                format!("{} ", node.subtitle),
+                Style::new().fg(app.theme.fg).bg(bg),
+            ),
+            Span::styled(
+                format!(
+                    "· {} link{} ",
+                    node.degree,
+                    if node.degree == 1 { "" } else { "s" },
+                ),
+                Style::new().fg(app.theme.dim).bg(bg),
+            ),
+        ];
+        if app.sim.is_pinned(idx) {
+            spans.push(Span::styled(
+                "◈ pinned ",
+                Style::new().fg(app.theme.accent).bg(bg),
+            ));
+        }
+        Line::from(spans)
+    } else if app.graph.nodes.is_empty() {
+        Line::from(Span::styled(
+            format!(" {} ", app.ui.empty_message),
+            Style::new().fg(app.theme.dim).bg(bg),
+        ))
+    } else {
+        Line::default()
+    }
+}
+
+/// Builds the bottom-right zoom, label mode, and help pills.
+fn build_bottom_right_line(
+    app: &App,
+    bg: ratatui::style::Color,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    let muted = Style::new().fg(app.theme.dim).bg(bg);
+
+    if app.ui.show_zoom_badge {
+        let zoom_pct = (100.0 / app.camera.scale.max(1e-4)).round() as u32;
+        spans.push(Span::styled(format!(" {zoom_pct}% "), muted));
+    }
+    if app.ui.show_label_mode_badge {
+        spans.push(Span::styled(
+            format!(" labels:{} ", app.label_mode.as_str()),
+            muted,
+        ));
+    }
+    if app.ui.show_hints {
+        spans.push(Span::styled(" ? help ", muted));
+    }
+
+    Line::from(spans)
+}
+
+/// Renders the four-layer graph [`Canvas`] (dot grid, edges, nodes, labels).
+fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
+    let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
+    let focus = app.focus_node();
+    let node_count = app.graph.nodes.len();
+    let grid_points = compute_grid_points(app, x_bounds, y_bounds);
+
+    let canvas = Canvas::default()
+        .marker(app.ui.marker.to_ratatui())
+        .background_color(app.theme.bg)
+        .x_bounds(x_bounds)
+        .y_bounds(y_bounds)
+        .paint(|ctx| {
+            // Layer 0: Subtle world-space background dot grid.
+            if !grid_points.is_empty() {
+                ctx.draw(&Points {
+                    coords: &grid_points,
+                    color: app.theme.grid,
+                });
+                ctx.layer();
+            }
+
+            // Layer 1: Edges.
+            for edge in &app.graph.edges {
+                if edge.a >= node_count || edge.b >= node_count {
+                    continue;
+                }
+                let (x1, y1) = app.sim.pos(edge.a);
+                let (x2, y2) = app.sim.pos(edge.b);
+                let base = edge.color.unwrap_or(app.theme.edge);
+                let color = if focus == Some(edge.a) || focus == Some(edge.b) {
+                    app.theme.edge_active
+                } else if focus.is_some() {
+                    mix(base, app.theme.bg, app.theme.edge_dim_factor)
+                } else {
+                    base
+                };
+                ctx.draw(&Segment {
+                    x1: f64::from(x1),
+                    y1: f64::from(y1),
+                    x2: f64::from(x2),
+                    y2: f64::from(y2),
+                    color,
+                });
+            }
+
+            ctx.layer();
+
+            // Layer 2: Halos, filled/ring nodes, and pinned markers.
+            for (i, node) in app.graph.nodes.iter().enumerate() {
+                let (x, y) = app.sim.pos(i);
+                let base =
+                    app.theme.node_color(node.color, node.group.as_deref());
+                let color = if Some(i) == focus {
+                    app.theme.accent2
+                } else if node.active {
+                    app.theme.accent
+                } else if focus.is_some_and(|f| !app.graph.are_neighbors(f, i))
+                {
+                    mix(base, app.theme.bg, app.theme.node_dim_factor)
+                } else {
+                    base
+                };
+
+                let radius = app.node_radius(i);
+                let xf = f64::from(x);
+                let yf = f64::from(y);
+                let rf = f64::from(radius);
+
+                if node.active {
+                    let halo_r =
+                        rf * f64::from(app.ui.active_halo_ratio.max(1.05));
+                    ctx.draw(&Circle {
+                        x: xf,
+                        y: yf,
+                        radius: halo_r,
+                        color: app.theme.halo,
+                    });
+                }
+                if Some(i) == focus {
+                    let halo_r =
+                        rf * f64::from(app.ui.focus_halo_ratio.max(1.05));
+                    ctx.draw(&Circle {
+                        x: xf,
+                        y: yf,
+                        radius: halo_r,
+                        color: mix(app.theme.accent2, app.theme.bg, 0.35),
+                    });
+                }
+
+                // Connected nodes draw as filled orbs in Solid mode; orphans
+                // stay hollow rings so hubs stand out immediately.
+                if app.ui.node_style == NodeStyle::Solid && node.degree > 0 {
+                    let ring_step = (app.camera.scale * 0.45).max(0.12);
+                    let mut cur = radius;
+                    let mut rings = 0usize;
+                    while cur > 0.05 && rings < MAX_FILL_RINGS {
+                        ctx.draw(&Circle {
+                            x: xf,
+                            y: yf,
+                            radius: f64::from(cur),
+                            color,
+                        });
+                        cur -= ring_step;
+                        rings += 1;
+                    }
+                } else {
+                    ctx.draw(&Circle {
+                        x: xf,
+                        y: yf,
+                        radius: rf,
+                        color,
+                    });
+                }
+
+                let center = [(xf, yf)];
+                ctx.draw(&Points {
+                    coords: &center,
+                    color: if app.sim.is_pinned(i) {
+                        app.theme.pinned
+                    } else {
+                        color
+                    },
+                });
+
+                if app.sim.is_pinned(i) {
+                    ctx.draw(&Circle {
+                        x: xf,
+                        y: yf,
+                        radius: f64::from(radius * app.ui.pinned_ring_ratio),
+                        color: app.theme.pinned,
+                    });
+                }
+            }
+
+            ctx.layer();
+
+            // Layer 3: Labels.
+            let label_dim =
+                mix(app.theme.fg, app.theme.bg, app.theme.label_dim_factor);
+            let aspect = app.camera.aspect_ratio();
+            for (i, node) in app.graph.nodes.iter().enumerate() {
+                let visible = match app.label_mode {
+                    LabelMode::All => true,
+                    LabelMode::FocusOnly => Some(i) == focus || node.active,
+                    LabelMode::Auto => {
+                        Some(i) == focus
+                            || focus
+                                .is_some_and(|f| app.graph.are_neighbors(f, i))
+                            || node.active
+                            || node.degree >= app.graph.hub_threshold
+                            || app.camera.scale < app.ui.label_zoom_threshold
+                    }
+                };
+                if !visible {
+                    continue;
+                }
+
+                let (x, y) = app.sim.pos(i);
+                let r = app.node_radius(i);
+                let style = if Some(i) == focus {
+                    Style::new()
+                        .fg(app.theme.accent2)
+                        .add_modifier(Modifier::BOLD)
+                } else if node.active {
+                    Style::new()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(label_dim)
+                };
+
+                let (label_x, label_y) = match app.ui.label_position {
+                    LabelPosition::Below => {
+                        let cols = node.label.width() as f32;
+                        let centered = x - (cols * 0.5) * app.camera.scale;
+                        let min_x = x_bounds[0] as f32 + app.camera.scale * 0.5;
+                        let lx = if f64::from(x) >= x_bounds[0] {
+                            centered.max(min_x)
+                        } else {
+                            centered
+                        };
+                        let ly = y
+                            - r
+                            - app.camera.scale
+                                * aspect
+                                * 0.65
+                                * app.ui.label_offset_scale;
+                        (f64::from(lx), f64::from(ly))
+                    }
+                    LabelPosition::Right => (
+                        f64::from(
+                            x + r
+                                + app.camera.scale * app.ui.label_offset_scale,
+                        ),
+                        f64::from(y),
+                    ),
+                };
+
+                ctx.print(
+                    label_x,
+                    label_y,
+                    Line::from(Span::styled(node.label.clone(), style)),
+                );
+            }
+        });
+
+    canvas.render(canvas_area, buf);
+}
+
+/// Computes world-space dot-grid coordinates visible within `x_bounds` and
+/// `y_bounds`, returning empty when disabled or too dense at current zoom.
+fn compute_grid_points(
+    app: &App,
+    x_bounds: [f64; 2],
+    y_bounds: [f64; 2],
+) -> Vec<(f64, f64)> {
+    if !app.ui.show_grid {
+        return Vec::new();
+    }
+    let step = f64::from(app.ui.grid_spacing.max(2.0));
+    if step / f64::from(app.camera.scale.max(1e-4)) < 4.0 {
+        return Vec::new();
+    }
+
+    let min_ix = (x_bounds[0] / step).ceil() as i64;
+    let max_ix = (x_bounds[1] / step).floor() as i64;
+    let min_iy = (y_bounds[0] / step).ceil() as i64;
+    let max_iy = (y_bounds[1] / step).floor() as i64;
+    if max_ix < min_ix || max_iy < min_iy {
+        return Vec::new();
+    }
+
+    let nx = max_ix - min_ix + 1;
+    let ny = max_iy - min_iy + 1;
+    if nx.saturating_mul(ny) > MAX_GRID_POINTS {
+        return Vec::new();
+    }
+
+    let mut pts = Vec::with_capacity((nx * ny) as usize);
+    for iy in min_iy..=max_iy {
+        let y = (iy as f64) * step;
+        for ix in min_ix..=max_ix {
+            pts.push(((ix as f64) * step, y));
+        }
+    }
+    pts
+}
+
+/// Renders the borderless 1-row top header bar when `show_border` is false.
+fn render_flat_header(app: &App, header_area: Rect, buf: &mut Buffer) {
+    let status_style =
+        Style::new().fg(app.theme.status_fg).bg(app.theme.status_bg);
+    buf.set_style(header_area, status_style);
+
+    let title_line = build_top_left_line(app, app.theme.status_bg);
+    let left_w = u16::try_from(title_line.width()).unwrap_or(u16::MAX);
+    title_line.render(
+        Rect::new(
+            header_area.x,
+            header_area.y,
+            left_w.min(header_area.width),
+            1,
+        ),
+        buf,
+    );
+
+    let rem_x = header_area.x.saturating_add(left_w);
+    let rem_w = header_area.right().saturating_sub(rem_x);
+    if rem_w == 0 {
+        return;
+    }
+
+    let right_line = build_top_right_line(app, app.theme.status_bg);
+    if !right_line.spans.is_empty() {
+        right_line
+            .right_aligned()
+            .render(Rect::new(rem_x, header_area.y, rem_w, 1), buf);
+    } else if app.ui.show_hints {
+        let hints = app
+            .ui
+            .header_hints
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_HEADER_HINTS);
+        let style = Style::new().fg(app.theme.dim).bg(app.theme.status_bg);
+        buf.set_stringn(rem_x, header_area.y, hints, usize::from(rem_w), style);
+    }
+}
+
+/// Renders the borderless 1-row bottom footer bar when `show_border` is false.
+fn render_flat_footer(app: &App, footer_area: Rect, buf: &mut Buffer) {
+    let status_style =
+        Style::new().fg(app.theme.status_fg).bg(app.theme.status_bg);
+    buf.set_style(footer_area, status_style);
+
+    let right_line = build_bottom_right_line(app, app.theme.status_bg);
+    let right_w = u16::try_from(right_line.width())
+        .unwrap_or(u16::MAX)
+        .min(footer_area.width);
+    let left_w = footer_area.width.saturating_sub(right_w);
+
+    if left_w > 0 {
+        let left_line = build_bottom_left_line(app, app.theme.status_bg);
+        left_line
+            .render(Rect::new(footer_area.x, footer_area.y, left_w, 1), buf);
+    }
+    if right_w > 0 {
+        right_line.right_aligned().render(
+            Rect::new(footer_area.x + left_w, footer_area.y, right_w, 1),
+            buf,
+        );
+    }
+}
+
+/// Private helper trait providing focus checks for node coloring in footer.
+trait AppFocusExt {
+    /// Returns `true` if `idx` is currently hovered or selected.
+    fn hover_or_selected_is_active(&self, idx: usize) -> bool;
+}
+
+impl AppFocusExt for App {
+    fn hover_or_selected_is_active(&self, idx: usize) -> bool {
+        self.focus_node() == Some(idx)
+    }
+}
+
+/// Renders the centered keyboard and mouse controls help popup.
+fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
+    let max_w = area.width.saturating_sub(2);
+    let max_h = area.height.saturating_sub(2);
+    let popup_w = max_w.min(60);
+    let popup_h = max_h.min(19);
+    if popup_w < 8 || popup_h < 5 {
+        return;
+    }
+
+    let popup_x = area.x + (area.width - popup_w) / 2;
+    let popup_y = area.y + (area.height - popup_h) / 2;
+    let popup_area = Rect::new(popup_x, popup_y, popup_w, popup_h);
+
+    Clear.render(popup_area, buf);
+
+    let body_style = Style::new().fg(app.theme.help_fg).bg(app.theme.help_bg);
+    let key_style = Style::new()
+        .fg(app.theme.accent2)
+        .bg(app.theme.help_bg)
+        .add_modifier(Modifier::BOLD);
+    let section_style = Style::new()
+        .fg(app.theme.accent)
+        .bg(app.theme.help_bg)
+        .add_modifier(Modifier::BOLD);
+
+    let entry = |keys: &'static str, desc: &'static str| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!("  {keys:<16}"), key_style),
+            Span::styled(desc, body_style),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(" Mouse", section_style)),
+        entry("Left drag", "Move node or pan viewport"),
+        entry("Left click", "Open clicked node"),
+        entry("Right click", "Toggle pin on node"),
+        entry("Scroll wheel", "Zoom centered on cursor"),
+        Line::from(""),
+        Line::from(Span::styled(" Keyboard", section_style)),
+        entry("h j k l / Arrows", "Pan viewport"),
+        entry("+ / -", "Zoom in / out"),
+        entry("f / 0", "Fit graph to viewport"),
+        entry("Tab / S-Tab", "Cycle focus across nodes"),
+        entry("Enter / v / s / t", "Open / vsplit / split / tab"),
+        entry("/  (Tab / S-Tab)", "Search nodes (cycle matches)"),
+        entry("p / L / g", "Pin / label mode / toggle grid"),
+        entry("r / R", "Reheat physics / re-scatter"),
+        entry("? / q / Esc", "Toggle help / quit"),
+    ];
+
+    let block = Block::default()
+        .title(" Controls ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(app.theme.help_border))
+        .style(body_style);
+
+    Paragraph::new(lines)
+        .style(body_style)
+        .block(block)
+        .render(popup_area, buf);
+}
+
+#[cfg(test)]
+/// Unit tests for canvas, framed/flat chrome, search bar, and help overlay.
+mod tests {
+    use super::*;
+    use crate::data::{CanvasMarker, GraphInput, demo_graph};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// Renders `app` into an in-memory [`TestBackend`] buffer of `(w, h)`.
+    fn render_to_buffer(app: &mut App, w: u16, h: u16) -> Buffer {
+        let backend = TestBackend::new(w, h);
+        let mut terminal =
+            Terminal::new(backend).expect("test backend initializes");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render(app, area, frame.buffer_mut());
+            })
+            .expect("draw succeeds");
+        terminal.backend().buffer().clone()
+    }
+
+    /// Collects all visible text on row `y` of `buf`.
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        let area = buf.area;
+        let mut out = String::new();
+        for x in area.x..area.right() {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out
+    }
+
+    /// Collects all visible text across every row of `buf`.
+    fn all_text(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in buf.area.y..buf.area.bottom() {
+            out.push_str(&row_text(buf, y));
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_framed_demo_graph_with_embedded_chrome() {
+        let mut app = App::new(demo_graph(), false);
+        app.live_connected = true;
+        let buf = render_to_buffer(&mut app, 90, 26);
+        let top = row_text(&buf, 0);
+        let bottom = row_text(&buf, 25);
+
+        assert!(top.contains("╭"));
+        assert!(top.contains(&app.ui.title));
+        assert!(top.contains("live"));
+        assert!(bottom.contains("╰"));
+        assert!(bottom.contains("labels:"));
+        assert!(bottom.contains("%"));
+    }
+
+    #[test]
+    fn renders_borderless_flat_mode_when_show_border_false() {
+        let mut input = demo_graph();
+        input.config.ui.show_border = false;
+        let mut app = App::new(input, false);
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let top = row_text(&buf, 0);
+        let bottom = row_text(&buf, 23);
+
+        assert!(!top.contains("╭"));
+        assert!(top.contains(&app.ui.title));
+        assert!(bottom.contains("labels:"));
+    }
+
+    #[test]
+    fn renders_empty_graph_message_in_footer() {
+        let mut app = App::new(GraphInput::default(), false);
+        let buf = render_to_buffer(&mut app, 60, 12);
+        let bottom = row_text(&buf, 11);
+
+        assert!(bottom.contains(&app.ui.empty_message));
+    }
+
+    #[test]
+    fn disables_header_and_footer_when_configured_false() {
+        let mut input = demo_graph();
+        input.config.ui.show_header = false;
+        input.config.ui.show_footer = false;
+        let mut app = App::new(input, false);
+        let buf = render_to_buffer(&mut app, 80, 20);
+        let text = all_text(&buf);
+
+        assert!(!text.contains(&app.ui.title));
+        assert!(!text.contains("labels:"));
+    }
+
+    #[test]
+    fn renders_search_bar_and_help_overlay() {
+        let mut app = App::new(demo_graph(), false);
+        app.mode = InputMode::Search;
+        app.query = "main".to_string();
+        app.show_help = true;
+
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let top = row_text(&buf, 0);
+        let full = all_text(&buf);
+
+        assert!(top.contains("/main"));
+        assert!(top.contains("match"));
+        assert!(full.contains("Controls"));
+        assert!(full.contains("Scroll wheel"));
+    }
+
+    #[test]
+    fn handles_tiny_two_by_two_terminal_cleanly() {
+        let mut app = App::new(demo_graph(), false);
+        let _buf = render_to_buffer(&mut app, 2, 2);
+    }
+
+    #[test]
+    fn supports_ring_nodes_right_labels_and_dot_marker() {
+        let mut input = demo_graph();
+        input.config.ui.marker = CanvasMarker::Dot;
+        input.config.ui.node_style = NodeStyle::Ring;
+        input.config.ui.label_position = LabelPosition::Right;
+        input.config.ui.show_grid = false;
+        let mut app = App::new(input, false);
+        let buf = render_to_buffer(&mut app, 70, 22);
+        assert!(row_text(&buf, 0).contains(&app.ui.title));
+    }
+}

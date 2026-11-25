@@ -1,0 +1,1370 @@
+//! Application state, input handling, and simulation/camera orchestration.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+
+use crate::camera::Camera;
+use crate::data::{
+    Edge, EngineCommand, EngineEvent, Graph, GraphConfig, GraphInput,
+    LabelMode, NodeAction, UiConfig, merge_json,
+};
+use crate::physics::Simulation;
+use crate::rng::Rng;
+use crate::search::search_nodes;
+use crate::theme::{Theme, ThemeConfig, parse_hex_color};
+
+/// Active keyboard input mode for the interactive graph viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputMode {
+    /// Standard navigation, zoom, pinning, and node activation bindings.
+    #[default]
+    Normal,
+    /// Incremental fuzzy search prompt for locating and focusing nodes.
+    Search,
+}
+
+/// Top-level interactive viewer state coordinating graph data, physics,
+/// camera, theming, and pending host events.
+#[derive(Debug)]
+pub struct App {
+    /// Resolved immutable graph topology and node metadata.
+    pub graph: Graph,
+    /// Stateful force-directed physics simulation.
+    pub sim: Simulation,
+    /// World-to-terminal viewport camera.
+    pub camera: Camera,
+    /// Resolved color palette.
+    pub theme: Theme,
+    /// UI sizing, Chrome visibility, and frame-pacing settings.
+    pub ui: UiConfig,
+    /// Node index currently under the mouse cursor.
+    pub hovered: Option<usize>,
+    /// Currently selected node index.
+    pub selected: Option<usize>,
+    /// Active node drag `(node_idx, moved_since_press)`.
+    pub dragging: Option<(usize, bool)>,
+    /// Active background pan anchor `(column, row)`.
+    pub panning: Option<(u16, u16)>,
+    /// Current keyboard input mode.
+    pub mode: InputMode,
+    /// Current search query string.
+    pub query: String,
+    /// Ranked node indices matching [`Self::query`].
+    pub search_matches: Vec<usize>,
+    /// Index into [`Self::search_matches`] for `Tab`/`BackTab` cycling.
+    pub search_cursor: usize,
+    /// Active node label visibility mode.
+    pub label_mode: LabelMode,
+    /// Whether the help overlay is currently visible.
+    pub show_help: bool,
+    /// Last known canvas rectangle in terminal coordinates.
+    pub canvas_area: Rect,
+    /// Whether the camera should auto-fit once a non-empty canvas is set.
+    pub needs_initial_fit: bool,
+    /// Flag indicating the event loop should exit.
+    pub should_quit: bool,
+    /// When `true`, activating a node keeps the viewer open.
+    pub keep_open: bool,
+    /// Whether an inbound live command stream is attached.
+    pub live_connected: bool,
+    /// Raw theme config retained so partial `UpdateConfig` merges compose.
+    theme_config: ThemeConfig,
+    /// Deterministic/clock-seeded PRNG for scatter and layout initialization.
+    rng: Rng,
+    /// Outbound events queued for emission to the host editor.
+    pending_events: Vec<EngineEvent>,
+}
+
+/// Returns `true` if `(column, row)` lies strictly within `area`.
+fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
+    !area.is_empty()
+        && column >= area.x
+        && column < area.x.saturating_add(area.width)
+        && row >= area.y
+        && row < area.y.saturating_add(area.height)
+}
+
+impl App {
+    /// Initializes application state from `input`, running initial physics
+    /// pre-settling and configuring camera, theme, and selection.
+    pub fn new(input: GraphInput, keep_open: bool) -> Self {
+        let (graph, config) = Graph::from_input(input);
+        let mut rng = config
+            .physics
+            .seed
+            .map(Rng::seeded)
+            .unwrap_or_else(Rng::from_clock);
+        let mut sim = Simulation::new(&graph, config.physics, &mut rng);
+        for _ in 0..sim.config().pre_settle_steps {
+            if sim.is_settled() {
+                break;
+            }
+            sim.step(&graph, None);
+        }
+
+        let camera = Camera::from_config(config.camera);
+        let theme = Theme::from_config(&config.theme);
+        let theme_config = config.theme;
+        let label_mode = config.ui.label_mode;
+        let needs_initial_fit = !camera.has_explicit_view();
+        let selected = graph.active_node();
+
+        Self {
+            graph,
+            sim,
+            camera,
+            theme,
+            ui: config.ui,
+            hovered: None,
+            selected,
+            dragging: None,
+            panning: None,
+            mode: InputMode::Normal,
+            query: String::new(),
+            search_matches: Vec::new(),
+            search_cursor: 0,
+            label_mode,
+            show_help: false,
+            canvas_area: Rect::default(),
+            needs_initial_fit,
+            should_quit: false,
+            keep_open,
+            live_connected: false,
+            theme_config,
+            rng,
+            pending_events: Vec::new(),
+        }
+    }
+
+    /// Returns the currently focused node, preferring hovered over selected.
+    pub fn focus_node(&self) -> Option<usize> {
+        self.hovered.or(self.selected)
+    }
+
+    /// Computes the world-space visual radius of node `idx`.
+    pub fn node_radius(&self, idx: usize) -> f32 {
+        let node = &self.graph.nodes[idx];
+        let min_scale = self.ui.node_min_visual_scale.max(0.05);
+        let visual_scale = self.camera.scale.max(min_scale);
+        let orphan_scale = if node.degree == 0 {
+            self.ui.orphan_size_scale.clamp(0.3, 1.5)
+        } else {
+            1.0
+        };
+        (self.ui.node_base_radius
+            + (node.degree as f32).sqrt() * self.ui.node_degree_scale)
+            * node.size
+            * orphan_scale
+            * visual_scale
+    }
+
+    /// Finds the nearest node within pointer hit-test reach at terminal cell
+    /// `(column, row)`, or `None` if the canvas is empty or out of bounds.
+    pub fn node_at(&self, column: u16, row: u16) -> Option<usize> {
+        if !rect_contains(self.canvas_area, column, row) {
+            return None;
+        }
+        let reach =
+            self.camera.config.hit_radius_cells.max(0.5) * self.camera.scale;
+        let aspect = self.camera.aspect_ratio().max(0.01);
+        let (wx, wy) = self.camera.to_world(self.canvas_area, column, row);
+
+        let mut best: Option<(usize, f32)> = None;
+        for idx in 0..self.graph.nodes.len() {
+            let (x, y) = self.sim.pos(idx);
+            let dx = x - wx;
+            let dy = (y - wy) / aspect;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= reach && best.is_none_or(|(_, d)| dist < d) {
+                best = Some((idx, dist));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    /// Updates the cached canvas rectangle and performs initial auto-fit when a
+    /// non-empty area becomes available for the first time.
+    pub fn set_canvas_area(&mut self, area: Rect) {
+        self.canvas_area = area;
+        if !area.is_empty() && self.needs_initial_fit {
+            self.fit();
+            self.needs_initial_fit = false;
+        }
+    }
+
+    /// Fits the camera viewport to the current simulation bounding box.
+    pub fn fit(&mut self) {
+        self.camera.fit_bounds(self.canvas_area, self.sim.bounds());
+    }
+
+    /// Advances the physics simulation for up to `steps_per_frame` iterations
+    /// while animating.
+    pub fn tick(&mut self) {
+        for _ in 0..self.sim.config().steps_per_frame {
+            if !self.is_animating() {
+                break;
+            }
+            let dragged = self.dragging.map(|(idx, _)| idx);
+            self.sim.step(&self.graph, dragged);
+        }
+    }
+
+    /// Returns `true` when physics is still settling or a node is dragged.
+    pub fn is_animating(&self) -> bool {
+        !self.sim.is_settled() || self.dragging.is_some()
+    }
+
+    /// Returns the target poll/render interval based on animation activity.
+    pub fn frame_interval(&self) -> Duration {
+        if self.is_animating() {
+            let fps = u64::from(self.ui.active_fps.clamp(1, 240));
+            Duration::from_millis((1000 / fps).max(1))
+        } else {
+            let idle_ms = if self.live_connected {
+                self.ui.idle_poll_ms.min(self.ui.command_poll_ms)
+            } else {
+                self.ui.idle_poll_ms
+            };
+            Duration::from_millis(idle_ms.max(10))
+        }
+    }
+
+    /// Drains and returns all queued [`EngineEvent`] values.
+    pub fn take_events(&mut self) -> Vec<EngineEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Dispatches a raw crossterm terminal event to key or mouse handlers.
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            _ => {}
+        }
+    }
+
+    /// Processes a terminal key event according to the active [`InputMode`].
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.quit();
+            return;
+        }
+
+        if self.show_help {
+            if matches!(
+                key.code,
+                KeyCode::Esc
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('?')
+                    | KeyCode::Enter
+            ) {
+                self.show_help = false;
+            }
+            return;
+        }
+
+        match self.mode {
+            InputMode::Search => self.handle_search_key(key),
+            InputMode::Normal => self.handle_normal_key(key),
+        }
+    }
+
+    /// Processes a terminal mouse event for hover, drag, pan, pin, and zoom.
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        match event.kind {
+            MouseEventKind::Moved => {
+                self.hovered = self.node_at(event.column, event.row);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(idx) = self.node_at(event.column, event.row) {
+                    self.dragging = Some((idx, false));
+                    self.selected = Some(idx);
+                } else if rect_contains(
+                    self.canvas_area,
+                    event.column,
+                    event.row,
+                ) {
+                    self.panning = Some((event.column, event.row));
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((idx, _)) = self.dragging {
+                    let world = self.camera.to_world(
+                        self.canvas_area,
+                        event.column,
+                        event.row,
+                    );
+                    self.sim.set_pos(idx, world);
+                    self.dragging = Some((idx, true));
+                    self.sim.reheat(self.sim.config().reheat_on_drag);
+                } else if let Some((pc, pr)) = self.panning {
+                    let dx = f32::from(event.column) - f32::from(pc);
+                    let dy = f32::from(event.row) - f32::from(pr);
+                    self.camera.pan_cells(dx, dy);
+                    self.panning = Some((event.column, event.row));
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some((idx, false)) = self.dragging {
+                    self.activate_node(idx, NodeAction::Open);
+                }
+                self.dragging = None;
+                self.panning = None;
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(idx) = self.node_at(event.column, event.row) {
+                    self.sim.toggle_pin(idx);
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if rect_contains(self.canvas_area, event.column, event.row) =>
+            {
+                let zoom_step = self.camera.config.zoom_step.max(1.01);
+                let factor = if event.kind == MouseEventKind::ScrollUp {
+                    1.0 / zoom_step
+                } else {
+                    zoom_step
+                };
+                self.camera.zoom_at(
+                    self.canvas_area,
+                    event.column,
+                    event.row,
+                    factor,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles a key event while in [`InputMode::Search`].
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = InputMode::Normal;
+                self.clear_search();
+            }
+            KeyCode::Enter => {
+                self.mode = InputMode::Normal;
+                if let Some(idx) = self.selected.or_else(|| self.focus_node()) {
+                    self.activate_node(idx, NodeAction::Open);
+                }
+            }
+            KeyCode::Tab => self.cycle_search(true),
+            KeyCode::BackTab => self.cycle_search(false),
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.update_search();
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.query.push(ch);
+                self.update_search();
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles a key event while in [`InputMode::Normal`].
+    fn handle_normal_key(&mut self, key: KeyEvent) {
+        let pan = self.camera.config.pan_step_cols * self.camera.scale;
+        let zoom_step = self.camera.config.zoom_step.max(1.01);
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => {
+                if !self.query.is_empty() {
+                    self.clear_search();
+                } else {
+                    self.quit();
+                }
+            }
+            KeyCode::Char('/') => {
+                self.mode = InputMode::Search;
+                self.clear_search();
+            }
+            KeyCode::Char('?') => {
+                self.show_help = !self.show_help;
+            }
+            KeyCode::Enter => {
+                if let Some(idx) = self.focus_node() {
+                    self.activate_node(idx, NodeAction::Open);
+                }
+            }
+            KeyCode::Char('v') => {
+                if let Some(idx) = self.focus_node() {
+                    self.activate_node(idx, NodeAction::Vsplit);
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(idx) = self.focus_node() {
+                    self.activate_node(idx, NodeAction::Split);
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some(idx) = self.focus_node() {
+                    self.activate_node(idx, NodeAction::Tab);
+                }
+            }
+            KeyCode::Tab => self.cycle_by_degree(true),
+            KeyCode::BackTab => self.cycle_by_degree(false),
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.camera.x -= pan;
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.camera.x += pan;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.camera.y += pan * self.camera.aspect_ratio();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.camera.y -= pan * self.camera.aspect_ratio();
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.camera.zoom_center(1.0 / zoom_step);
+            }
+            KeyCode::Char('-') => {
+                self.camera.zoom_center(zoom_step);
+            }
+            KeyCode::Char('0') | KeyCode::Char('f') => {
+                self.fit();
+            }
+            KeyCode::Char('p') => {
+                if let Some(idx) = self.focus_node() {
+                    self.sim.toggle_pin(idx);
+                    self.sim.reheat(self.sim.config().reheat_on_pin);
+                }
+            }
+            KeyCode::Char('r') => {
+                self.sim.reheat(self.sim.config().reheat_on_key);
+            }
+            KeyCode::Char('R') => {
+                self.sim.scatter(&self.graph, &mut self.rng);
+                for _ in 0..self.sim.config().scatter_settle_steps {
+                    if self.sim.is_settled() {
+                        break;
+                    }
+                    self.sim.step(&self.graph, None);
+                }
+                self.fit();
+            }
+            KeyCode::Char('L') => {
+                self.label_mode = self.label_mode.next();
+            }
+            KeyCode::Char('g') => {
+                self.ui.show_grid = !self.ui.show_grid;
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies an inbound live [`EngineCommand`] while preserving layout
+    /// positions, velocities, and pin states for surviving nodes.
+    pub fn apply_command(&mut self, cmd: EngineCommand) {
+        let default_reheat = self.sim.config().reheat_on_update;
+        match cmd {
+            EngineCommand::SetActive { id, center } => {
+                for node in &mut self.graph.nodes {
+                    node.active = false;
+                }
+                if let Some(target_id) = id.as_deref()
+                    && let Some(&idx) = self.graph.id_to_index.get(target_id)
+                {
+                    self.graph.nodes[idx].active = true;
+                    self.selected = Some(idx);
+                    if center {
+                        self.center_on(idx);
+                    }
+                }
+            }
+            EngineCommand::FocusNode { id, center } => {
+                if let Some(&idx) = self.graph.id_to_index.get(&id) {
+                    self.selected = Some(idx);
+                    if center {
+                        self.center_on(idx);
+                    }
+                }
+            }
+            EngineCommand::UpsertNodes { nodes, reheat } => {
+                let ids = self.snapshot_focus_ids();
+                let old_graph = self.graph.clone();
+                let has_new_active = nodes.iter().any(|n| n.active);
+                if has_new_active {
+                    for node in &mut self.graph.nodes {
+                        node.active = false;
+                    }
+                }
+                for raw in nodes {
+                    if raw.id.is_empty() {
+                        continue;
+                    }
+                    let parsed = Graph::node_from_input(raw);
+                    if let Some(&idx) = self.graph.id_to_index.get(&parsed.id) {
+                        self.graph.nodes[idx] = parsed;
+                    } else {
+                        let idx = self.graph.nodes.len();
+                        self.graph.id_to_index.insert(parsed.id.clone(), idx);
+                        self.graph.nodes.push(parsed);
+                    }
+                }
+                self.graph.rebuild_topology(self.ui.hub_min_degree);
+                self.sim.reconcile(
+                    &old_graph,
+                    &self.graph,
+                    &mut self.rng,
+                    reheat.unwrap_or(default_reheat),
+                );
+                self.restore_focus_ids(ids);
+            }
+            EngineCommand::RemoveNodes { ids, reheat } => {
+                let focus_ids = self.snapshot_focus_ids();
+                let old_graph = self.graph.clone();
+                let remove_set: HashSet<&str> =
+                    ids.iter().map(String::as_str).collect();
+                let mut remap = vec![None; self.graph.nodes.len()];
+                let mut next_nodes = Vec::with_capacity(self.graph.nodes.len());
+                for (old_idx, node) in self.graph.nodes.drain(..).enumerate() {
+                    if !remove_set.contains(node.id.as_str()) {
+                        remap[old_idx] = Some(next_nodes.len());
+                        next_nodes.push(node);
+                    }
+                }
+                let mut next_edges = Vec::with_capacity(self.graph.edges.len());
+                for mut edge in self.graph.edges.drain(..) {
+                    if let (Some(na), Some(nb)) = (remap[edge.a], remap[edge.b])
+                        && na != nb
+                    {
+                        edge.a = na.min(nb);
+                        edge.b = na.max(nb);
+                        next_edges.push(edge);
+                    }
+                }
+                self.graph.nodes = next_nodes;
+                self.graph.edges = next_edges;
+                self.graph.rebuild_topology(self.ui.hub_min_degree);
+                self.sim.reconcile(
+                    &old_graph,
+                    &self.graph,
+                    &mut self.rng,
+                    reheat.unwrap_or(default_reheat),
+                );
+                self.restore_focus_ids(focus_ids);
+            }
+            EngineCommand::UpsertEdges { edges, reheat } => {
+                let mut edge_map: HashMap<(usize, usize), usize> =
+                    HashMap::with_capacity(self.graph.edges.len());
+                for (idx, edge) in self.graph.edges.iter().enumerate() {
+                    edge_map.insert((edge.a, edge.b), idx);
+                }
+                let mut changed = false;
+                for raw in edges {
+                    let (Some(&src), Some(&dst)) = (
+                        self.graph.id_to_index.get(&raw.source),
+                        self.graph.id_to_index.get(&raw.target),
+                    ) else {
+                        continue;
+                    };
+                    if src == dst {
+                        continue;
+                    }
+                    let key = (src.min(dst), src.max(dst));
+                    let weight = raw
+                        .weight
+                        .filter(|w| w.is_finite())
+                        .unwrap_or(1.0)
+                        .clamp(0.1, 10.0);
+                    let color = raw.color.as_deref().and_then(parse_hex_color);
+                    if let Some(&idx) = edge_map.get(&key) {
+                        let existing = &mut self.graph.edges[idx];
+                        existing.weight = weight;
+                        if color.is_some() {
+                            existing.color = color;
+                        }
+                        if raw.label.is_some() {
+                            existing.label = raw.label;
+                        }
+                    } else {
+                        let idx = self.graph.edges.len();
+                        edge_map.insert(key, idx);
+                        self.graph.edges.push(Edge {
+                            a: key.0,
+                            b: key.1,
+                            weight,
+                            color,
+                            label: raw.label,
+                        });
+                    }
+                    changed = true;
+                }
+                if changed {
+                    self.graph.rebuild_topology(self.ui.hub_min_degree);
+                    self.sim.reheat(reheat.unwrap_or(default_reheat));
+                }
+            }
+            EngineCommand::RemoveEdges { edges, reheat } => {
+                let mut remove_keys = HashSet::new();
+                for raw in edges {
+                    if let (Some(&src), Some(&dst)) = (
+                        self.graph.id_to_index.get(&raw.source),
+                        self.graph.id_to_index.get(&raw.target),
+                    ) && src != dst
+                    {
+                        remove_keys.insert((src.min(dst), src.max(dst)));
+                    }
+                }
+                let before = self.graph.edges.len();
+                self.graph
+                    .edges
+                    .retain(|e| !remove_keys.contains(&(e.a, e.b)));
+                if self.graph.edges.len() != before {
+                    self.graph.rebuild_topology(self.ui.hub_min_degree);
+                    self.sim.reheat(reheat.unwrap_or(default_reheat));
+                }
+            }
+            EngineCommand::ReplaceGraph {
+                nodes,
+                edges,
+                initial_focus,
+                reheat,
+                fit,
+            } => {
+                let focus_ids = self.snapshot_focus_ids();
+                let old_graph = self.graph.clone();
+                let mut config = self.current_graph_config();
+                config.ui = self.ui.clone();
+                let (new_graph, _) = Graph::from_input(GraphInput {
+                    nodes,
+                    edges,
+                    config,
+                    initial_focus,
+                });
+                self.sim.reconcile(
+                    &old_graph,
+                    &new_graph,
+                    &mut self.rng,
+                    reheat.unwrap_or(default_reheat),
+                );
+                self.graph = new_graph;
+                self.restore_focus_ids(focus_ids);
+                if fit {
+                    self.fit();
+                }
+            }
+            EngineCommand::UpdateConfig { config } => {
+                if let Ok(mut current) =
+                    serde_json::to_value(self.current_graph_config())
+                {
+                    merge_json(&mut current, config);
+                    if let Ok(updated) =
+                        serde_json::from_value::<GraphConfig>(current)
+                    {
+                        let old_label_mode = self.ui.label_mode;
+                        self.sim.set_config(updated.physics);
+                        self.camera.config = updated.camera;
+                        if updated.ui.label_mode != old_label_mode {
+                            self.label_mode = updated.ui.label_mode;
+                        }
+                        self.ui = updated.ui;
+                        self.theme_config = updated.theme;
+                        self.theme = Theme::from_config(&self.theme_config);
+                        self.graph.rebuild_topology(self.ui.hub_min_degree);
+                    }
+                }
+            }
+            EngineCommand::Fit => self.fit(),
+            EngineCommand::Quit => self.quit(),
+        }
+    }
+
+    /// Captures the current [`GraphConfig`] snapshot for live config merging.
+    fn current_graph_config(&self) -> GraphConfig {
+        GraphConfig {
+            physics: self.sim.config(),
+            camera: self.camera.config,
+            ui: self.ui.clone(),
+            theme: self.theme_config.clone(),
+        }
+    }
+
+    /// Snapshots hovered, selected, and dragged node IDs before graph mutation.
+    fn snapshot_focus_ids(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<(String, bool)>) {
+        let hovered = self
+            .hovered
+            .and_then(|i| self.graph.nodes.get(i))
+            .map(|n| n.id.clone());
+        let selected = self
+            .selected
+            .and_then(|i| self.graph.nodes.get(i))
+            .map(|n| n.id.clone());
+        let dragging = self.dragging.and_then(|(i, moved)| {
+            self.graph.nodes.get(i).map(|n| (n.id.clone(), moved))
+        });
+        (hovered, selected, dragging)
+    }
+
+    /// Restores hovered, selected, dragging, and search matches after a
+    /// topology rebuild.
+    fn restore_focus_ids(
+        &mut self,
+        ids: (Option<String>, Option<String>, Option<(String, bool)>),
+    ) {
+        let (hovered_id, selected_id, dragging_id) = ids;
+        self.hovered = hovered_id
+            .as_deref()
+            .and_then(|id| self.graph.id_to_index.get(id).copied());
+        self.selected = selected_id
+            .as_deref()
+            .and_then(|id| self.graph.id_to_index.get(id).copied())
+            .or_else(|| self.graph.active_node());
+        self.dragging = dragging_id.and_then(|(id, moved)| {
+            self.graph
+                .id_to_index
+                .get(&id)
+                .copied()
+                .map(|idx| (idx, moved))
+        });
+        if !self.query.is_empty() {
+            self.search_matches = search_nodes(&self.graph, &self.query);
+            self.search_cursor = self
+                .search_cursor
+                .min(self.search_matches.len().saturating_sub(1));
+        }
+    }
+
+    /// Emits [`EngineEvent::Quit`] and marks the application for exit.
+    fn quit(&mut self) {
+        self.pending_events.push(EngineEvent::Quit);
+        self.should_quit = true;
+    }
+
+    /// Emits an activation event for node `idx` and closes unless
+    /// [`Self::keep_open`] is set.
+    fn activate_node(&mut self, idx: usize, action: NodeAction) {
+        let Some(node) = self.graph.nodes.get(idx) else {
+            return;
+        };
+        self.selected = Some(idx);
+        self.pending_events.push(EngineEvent::NodeAction {
+            action,
+            id: node.id.clone(),
+            label: node.label.clone(),
+            metadata: node.metadata.clone(),
+        });
+        if !self.keep_open {
+            self.should_quit = true;
+        }
+    }
+
+    /// Clears active search query, match list, and cursor.
+    fn clear_search(&mut self) {
+        self.query.clear();
+        self.search_matches.clear();
+        self.search_cursor = 0;
+    }
+
+    /// Recomputes search matches for [`Self::query`] and focuses the top match.
+    fn update_search(&mut self) {
+        self.search_matches = search_nodes(&self.graph, &self.query);
+        self.search_cursor = 0;
+        if let Some(&idx) = self.search_matches.first() {
+            self.selected = Some(idx);
+            self.center_on(idx);
+        }
+    }
+
+    /// Cycles [`Self::search_cursor`] forward or backward through
+    /// [`Self::search_matches`], selecting and centering on the match.
+    fn cycle_search(&mut self, forward: bool) {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return;
+        }
+        self.search_cursor = if forward {
+            (self.search_cursor + 1) % len
+        } else if self.search_cursor == 0 {
+            len - 1
+        } else {
+            self.search_cursor - 1
+        };
+        let idx = self.search_matches[self.search_cursor];
+        self.selected = Some(idx);
+        self.center_on(idx);
+    }
+
+    /// Cycles [`Self::selected`] through all nodes ordered by descending
+    /// degree (breaking ties by ascending index) and centers the camera.
+    fn cycle_by_degree(&mut self, forward: bool) {
+        let len = self.graph.nodes.len();
+        if len == 0 {
+            return;
+        }
+        let mut order: Vec<usize> = (0..len).collect();
+        order.sort_by(|&a, &b| {
+            self.graph.nodes[b]
+                .degree
+                .cmp(&self.graph.nodes[a].degree)
+                .then_with(|| a.cmp(&b))
+        });
+
+        let next_pos = match self
+            .selected
+            .and_then(|cur| order.iter().position(|&idx| idx == cur))
+        {
+            Some(pos) if forward => (pos + 1) % len,
+            Some(pos) => {
+                if pos == 0 {
+                    len - 1
+                } else {
+                    pos - 1
+                }
+            }
+            None if forward => 0,
+            None => len - 1,
+        };
+
+        let next = order[next_pos];
+        self.selected = Some(next);
+        self.center_on(next);
+    }
+
+    /// Centers the camera on node `idx`'s current simulation coordinates.
+    fn center_on(&mut self, idx: usize) {
+        let (wx, wy) = self.sim.pos(idx);
+        self.camera.x = wx;
+        self.camera.y = wy;
+    }
+}
+
+#[cfg(test)]
+/// Unit tests for [`App`] interaction, camera, search, and configuration.
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEventState;
+    use serde_json::json;
+
+    /// Builds a deterministic [`App`] from a JSON [`GraphInput`] value.
+    fn app_from_json(value: serde_json::Value, keep_open: bool) -> App {
+        let input: GraphInput =
+            serde_json::from_value(value).expect("valid graph input json");
+        let mut app = App::new(input, keep_open);
+        app.set_canvas_area(Rect::new(0, 0, 80, 24));
+        app
+    }
+
+    /// Constructs a press [`KeyEvent`] with no extra modifiers.
+    fn key_press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Constructs a [`MouseEvent`] with empty modifiers.
+    fn mouse_ev(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// Maps world `(wx, wy)` back to the terminal cell center nearest to it
+    /// inside `area` for hit-testing in tests.
+    fn world_to_cell(app: &App, wx: f32, wy: f32) -> (u16, u16) {
+        let area = app.canvas_area;
+        let dx = (wx - app.camera.x) / app.camera.scale;
+        let dy = (app.camera.y - wy)
+            / (app.camera.scale * app.camera.aspect_ratio());
+        let col = (f32::from(area.x) + f32::from(area.width) / 2.0 + dx - 0.5)
+            .round()
+            .clamp(
+                f32::from(area.x),
+                f32::from(area.x + area.width.saturating_sub(1)),
+            ) as u16;
+        let row = (f32::from(area.y) + f32::from(area.height) / 2.0 + dy - 0.5)
+            .round()
+            .clamp(
+                f32::from(area.y),
+                f32::from(area.y + area.height.saturating_sub(1)),
+            ) as u16;
+        (col, row)
+    }
+
+    /// Verifies left-click activates a node while left-drag moves and reheats
+    /// without activating on mouse-up.
+    #[test]
+    fn click_activates_but_drag_moves_and_reheats() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "label": "Alpha", "x": 0.0, "y": 0.0 }
+                ],
+                "edges": [],
+                "config": {
+                    "physics": { "seed": 7, "pre_settle_steps": 120 },
+                    "camera": {
+                        "initial_x": 0.0,
+                        "initial_y": 0.0,
+                        "initial_scale": 1.0
+                    }
+                }
+            }),
+            false,
+        );
+        let (col, row) = world_to_cell(&app, 0.0, 0.0);
+
+        // Plain click: Down + Up on same node activates Open.
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            col,
+            row,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            col,
+            row,
+        ));
+        assert!(app.should_quit);
+        let events = app.take_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            EngineEvent::NodeAction {
+                action: NodeAction::Open,
+                ..
+            }
+        ));
+
+        // Reset quit state and verify drag moves position & reheats without
+        // activating on release.
+        app.should_quit = false;
+        let (col, row) = {
+            let (nx, ny) = app.sim.pos(0);
+            world_to_cell(&app, nx, ny)
+        };
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            col,
+            row,
+        ));
+        let drag_col = col.saturating_add(6);
+        let drag_row = row.saturating_add(2);
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            drag_col,
+            drag_row,
+        ));
+        assert!(app.is_animating());
+        assert!(
+            app.sim.temperature() >= app.sim.config().reheat_on_drag - 1e-4
+        );
+        let expected_pos =
+            app.camera.to_world(app.canvas_area, drag_col, drag_row);
+        let actual_pos = app.sim.pos(0);
+        assert!((actual_pos.0 - expected_pos.0).abs() < 1e-4);
+        assert!((actual_pos.1 - expected_pos.1).abs() < 1e-4);
+
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            drag_col,
+            drag_row,
+        ));
+        assert!(!app.should_quit);
+        assert!(app.take_events().is_empty());
+        assert!(app.dragging.is_none());
+    }
+
+    /// Verifies background drag panning and cursor-anchored scroll zooming.
+    #[test]
+    fn panning_and_cursor_zoom() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "label": "Alpha", "x": 100.0, "y": 100.0 }
+                ],
+                "edges": [],
+                "config": {
+                    "physics": { "seed": 1 },
+                    "camera": {
+                        "initial_x": 0.0,
+                        "initial_y": 0.0,
+                        "initial_scale": 2.0,
+                        "zoom_step": 1.25
+                    }
+                }
+            }),
+            false,
+        );
+
+        // Background mouse pan.
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            10,
+            10,
+        ));
+        assert_eq!(app.panning, Some((10, 10)));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            14,
+            12,
+        ));
+        assert!((app.camera.x - (-8.0)).abs() < 1e-4);
+        assert!(
+            (app.camera.y - (4.0 * app.camera.aspect_ratio())).abs() < 1e-4
+        );
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            14,
+            12,
+        ));
+        assert!(app.panning.is_none());
+
+        // Cursor-anchored scroll zoom keeps world point under cursor steady.
+        let cursor_col = 25;
+        let cursor_row = 7;
+        let before =
+            app.camera.to_world(app.canvas_area, cursor_col, cursor_row);
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::ScrollUp,
+            cursor_col,
+            cursor_row,
+        ));
+        let after_in =
+            app.camera.to_world(app.canvas_area, cursor_col, cursor_row);
+        assert!((before.0 - after_in.0).abs() < 1e-3);
+        assert!((before.1 - after_in.1).abs() < 1e-3);
+
+        let scale_after_in = app.camera.scale;
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::ScrollDown,
+            cursor_col,
+            cursor_row,
+        ));
+        assert!(app.camera.scale > scale_after_in);
+    }
+
+    /// Verifies `/` search mode typing, cycling, backspace, and `Enter` open.
+    #[test]
+    fn search_mode_and_enter_activates_match() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "alpha", "label": "Alpha", "x": -10.0, "y": 5.0 },
+                    { "id": "beta", "label": "Beta", "x": 15.0, "y": -8.0 }
+                ],
+                "edges": [],
+                "config": { "physics": { "seed": 3, "pre_settle_steps": 0 } }
+            }),
+            false,
+        );
+
+        app.handle_key(key_press(KeyCode::Char('/')));
+        assert_eq!(app.mode, InputMode::Search);
+
+        for ch in ['b', 'e', 't'] {
+            app.handle_key(key_press(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.query, "bet");
+        assert_eq!(app.search_matches, vec![1]);
+        assert_eq!(app.selected, Some(1));
+        let pos_1 = app.sim.pos(1);
+        assert!((app.camera.x - pos_1.0).abs() < 1e-4);
+        assert!((app.camera.y - pos_1.1).abs() < 1e-4);
+
+        app.handle_key(key_press(KeyCode::Backspace));
+        assert_eq!(app.query, "be");
+        assert_eq!(app.selected, Some(1));
+
+        app.handle_key(key_press(KeyCode::Enter));
+        assert_eq!(app.mode, InputMode::Normal);
+        assert!(app.should_quit);
+        let events = app.take_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            EngineEvent::NodeAction {
+                action: NodeAction::Open,
+                id,
+                ..
+            } if id == "beta"
+        ));
+    }
+
+    /// Verifies `hjkl`, `p`, `L`, `?`, and `q` keybindings including query
+    /// clearing on first `q`/`Esc` and help overlay dismissal.
+    #[test]
+    fn normal_mode_keys_pan_pin_labels_help_and_quit() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "label": "Alpha", "x": 0.0, "y": 0.0 }
+                ],
+                "edges": [],
+                "initial_focus": "a",
+                "config": {
+                    "physics": { "seed": 5, "pre_settle_steps": 120 },
+                    "camera": {
+                        "initial_x": 0.0,
+                        "initial_y": 0.0,
+                        "initial_scale": 1.0,
+                        "pan_step_cols": 5.0
+                    }
+                }
+            }),
+            false,
+        );
+
+        // Release events must be ignored.
+        let mut release_q = key_press(KeyCode::Char('q'));
+        release_q.kind = KeyEventKind::Release;
+        release_q.state = KeyEventState::NONE;
+        app.handle_key(release_q);
+        assert!(!app.should_quit);
+
+        // hjkl panning.
+        app.handle_key(key_press(KeyCode::Char('l')));
+        assert!((app.camera.x - 5.0).abs() < 1e-4);
+        app.handle_key(key_press(KeyCode::Char('h')));
+        assert!(app.camera.x.abs() < 1e-4);
+        app.handle_key(key_press(KeyCode::Char('k')));
+        assert!((app.camera.y - 5.0 * app.camera.aspect_ratio()).abs() < 1e-4);
+        app.handle_key(key_press(KeyCode::Char('j')));
+        assert!(app.camera.y.abs() < 1e-4);
+
+        // Pin toggle + reheat.
+        assert!(!app.sim.is_pinned(0));
+        app.handle_key(key_press(KeyCode::Char('p')));
+        assert!(app.sim.is_pinned(0));
+        assert!(app.sim.temperature() >= app.sim.config().reheat_on_pin - 1e-4);
+
+        // Label mode cycle.
+        assert_eq!(app.label_mode, LabelMode::Auto);
+        app.handle_key(key_press(KeyCode::Char('L')));
+        assert_eq!(app.label_mode, LabelMode::All);
+
+        // Help toggle and dismissal with 'q' without quitting app.
+        app.handle_key(key_press(KeyCode::Char('?')));
+        assert!(app.show_help);
+        app.handle_key(key_press(KeyCode::Char('q')));
+        assert!(!app.show_help);
+        assert!(!app.should_quit);
+
+        // Active query cleared on first 'q', then second 'q' quits.
+        app.query = "al".to_string();
+        app.search_matches = vec![0];
+        app.handle_key(key_press(KeyCode::Char('q')));
+        assert!(app.query.is_empty());
+        assert!(!app.should_quit);
+
+        app.handle_key(key_press(KeyCode::Char('q')));
+        assert!(app.should_quit);
+        assert_eq!(app.take_events(), vec![EngineEvent::Quit]);
+    }
+
+    /// Verifies `keep_open = true` leaves `should_quit == false` on activation.
+    #[test]
+    fn keep_open_prevents_quit_on_activation() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "label": "Alpha" }
+                ],
+                "edges": [],
+                "initial_focus": "a"
+            }),
+            true,
+        );
+
+        app.handle_key(key_press(KeyCode::Char('v')));
+        assert!(!app.should_quit);
+        let events = app.take_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            EngineEvent::NodeAction {
+                action: NodeAction::Vsplit,
+                ..
+            }
+        ));
+    }
+
+    /// Verifies external `UiConfig`, `CameraConfig`, and `PhysicsConfig`
+    /// overrides flow into `App`, `node_radius`, `frame_interval`, and `sim`.
+    #[test]
+    fn external_config_overrides_are_applied() {
+        let app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "label": "Alpha", "size": 2.0 },
+                    { "id": "b", "label": "Beta" }
+                ],
+                "edges": [
+                    { "source": "a", "target": "b" }
+                ],
+                "config": {
+                    "physics": {
+                        "seed": 99,
+                        "pre_settle_steps": 5,
+                        "steps_per_frame": 7,
+                        "reheat_on_key": 0.9
+                    },
+                    "camera": {
+                        "initial_x": 3.0,
+                        "initial_y": -4.0,
+                        "initial_scale": 2.5,
+                        "hit_radius_cells": 4.0
+                    },
+                    "ui": {
+                        "label_mode": "focus_only",
+                        "node_base_radius": 1.0,
+                        "node_degree_scale": 0.5,
+                        "node_min_visual_scale": 0.5,
+                        "active_fps": 50,
+                        "idle_poll_ms": 250
+                    }
+                }
+            }),
+            false,
+        );
+
+        assert!(!app.needs_initial_fit);
+        assert_eq!(app.label_mode, LabelMode::FocusOnly);
+        assert_eq!(app.sim.config().steps_per_frame, 7);
+        assert!((app.sim.config().reheat_on_key - 0.9).abs() < 1e-5);
+        assert!((app.camera.x - 3.0).abs() < 1e-5);
+        assert!((app.camera.y - (-4.0)).abs() < 1e-5);
+        assert!((app.camera.scale - 2.5).abs() < 1e-5);
+
+        // Radius = (1.0 + sqrt(1) * 0.5) * size * scale = 1.5 * 2.0 * 2.5 = 7.5
+        assert!((app.node_radius(0) - 7.5).abs() < 1e-4);
+
+        let interval = app.frame_interval();
+        if app.is_animating() {
+            assert_eq!(interval, Duration::from_millis(20));
+        } else {
+            assert_eq!(interval, Duration::from_millis(250));
+        }
+    }
+
+    /// Verifies live `EngineCommand` mutations preserve positions, update
+    /// focus, mutate topology, merge config, and toggle grid cleanly.
+    #[test]
+    fn live_commands_mutate_graph_smoothly() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "label": "Alpha", "x": 4.0, "y": 8.0 },
+                    { "id": "b", "label": "Beta", "x": -4.0, "y": -8.0 }
+                ],
+                "edges": [
+                    { "source": "a", "target": "b" }
+                ],
+                "config": {
+                    "physics": { "pre_settle_steps": 0, "seed": 7 }
+                }
+            }),
+            true,
+        );
+
+        // Toggle grid with 'g'.
+        assert!(app.ui.show_grid);
+        app.handle_key(key_press(KeyCode::Char('g')));
+        assert!(!app.ui.show_grid);
+
+        // SetActive marks node active and selects it.
+        app.apply_command(EngineCommand::SetActive {
+            id: Some("b".into()),
+            center: true,
+        });
+        assert!(app.graph.nodes[1].active);
+        assert_eq!(app.selected, Some(1));
+        assert!((app.camera.x - (-4.0)).abs() < 1e-4);
+
+        // UpsertNodes adds node `c` without moving `a` or `b`.
+        app.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "upsert_nodes",
+                "nodes": [{ "id": "c", "label": "Gamma" }]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.graph.nodes.len(), 3);
+        assert_eq!(app.sim.pos(0), (4.0, 8.0));
+        assert_eq!(app.sim.pos(1), (-4.0, -8.0));
+
+        // UpsertEdges and RemoveEdges update node degrees.
+        app.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "upsert_edges",
+                "edges": [{ "source": "a", "target": "c" }]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.graph.nodes[0].degree, 2);
+        assert_eq!(app.graph.nodes[2].degree, 1);
+
+        app.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "remove_edges",
+                "edges": [{ "source": "a", "target": "c" }]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.graph.nodes[2].degree, 0);
+
+        // RemoveNodes drops `c` cleanly.
+        app.apply_command(EngineCommand::RemoveNodes {
+            ids: vec!["c".into()],
+            reheat: None,
+        });
+        assert_eq!(app.graph.nodes.len(), 2);
+
+        // ReplaceGraph preserves `a` position & spawns `d` near `a`.
+        app.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "replace_graph",
+                "nodes": [
+                    { "id": "a" },
+                    { "id": "d" }
+                ],
+                "edges": [
+                    { "source": "a", "target": "d" }
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.sim.pos(0), (4.0, 8.0));
+        let (dx, dy) = (app.sim.pos(1).0 - 4.0, app.sim.pos(1).1 - 8.0);
+        assert!(dx.hypot(dy) < 9.0);
+
+        // UpdateConfig merges live UI & theme changes.
+        app.apply_command(EngineCommand::UpdateConfig {
+            config: json!({
+                "ui": { "title": "live-title", "show_grid": true },
+                "theme": { "accent": "#112233" }
+            }),
+        });
+        assert_eq!(app.ui.title, "live-title");
+        assert!(app.ui.show_grid);
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x11, 0x22, 0x33),
+        );
+
+        app.apply_command(EngineCommand::Quit);
+        assert!(app.should_quit);
+    }
+}
