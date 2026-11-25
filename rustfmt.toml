@@ -1,0 +1,6 @@
+# Mirrors .prettierrc: 4-space indentation, 80-char width, Unix LF endings.
+max_width = 80
+tab_spaces = 4
+hard_tabs = false
+newline_style = "Unix"
+edition = "2024"
