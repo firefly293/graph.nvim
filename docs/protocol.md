@@ -1,0 +1,329 @@
+# `graph-engine` Protocol & CLI Reference
+
+`graph-engine` is a standalone, editor-agnostic force-directed graph physics
+and Braille terminal renderer. Hosts supply graph topology and configuration
+overrides as JSON, stream optional live updates via NDJSON commands, and consume
+NDJSON interaction events.
+
+---
+
+## 1. Command-Line Interface
+
+```text
+graph-engine [OPTIONS]
+```
+
+| Flag | Argument | Description |
+| --- | --- | --- |
+| `-i`, `--input` | `<PATH>` | Read `GraphInput` JSON from `<PATH>`, or `-` for `stdin`. |
+| `-c`, `--config` | `<PATH>` | Deep-merge a partial `GraphConfig` JSON file over `input.config`. |
+| `-o`, `--output` | `<PATH>` | Append NDJSON `EngineEvent` lines to `<PATH>`, flushed immediately. |
+| `--commands` | `<PATH>` | Tail live NDJSON `EngineCommand` lines from `<PATH>` (regular file or Unix FIFO). |
+| `--demo` | — | Launch with the built-in multi-cluster demo graph (4 components + 5 orphans). |
+| `--keep-open` | — | Keep running after node activation instead of exiting immediately. |
+| `--stdout` | — | Print collected NDJSON `EngineEvent` lines to `stdout` after restoring the terminal. |
+| `-h`, `--help` | — | Print CLI usage summary and exit. |
+| `-V`, `--version` | — | Print `graph-engine <version>` and exit. |
+
+If neither `--input` nor `--demo` is passed, `graph-engine` reads from `stdin`
+when `stdin` is piped (non-TTY), or falls back to the built-in demo graph when
+`stdin` is a TTY.
+
+---
+
+## 2. Config Precedence & Deep Merge
+
+Configuration values resolve with the following precedence (lowest to highest):
+
+```text
+built-in defaults  <  input.config  <  --config <PATH>  <  update_config (live)
+```
+
+When `--config` or `update_config` is applied:
+
+1. The active `GraphConfig` is serialized to a JSON object tree.
+2. `merge_json` recursively merges the overlay JSON object into it:
+   - Nested objects (`physics`, `camera`, `ui`, `theme`, `theme.group_colors`)
+     are merged key-by-key rather than overwritten whole.
+   - Scalar fields, arrays, and `null` values replace the matching key.
+3. The merged object is deserialized back into `GraphConfig`, preserving
+   defaults for any omitted fields.
+
+---
+
+## 3. JSON Input Schema (`GraphInput`)
+
+```json
+{
+    "nodes": [],
+    "edges": [],
+    "initial_focus": "optional-node-id",
+    "config": {
+        "physics": {},
+        "camera": {},
+        "ui": {},
+        "theme": {}
+    }
+}
+```
+
+### 3.1 `nodes` (`NodeInput[]`)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | `string` | required | Unique node identifier (empty or duplicate IDs are skipped). |
+| `label` | `string \| null` | `id` | Display label shown on canvas and in search. |
+| `subtitle` | `string \| null` | `id` | Secondary line shown in the footer and matched by search. |
+| `group` | `string \| null` | `null` | Semantic group or file extension (used for group color lookup). |
+| `color` | `string \| null` | `null` | Explicit hex color (`#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB`). |
+| `size` | `number \| null` | `1.0` | Visual radius multiplier clamped to `0.4..=3.0` (alias: `weight`). |
+| `active` | `boolean` | `false` | Highlights the node with `theme.accent` + `theme.halo` and keeps its label visible. |
+| `pinned` | `boolean` | `false` | Whether the node starts pinned in place. |
+| `x`, `y` | `number \| null` | `null` | Optional initial world coordinates (random scatter if omitted). |
+| `tags` | `string[]` | `[]` | Extra keywords indexed by fuzzy search. |
+| `metadata` | `any` | `null` | Arbitrary JSON value echoed back verbatim in `node_action` events. |
+
+### 3.2 `edges` (`EdgeInput[]`)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `source` | `string` | required | Source node ID (alias: `from`). |
+| `target` | `string` | required | Target node ID (alias: `to`). |
+| `weight` | `number \| null` | `1.0` | Spring stiffness multiplier clamped to `0.1..=10.0`. |
+| `color` | `string \| null` | `null` | Optional explicit edge hex color overriding `theme.edge`. |
+| `label` | `string \| null` | `null` | Optional edge label reserved for caller metadata. |
+
+Dangling edges, self-loops, and duplicate undirected pairs `(a, b)` / `(b, a)`
+are ignored/merged (keeping the strongest weight) when building the graph.
+
+### 3.3 `config.physics` (`PhysicsConfig`)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `link_length` | `number` | `9.0` | Target resting edge length in world units. |
+| `repulsion` | `number` | `120.0` | All-pairs repulsive force constant. |
+| `spring` | `number` | `0.08` | Hooke spring stiffness along edges. |
+| `gravity` | `number` | `0.015` | Central gravity pulling components toward the origin. |
+| `damping` | `number` | `0.82` | Velocity damping multiplier per step (`0.0..1.0`). |
+| `max_speed` | `number` | `4.0` | Maximum node speed per step in world units. |
+| `cooling` | `number` | `0.992` | Multiplicative temperature decay per step. |
+| `settled_threshold` | `number` | `0.02` | Temperature below which the simulation is settled. |
+| `steps_per_frame` | `integer` | `3` | Physics integration steps per rendered frame. |
+| `pre_settle_steps` | `integer` | `80` | Warm-up steps executed before the first frame. |
+| `reheat_on_drag` | `number` | `0.4` | Temperature boost when dragging a node. |
+| `drag_min_temperature` | `number` | `0.25` | Minimum temperature maintained while dragging. |
+| `reheat_on_pin` | `number` | `0.3` | Temperature boost when toggling a node's pin state. |
+| `reheat_on_key` | `number` | `0.8` | Temperature boost on `r` (reheat) or `R` (scatter). |
+| `reheat_on_update` | `number` | `0.35` | Temperature boost applied after live graph mutations. |
+| `scatter_settle_steps` | `integer` | `30` | Immediate settling steps run after re-scattering. |
+| `min_repulsion_dist_sq` | `number` | `0.25` | Minimum squared distance clamp for repulsion. |
+| `initial_spread_factor` | `number` | `0.6` | Multiplier controlling initial scatter radius. |
+| `seed` | `integer \| null` | `null` | Optional deterministic PRNG seed (`null` uses wall-clock time). |
+
+### 3.4 `config.camera` (`CameraConfig`)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `min_scale` | `number` | `0.04` | Minimum zoom scale (world units per column). |
+| `max_scale` | `number` | `50.0` | Maximum zoom scale. |
+| `fit_min_scale` | `number` | `0.2` | Minimum scale chosen by fit-to-graph. |
+| `zoom_step` | `number` | `1.2` | Multiplicative zoom factor per wheel/key step. |
+| `pan_step_cols` | `number` | `4.0` | Pan step in terminal columns per keyboard pan. |
+| `aspect_ratio` | `number` | `2.0` | Terminal cell height-to-width compensation (`0.5..4.0`). |
+| `fit_padding_cols` | `integer` | `4` | Horizontal margin in columns for fit-to-graph. |
+| `fit_padding_rows` | `integer` | `4` | Vertical margin in rows for fit-to-graph. |
+| `hit_radius_cells` | `number` | `2.5` | Pointer hit-testing radius in terminal cells. |
+| `initial_x` | `number \| null` | `null` | Optional initial camera center X coordinate. |
+| `initial_y` | `number \| null` | `null` | Optional initial camera center Y coordinate. |
+| `initial_scale` | `number \| null` | `null` | Optional initial zoom scale. |
+
+### 3.5 `config.ui` (`UiConfig`)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `title` | `string` | `"graph.nvim"` | Header title text. |
+| `badge_icon` | `string` | `"◈"` | Leading icon rendered before `title`. |
+| `show_header` | `boolean` | `true` | Show title/counts/search on top border or bar. |
+| `show_footer` | `boolean` | `true` | Show focus/status/badges on bottom border or bar. |
+| `show_hints` | `boolean` | `true` | Show `? help` / keybind hints. |
+| `show_settling` | `boolean` | `true` | Show `settling_text` while physics is active. |
+| `show_label_mode_badge` | `boolean` | `true` | Show `labels:<mode>` indicator in the footer. |
+| `show_zoom_badge` | `boolean` | `true` | Show `<pct>%` zoom badge in the footer. |
+| `show_border` | `boolean` | `true` | Frame the canvas with an outer hairline border. |
+| `border_style` | `string` | `"rounded"` | `"rounded"`, `"plain"`, or `"none"`. |
+| `show_grid` | `boolean` | `true` | Draw subtle world-space background dot grid. |
+| `grid_spacing` | `number` | `16.0` | World-unit spacing between background grid dots. |
+| `node_style` | `string` | `"solid"` | `"solid"` (filled orb) or `"ring"` (outline + center dot). |
+| `label_position` | `string` | `"below"` | `"below"` (centered under node) or `"right"`. |
+| `settling_text` | `string` | `"settling..."` | Indicator text while cooling. |
+| `empty_message` | `string` | `"no nodes to graph"` | Footer text shown when the graph has no nodes. |
+| `header_hints` | `string \| null` | `null` | Custom hint string for borderless mode. |
+| `label_mode` | `string` | `"auto"` | `"auto"`, `"all"`, or `"focus_only"` (alias `"focus"`). |
+| `label_zoom_threshold` | `number` | `0.45` | Scale threshold below which `auto` shows all labels. |
+| `hub_min_degree` | `integer` | `4` | Minimum degree for always-visible hub labels in `auto` mode. |
+| `node_base_radius` | `number` | `0.6` | Base node circle radius in world units. |
+| `node_degree_scale` | `number` | `0.45` | Extra radius scaling per `sqrt(degree)`. |
+| `node_min_visual_scale` | `number` | `0.35` | Minimum visual radius scale when zoomed out. |
+| `pinned_ring_ratio` | `number` | `0.55` | Inner ring radius ratio for pinned nodes. |
+| `active_halo_ratio` | `number` | `1.45` | Outer halo radius ratio for active nodes. |
+| `focus_halo_ratio` | `number` | `1.38` | Outer halo radius ratio for the focused node. |
+| `orphan_size_scale` | `number` | `0.78` | Radius multiplier applied to `degree == 0` orphan nodes. |
+| `label_offset_scale` | `number` | `1.0` | Label offset multiplier scaled by `camera.scale`. |
+| `marker` | `string` | `"braille"` | `"braille"`, `"dot"`, `"half_block"`, `"block"`, or `"bar"`. |
+| `active_fps` | `integer` | `60` | Frame rate target while physics is active. |
+| `idle_poll_ms` | `integer` | `100` | Event poll timeout in milliseconds when settled. |
+| `command_poll_ms` | `integer` | `25` | Poll interval in milliseconds for live `--commands` updates. |
+
+### 3.6 `config.theme` (`ThemeConfig`)
+
+All color fields accept `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex strings.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `bg`, `fg`, `dim` | `string?` | Canvas background, primary foreground, and muted foreground. |
+| `accent`, `accent2` | `string?` | Active node accent and focused/selected highlight accent. |
+| `edge`, `edge_active` | `string?` | Resting edge color and focused-edge highlight color. |
+| `border`, `grid`, `halo` | `string?` | Outer border, background dot grid, and active-node halo colors. |
+| `pinned` | `string?` | Inner ring color drawn on pinned nodes. |
+| `status_bg`, `status_fg` | `string?` | Borderless header/footer status bar background and foreground. |
+| `badge_bg`, `badge_fg` | `string?` | Badge background and foreground overrides. |
+| `help_bg`, `help_fg`, `help_border` | `string?` | Centered help popup background, text, and border colors. |
+| `edge_mix` | `number?` | Blend factor (`0.0..1.0`) between `bg` and `fg` for default `edge`. |
+| `edge_dim_factor` | `number?` | Dim factor toward `bg` for non-incident edges when focused. |
+| `node_dim_factor` | `number?` | Dim factor toward `bg` for non-neighbor nodes when focused. |
+| `label_dim_factor` | `number?` | Dim factor toward `bg` for unfocused labels. |
+| `group_colors` | `map<string, string>` | Per-group hex overrides (e.g. `{"rs": "#ff9e64"}`). |
+| `fallback_palette` | `string[]?` | Hex palette used via deterministic hash for unknown groups. |
+
+---
+
+## 4. Live Inbound Commands (`EngineCommand`)
+
+When `--commands <PATH>` is passed, `graph-engine` continuously reads
+newline-delimited JSON objects tagged by `"cmd"`. Surviving nodes preserve
+their current `(x, y)` coordinates, velocities, and pin states, while newly
+added nodes spawn near their connected neighbors (or around the outer perimeter
+if disconnected) and gently reheat physics for smooth morphing.
+
+| `"cmd"` | Fields | Behavior |
+| --- | --- | --- |
+| `"set_active"` | `id?: string`, `center?: bool` | Marks `id` as active (or clears active if `null`), optionally centering camera. |
+| `"focus_node"` | `id: string`, `center?: bool` | Selects `id` (defaults `center: true`) and optionally centers camera. |
+| `"upsert_nodes"` | `nodes: NodeInput[]`, `reheat?: number` | Adds new nodes or updates metadata/group/label of existing nodes in place. |
+| `"remove_nodes"` | `ids: string[]`, `reheat?: number` | Removes nodes and incident edges while preserving remaining layout. |
+| `"upsert_edges"` | `edges: EdgeInput[]`, `reheat?: number` | Inserts or updates edges by node ID and reheats gently. |
+| `"remove_edges"` | `edges: {source, target}[]`, `reheat?: number` | Removes edges and reheats gently. |
+| `"replace_graph"` | `nodes`, `edges`, `initial_focus?`, `reheat?`, `fit?` | Replaces topology while preserving positions of surviving IDs. |
+| `"update_config"` | `config: object` | Deep-merges partial `GraphConfig` overrides live. |
+| `"fit"` | — | Fits the camera viewport to current graph bounds. |
+| `"quit"` | — | Emits `quit` and exits cleanly. |
+
+Example live updates appended by a Neovim wrapper:
+
+```json
+{"cmd":"set_active","id":"lua/graph/engine.lua","center":false}
+{"cmd":"upsert_nodes","nodes":[{"id":"lua/graph/new.lua","label":"new.lua","group":"lua"}]}
+{"cmd":"upsert_edges","edges":[{"source":"lua/graph/init.lua","target":"lua/graph/new.lua"}]}
+{"cmd":"update_config","config":{"ui":{"show_grid":false},"theme":{"accent":"#9ece6a"}}}
+```
+
+---
+
+## 5. NDJSON Output Events (`EngineEvent`)
+
+Each emitted event is serialized as a single JSON line (`\n`-terminated) and
+tagged by `"event"`.
+
+### 5.1 `node_action`
+
+Emitted when the user activates a node (`Enter`, `v`, `s`, `t`, or left-click).
+
+```json
+{
+    "event": "node_action",
+    "action": "open",
+    "id": "lua/graph/init.lua",
+    "label": "init.lua",
+    "metadata": {
+        "path": "lua/graph/init.lua"
+    }
+}
+```
+
+Valid `action` values: `"open"`, `"vsplit"`, `"split"`, `"tab"`, `"select"`.
+Unless `--keep-open` is set, activating a node also exits the engine cleanly.
+
+### 5.2 `quit`
+
+Emitted when the user quits via `q` or `Esc` (outside search/help popups) or
+via `{"cmd":"quit"}`.
+
+```json
+{
+    "event": "quit"
+}
+```
+
+---
+
+## 6. Interactive Controls
+
+### Mouse
+
+| Input | Action |
+| --- | --- |
+| Left click (no drag) | Emit `"open"` `node_action` for node under cursor |
+| Left drag (on node) | Move node interactively and reheat local layout |
+| Left drag (on canvas) | Pan viewport |
+| Right click (on node) | Toggle pin on node |
+| Scroll up / down | Zoom in / out anchored at cursor cell |
+
+### Keyboard
+
+| Key | Action |
+| --- | --- |
+| `h` / `j` / `k` / `l` or Arrow keys | Pan viewport |
+| `+` / `=` / `-` | Zoom in / out around viewport center |
+| `f` / `0` | Fit entire graph into viewport |
+| `Tab` / `Shift-Tab` | Cycle focus across nodes (or search matches in search mode) |
+| `Enter` / `v` / `s` / `t` | Emit `open` / `vsplit` / `split` / `tab` for focused node |
+| `/` | Enter fuzzy search mode (`Enter` open, `Esc` cancel) |
+| `p` | Toggle pin on focused node |
+| `L` | Cycle label visibility (`auto` -> `all` -> `focus`) |
+| `g` | Toggle background dot grid |
+| `r` / `R` | Reheat physics / re-scatter unpinned nodes |
+| `?` | Toggle centered help overlay |
+| `q` / `Esc` | Clear active search query, dismiss help, or quit engine |
+
+---
+
+## 7. Neovim `:terminal` Live Integration Pattern
+
+Running `graph-engine` with `--keep-open`, `--output`, and `--commands` allows
+a persistent Neovim split/floating drawer to reflect buffer switches and file
+edits in real time without restarting the binary:
+
+```lua
+local input_path = vim.fn.tempname() .. ".json"
+local output_path = vim.fn.tempname() .. ".ndjson"
+local cmd_path = vim.fn.tempname() .. ".cmd.ndjson"
+local config_path = vim.fn.tempname() .. ".cfg.json"
+
+vim.fn.writefile({ vim.json.encode(graph_input) }, input_path)
+vim.fn.writefile({ vim.json.encode(user_config) }, config_path)
+vim.fn.writefile({}, cmd_path)
+
+local cmd = {
+    "graph-engine",
+    "--input", input_path,
+    "--config", config_path,
+    "--output", output_path,
+    "--commands", cmd_path,
+    "--keep-open",
+}
+
+-- Push live updates whenever Neovim switches buffers or saves files:
+local function send_command(tbl)
+    vim.fn.writefile({ vim.json.encode(tbl) }, cmd_path, "a")
+end
+```
