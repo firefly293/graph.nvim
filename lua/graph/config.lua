@@ -1,0 +1,152 @@
+--- Configuration schema, defaults, and merging helpers for graph.nvim.
+
+local M = {}
+
+---@class GraphFloatConfig
+---@field width number Fractional (<1) or column width of the float window.
+---@field height number Fractional (<1) or row height of the float window.
+---@field border string|table Window border ("none" avoids double border).
+
+---@class GraphSplitConfig
+---@field width? number Fractional (<1) or column width for vertical splits.
+---@field height? number Fractional (<1) or row height for horizontal splits.
+---@field side string Placement side ("left"|"right" or "top"|"bottom").
+
+---@class GraphWindowConfig
+---@field mode string Default window mode ("float"|"vsplit"|"split"|"tab").
+---@field float GraphFloatConfig Floating window options.
+---@field vsplit GraphSplitConfig Vertical split options.
+---@field split GraphSplitConfig Horizontal split options.
+
+---@class GraphLiveConfig
+---@field enabled boolean Enable live --commands channel when persistent.
+---@field follow_buffer boolean Send set_active on BufEnter inside root.
+---@field center_on_buf_enter boolean Pan camera when following buffer focus.
+---@field rescan_on_save boolean Re-scan project and replace_graph on save.
+---@field debounce_ms integer Debounce delay for BufWritePost rescans.
+---@field sync_colorscheme boolean Extract colors from active colorscheme.
+
+---@class GraphProjectConfig
+---@field max_files integer Maximum files included in a project scan.
+---@field max_read_bytes integer Bytes read per file when extracting links.
+---@field use_git boolean Prefer git ls-files when inside a git repo.
+---@field ignore_dirs string[] Directory names skipped during fallback scan.
+---@field extensions string[] File extensions included in the code graph.
+
+---@class GraphConfig
+---@field binary_path? string Explicit path to the graph-engine executable.
+---@field provider string Default graph provider name.
+---@field window GraphWindowConfig Window layout configuration.
+---@field live GraphLiveConfig Live update and colorscheme sync behavior.
+---@field project GraphProjectConfig Built-in code project scanner options.
+---@field engine table Pass-through config merged for graph-engine --config.
+
+---@type GraphConfig
+M.defaults = {
+    binary_path = nil,
+    provider = "project",
+    window = {
+        mode = "float",
+        float = {
+            width = 0.85,
+            height = 0.85,
+            border = "none",
+        },
+        vsplit = {
+            width = 0.38,
+            side = "right",
+        },
+        split = {
+            height = 0.40,
+            side = "bottom",
+        },
+    },
+    live = {
+        enabled = true,
+        follow_buffer = true,
+        center_on_buf_enter = false,
+        rescan_on_save = true,
+        debounce_ms = 250,
+        sync_colorscheme = true,
+    },
+    project = {
+        max_files = 1000,
+        max_read_bytes = 65536,
+        use_git = true,
+        ignore_dirs = {
+            ".git",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".venv",
+            "__pycache__",
+            ".next",
+        },
+        extensions = {
+            "rs",
+            "lua",
+            "py",
+            "js",
+            "jsx",
+            "ts",
+            "tsx",
+            "mjs",
+            "cjs",
+            "go",
+            "c",
+            "h",
+            "cpp",
+            "hpp",
+            "cc",
+            "md",
+            "toml",
+            "json",
+        },
+    },
+    engine = {
+        physics = {},
+        camera = {},
+        ui = {},
+        theme = {},
+    },
+}
+
+---@type GraphConfig|nil
+local current = nil
+
+--- Configures graph.nvim by deep-merging `opts` over `M.defaults`.
+---@param opts? table User configuration overrides.
+---@return GraphConfig
+function M.setup(opts)
+    local base = vim.deepcopy(M.defaults)
+    if opts ~= nil then
+        current = vim.tbl_deep_extend("force", base, opts)
+    else
+        current = base
+    end
+    return current
+end
+
+--- Returns the active plugin configuration, initializing defaults if needed.
+---@return GraphConfig
+function M.get()
+    if current == nil then
+        return M.setup(nil)
+    end
+    return current
+end
+
+--- Returns a fresh merged copy of the active config and `overrides` without
+--- mutating stored state.
+---@param overrides? table Temporary per-call overrides.
+---@return GraphConfig
+function M.merge(overrides)
+    local base = vim.deepcopy(M.get())
+    if overrides ~= nil then
+        return vim.tbl_deep_extend("force", base, overrides)
+    end
+    return base
+end
+
+return M
