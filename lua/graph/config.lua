@@ -14,6 +14,7 @@ local M = {}
 
 ---@class GraphWindowConfig
 ---@field mode string Default window mode ("float"|"vsplit"|"split"|"tab").
+---@field enable_mouse_hover boolean Enable mousemoveevent in graph window.
 ---@field float GraphFloatConfig Floating window options.
 ---@field vsplit GraphSplitConfig Vertical split options.
 ---@field split GraphSplitConfig Horizontal split options.
@@ -47,6 +48,7 @@ M.defaults = {
     provider = "project",
     window = {
         mode = "float",
+        enable_mouse_hover = true,
         float = {
             width = 0.85,
             height = 0.85,

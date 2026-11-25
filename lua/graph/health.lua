@@ -43,6 +43,14 @@ function M.check()
         vim.health.info("git not found; using built-in vim.uv file walker")
     end
 
+    if vim.o.mouse == "" then
+        vim.health.warn(
+            "mouse is disabled (mouse=''); hover, drag, and scroll require it"
+        )
+    else
+        vim.health.ok("mouse enabled (" .. vim.o.mouse .. ")")
+    end
+
     vim.health.info(
         "Registered providers: " .. table.concat(providers.list(), ", ")
     )

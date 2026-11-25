@@ -26,6 +26,8 @@ local uv = vim.uv or vim.loop
 ---@field poll_timer userdata|nil Fallback `uv_timer_t` polling events.
 ---@field save_timer userdata|nil Debounce timer for `BufWritePost` rescans.
 ---@field augroup integer|nil Autocmd group ID for live hooks.
+---@field hover_augroup integer|nil Autocmd group ID scoping mousemoveevent.
+---@field prev_mousemoveevent boolean|nil Original `vim.o.mousemoveevent` value.
 ---@field stopped boolean Guard preventing double cleanup.
 
 ---@type GraphSession|nil
@@ -124,6 +126,16 @@ local function cleanup_session(session)
     if session.augroup then
         pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
         session.augroup = nil
+    end
+
+    if session.hover_augroup then
+        pcall(vim.api.nvim_del_augroup_by_id, session.hover_augroup)
+        session.hover_augroup = nil
+    end
+
+    if session.prev_mousemoveevent ~= nil then
+        vim.o.mousemoveevent = session.prev_mousemoveevent
+        session.prev_mousemoveevent = nil
     end
 
     if session.job_id and session.job_id > 0 then
@@ -369,6 +381,42 @@ local function attach_live_autocmds(session)
     end
 end
 
+--- Scopes `vim.o.mousemoveevent = true` to when `session.win_handle.win` has
+--- focus so Neovim emits `\x1b[?1003h` hover motion to the terminal PTY
+--- without disrupting multi-key mappings in normal editing windows.
+---@param session GraphSession
+local function attach_hover_autocmds(session)
+    local group = vim.api.nvim_create_augroup(
+        "GraphNvimHover_" .. session.id,
+        { clear = true }
+    )
+    session.hover_augroup = group
+
+    vim.api.nvim_create_autocmd("WinEnter", {
+        group = group,
+        callback = function()
+            if session.stopped then
+                return
+            end
+            if vim.api.nvim_get_current_win() == session.win_handle.win then
+                vim.o.mousemoveevent = true
+            end
+        end,
+    })
+
+    vim.api.nvim_create_autocmd("WinLeave", {
+        group = group,
+        callback = function()
+            if
+                vim.api.nvim_get_current_win() == session.win_handle.win
+                and session.prev_mousemoveevent ~= nil
+            then
+                vim.o.mousemoveevent = session.prev_mousemoveevent
+            end
+        end,
+    })
+end
+
 --- Starts a new `graph-engine` terminal session, replacing any existing one.
 ---@param opts? table
 ---@return GraphSession|nil
@@ -409,6 +457,11 @@ function M.start(opts)
         })
     end
 
+    local enable_hover = cfg.window.enable_mouse_hover ~= false
+    local prev_mousemove = nil
+    if enable_hover then
+        prev_mousemove = vim.o.mousemoveevent
+    end
     local win_handle = window_mod.open(cfg.window, mode)
     local base_tmp = vim.fn.tempname()
     local paths = {
@@ -464,6 +517,8 @@ function M.start(opts)
         poll_timer = nil,
         save_timer = nil,
         augroup = nil,
+        hover_augroup = nil,
+        prev_mousemoveevent = prev_mousemove,
         stopped = false,
     }
     active_session = session
@@ -492,9 +547,15 @@ function M.start(opts)
     if use_live then
         attach_live_autocmds(session)
     end
+    if enable_hover then
+        attach_hover_autocmds(session)
+    end
 
     if vim.api.nvim_win_is_valid(win_handle.win) then
         vim.api.nvim_set_current_win(win_handle.win)
+        if enable_hover then
+            vim.o.mousemoveevent = true
+        end
         pcall(vim.cmd, "startinsert")
     end
 

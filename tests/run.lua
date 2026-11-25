@@ -217,6 +217,35 @@ test("binary.find detects compiled graph-engine binary", function()
     )
 end)
 
+test("session scopes mousemoveevent to focused graph window", function()
+    local session = require("graph.session")
+    vim.o.mousemoveevent = false
+
+    local s = session.start({ demo = true })
+    assert(s ~= nil, "expected demo session to start")
+    assert(vim.o.mousemoveevent == true, "mousemoveevent should enable")
+
+    -- Leaving the graph window restores the user's prior setting.
+    vim.api.nvim_set_current_win(s.win_handle.origin_win)
+    assert(vim.o.mousemoveevent == false, "WinLeave should restore setting")
+
+    -- Re-entering the graph window re-enables hover tracking.
+    vim.api.nvim_set_current_win(s.win_handle.win)
+    assert(vim.o.mousemoveevent == true, "WinEnter should re-enable hover")
+
+    session.stop()
+    assert(vim.o.mousemoveevent == false, "stop should restore mousemoveevent")
+
+    -- Opting out leaves mousemoveevent untouched.
+    local disabled = session.start({
+        demo = true,
+        config = { window = { enable_mouse_hover = false } },
+    })
+    assert(disabled ~= nil)
+    assert(vim.o.mousemoveevent == false, "opt-out must keep false")
+    session.stop()
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")
