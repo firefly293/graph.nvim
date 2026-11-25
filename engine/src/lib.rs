@@ -1,0 +1,28 @@
+//! Standalone force-directed graph physics and Braille terminal engine.
+//!
+//! Designed for `graph.nvim` yet decoupled from any specific editor or data
+//! source: callers supply nodes, edges, and optional overrides via JSON and
+//! receive structured interaction events back.
+
+pub mod app;
+pub mod camera;
+pub mod commands;
+pub mod data;
+pub mod physics;
+pub mod render;
+pub mod rng;
+pub mod search;
+pub mod terminal;
+pub mod theme;
+
+pub use app::{App, InputMode};
+pub use camera::Camera;
+pub use data::{
+    BorderStyle, CameraConfig, CanvasMarker, Edge, EdgeInput, EdgeRemoval,
+    EngineCommand, EngineEvent, Graph, GraphConfig, GraphInput, LabelMode,
+    LabelPosition, Node, NodeAction, NodeInput, NodeStyle, PhysicsConfig,
+    UiConfig, demo_graph, merge_json,
+};
+pub use physics::Simulation;
+pub use rng::Rng;
+pub use theme::{Theme, ThemeConfig};
