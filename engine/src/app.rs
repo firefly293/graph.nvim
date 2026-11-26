@@ -632,6 +632,7 @@ impl App {
                     reheat.unwrap_or(default_reheat),
                 );
                 self.restore_focus_ids(ids);
+                self.recompute_visibility();
             }
             EngineCommand::RemoveNodes { ids, reheat } => {
                 let focus_ids = self.snapshot_focus_ids();
@@ -653,6 +654,7 @@ impl App {
                     {
                         edge.a = na.min(nb);
                         edge.b = na.max(nb);
+                        edge.dir_from = edge.dir_from.and_then(|d| remap[d]);
                         next_edges.push(edge);
                     }
                 }
@@ -666,6 +668,7 @@ impl App {
                     reheat.unwrap_or(default_reheat),
                 );
                 self.restore_focus_ids(focus_ids);
+                self.recompute_visibility();
             }
             EngineCommand::UpsertEdges { edges, reheat } => {
                 let mut edge_map: HashMap<(usize, usize), usize> =
@@ -691,6 +694,7 @@ impl App {
                         .unwrap_or(1.0)
                         .clamp(0.1, 10.0);
                     let color = raw.color.as_deref().and_then(parse_hex_color);
+                    let dir_from = raw.directed.then_some(src);
                     if let Some(&idx) = edge_map.get(&key) {
                         let existing = &mut self.graph.edges[idx];
                         existing.weight = weight;
@@ -700,10 +704,12 @@ impl App {
                         if raw.label.is_some() {
                             existing.label = raw.label;
                         }
+                        existing.kind = raw.kind;
+                        existing.directed = raw.directed;
+                        existing.dir_from = dir_from;
                     } else {
                         let idx = self.graph.edges.len();
                         edge_map.insert(key, idx);
-                        let dir_from = raw.directed.then_some(src);
                         self.graph.edges.push(Edge {
                             a: key.0,
                             b: key.1,
@@ -1492,5 +1498,59 @@ mod tests {
 
         app.apply_command(EngineCommand::Quit);
         assert!(app.should_quit);
+    }
+
+    /// Verifies `UpsertNodes`, `UpsertEdges`, and `RemoveNodes` recompute
+    /// visibility bitmasks and remap directed `dir_from` indices cleanly.
+    #[test]
+    fn incremental_commands_refresh_visibility_and_dir_from() {
+        let input: GraphInput = serde_json::from_value(json!({
+            "nodes": [
+                { "id": "a" },
+                { "id": "b" },
+                { "id": "c" }
+            ],
+            "edges": [
+                { "source": "a", "target": "b" },
+                { "source": "b", "target": "c", "directed": true }
+            ],
+            "config": {
+                "filters": { "show_orphans": false }
+            }
+        }))
+        .unwrap();
+        let mut app = App::new(input, false);
+        assert_eq!(app.visible_count(), 3);
+
+        // Removing `a` makes `b` -> `c` keep valid `dir_from` after reindex.
+        app.apply_command(EngineCommand::RemoveNodes {
+            ids: vec!["a".into()],
+            reheat: None,
+        });
+        assert_eq!(app.graph.nodes.len(), 2);
+        assert_eq!(app.graph.edges[0].dir_from, Some(0));
+        assert!(app.is_visible(0) && app.is_visible(1));
+
+        // UpsertNodes adds an orphan `z` which must be hidden immediately.
+        app.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "upsert_nodes",
+                "nodes": [{ "id": "z" }]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.graph.nodes.len(), 3);
+        assert!(!app.is_visible(2));
+
+        // UpsertEdges can turn edge directedness on/off on existing pair.
+        app.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "upsert_edges",
+                "edges": [{ "source": "c", "target": "b", "directed": false }]
+            }))
+            .unwrap(),
+        );
+        assert!(!app.graph.edges[0].directed);
+        assert_eq!(app.graph.edges[0].dir_from, None);
     }
 }

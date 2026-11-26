@@ -164,6 +164,10 @@ pub struct PhysicsConfig {
     pub initial_spread_factor: f32,
     /// Optional deterministic PRNG seed (`None` uses wall-clock time).
     pub seed: Option<u64>,
+    /// Barnes-Hut opening threshold (`0.0` forces exact all-pairs repulsion).
+    pub barnes_hut_theta: f32,
+    /// Minimum node count at which Barnes-Hut quadtree repulsion activates.
+    pub barnes_hut_threshold: usize,
 }
 
 impl Default for PhysicsConfig {
@@ -188,6 +192,8 @@ impl Default for PhysicsConfig {
             min_repulsion_dist_sq: 0.25,
             initial_spread_factor: 0.6,
             seed: None,
+            barnes_hut_theta: 0.7,
+            barnes_hut_threshold: 128,
         }
     }
 }
@@ -313,6 +319,8 @@ pub struct UiConfig {
     pub show_arrows: bool,
     /// Width in columns of the collapsible right-side control drawer.
     pub drawer_width: u16,
+    /// Whether to skip overlapping screen-space node labels by priority.
+    pub label_decollide: bool,
 }
 
 impl Default for UiConfig {
@@ -352,6 +360,7 @@ impl Default for UiConfig {
             command_poll_ms: 25,
             show_arrows: true,
             drawer_width: 34,
+            label_decollide: true,
         }
     }
 }
