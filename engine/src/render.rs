@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode};
 use crate::data::{BorderStyle, LabelMode, LabelPosition, NodeStyle};
+use crate::query::resolve_group_color;
 use crate::search::search_nodes;
 use crate::theme::mix;
 
@@ -180,11 +181,13 @@ fn render_frame_border(
 fn build_top_left_line(app: &App, bg: ratatui::style::Color) -> Line<'static> {
     let icon = format!(" {} ", app.ui.badge_icon);
     let title = format!("{} ", app.ui.title);
-    let counts = format!(
-        " {} nodes · {} links ",
-        app.graph.nodes.len(),
-        app.graph.edges.len(),
-    );
+    let total = app.graph.nodes.len();
+    let vis = app.visible_count();
+    let counts = if vis < total {
+        format!(" {vis}/{total} nodes · {} links ", app.graph.edges.len())
+    } else {
+        format!(" {total} nodes · {} links ", app.graph.edges.len())
+    };
 
     Line::from(vec![
         Span::styled(
@@ -256,7 +259,9 @@ fn build_bottom_left_line(
         let dot_color = if app.hover_or_selected_is_active(idx) {
             app.theme.accent2
         } else {
-            app.theme.node_color(node.color, node.group.as_deref())
+            resolve_group_color(node, &app.groups).unwrap_or_else(|| {
+                app.theme.node_color(node.color, node.group.as_deref())
+            })
         };
         let mut spans = vec![
             Span::styled(" ● ", Style::new().fg(dot_color).bg(bg)),
@@ -337,9 +342,13 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 ctx.layer();
             }
 
-            // Layer 1: Edges.
+            // Layer 1: Edges and optional directed arrowheads.
             for edge in &app.graph.edges {
-                if edge.a >= node_count || edge.b >= node_count {
+                if edge.a >= node_count
+                    || edge.b >= node_count
+                    || !app.is_visible(edge.a)
+                    || !app.is_visible(edge.b)
+                {
                     continue;
                 }
                 let (x1, y1) = app.sim.pos(edge.a);
@@ -359,15 +368,63 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                     y2: f64::from(y2),
                     color,
                 });
+
+                if edge.directed
+                    && app.ui.show_arrows
+                    && let Some(from_idx) = edge.dir_from
+                {
+                    let to_idx =
+                        if from_idx == edge.a { edge.b } else { edge.a };
+                    let (fx, fy) = app.sim.pos(from_idx);
+                    let (tx, ty) = app.sim.pos(to_idx);
+                    let dx = tx - fx;
+                    let dy = ty - fy;
+                    let dist = dx.hypot(dy);
+                    let target_r = app.node_radius(to_idx);
+                    let min_dist = target_r + app.camera.scale * 1.5;
+                    if dist > min_dist && dist > 1e-4 {
+                        let ux = dx / dist;
+                        let uy = dy / dist;
+                        let tip_off = target_r + app.camera.scale * 0.35;
+                        let tip_x = tx - ux * tip_off;
+                        let tip_y = ty - uy * tip_off;
+                        let wing = app.camera.scale * 1.35;
+                        let cos_a = 0.883_f32;
+                        let sin_a = 0.469_f32;
+                        let lx = tip_x - (ux * cos_a - uy * sin_a) * wing;
+                        let ly = tip_y - (ux * sin_a + uy * cos_a) * wing;
+                        let rx = tip_x - (ux * cos_a + uy * sin_a) * wing;
+                        let ry = tip_y - (-ux * sin_a + uy * cos_a) * wing;
+                        ctx.draw(&Segment {
+                            x1: f64::from(tip_x),
+                            y1: f64::from(tip_y),
+                            x2: f64::from(lx),
+                            y2: f64::from(ly),
+                            color,
+                        });
+                        ctx.draw(&Segment {
+                            x1: f64::from(tip_x),
+                            y1: f64::from(tip_y),
+                            x2: f64::from(rx),
+                            y2: f64::from(ry),
+                            color,
+                        });
+                    }
+                }
             }
 
             ctx.layer();
 
             // Layer 2: Halos, filled/ring nodes, and pinned markers.
             for (i, node) in app.graph.nodes.iter().enumerate() {
+                if !app.is_visible(i) {
+                    continue;
+                }
                 let (x, y) = app.sim.pos(i);
-                let base =
-                    app.theme.node_color(node.color, node.group.as_deref());
+                let base = resolve_group_color(node, &app.groups)
+                    .unwrap_or_else(|| {
+                        app.theme.node_color(node.color, node.group.as_deref())
+                    });
                 let color = if Some(i) == focus {
                     app.theme.accent2
                 } else if node.active {
@@ -457,6 +514,9 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 mix(app.theme.fg, app.theme.bg, app.theme.label_dim_factor);
             let aspect = app.camera.aspect_ratio();
             for (i, node) in app.graph.nodes.iter().enumerate() {
+                if !app.is_visible(i) {
+                    continue;
+                }
                 let visible = match app.label_mode {
                     LabelMode::All => true,
                     LabelMode::FocusOnly => Some(i) == focus || node.active,

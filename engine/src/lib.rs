@@ -9,6 +9,7 @@ pub mod camera;
 pub mod commands;
 pub mod data;
 pub mod physics;
+pub mod query;
 pub mod render;
 pub mod rng;
 pub mod search;
@@ -19,8 +20,9 @@ pub use app::{App, InputMode};
 pub use camera::Camera;
 pub use data::{
     BorderStyle, CameraConfig, CanvasMarker, Edge, EdgeInput, EdgeRemoval,
-    EngineCommand, EngineEvent, Graph, GraphConfig, GraphInput, LabelMode,
-    LabelPosition, Node, NodeAction, NodeInput, NodeStyle, PhysicsConfig,
+    EngineCommand, EngineEvent, FilterConfig, Graph, GraphConfig, GraphInput,
+    GroupRule, LabelMode, LabelPosition, Node, NodeAction, NodeInput,
+    NodeStyle, PhysicsConfig, ProviderMeta, ProviderOption, ProviderOptionKind,
     UiConfig, demo_graph, merge_json,
 };
 pub use physics::Simulation;

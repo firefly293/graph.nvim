@@ -11,10 +11,12 @@ use ratatui::layout::Rect;
 
 use crate::camera::Camera;
 use crate::data::{
-    Edge, EngineCommand, EngineEvent, Graph, GraphConfig, GraphInput,
-    LabelMode, NodeAction, UiConfig, merge_json,
+    Edge, EngineCommand, EngineEvent, FilterConfig, Graph, GraphConfig,
+    GraphInput, GroupRule, LabelMode, NodeAction, ProviderMeta, UiConfig,
+    merge_json,
 };
 use crate::physics::Simulation;
+use crate::query::compute_visibility;
 use crate::rng::Rng;
 use crate::search::search_nodes;
 use crate::theme::{Theme, ThemeConfig, parse_hex_color};
@@ -43,6 +45,14 @@ pub struct App {
     pub theme: Theme,
     /// UI sizing, Chrome visibility, and frame-pacing settings.
     pub ui: UiConfig,
+    /// Non-destructive view filter configuration.
+    pub filters: FilterConfig,
+    /// Ordered query-to-color group rules.
+    pub groups: Vec<GroupRule>,
+    /// Active and available provider metadata from host wrapper.
+    pub provider_meta: ProviderMeta,
+    /// Non-destructive visibility mask indexed by node index.
+    pub visible: Vec<bool>,
     /// Node index currently under the mouse cursor.
     pub hovered: Option<usize>,
     /// Currently selected node index.
@@ -114,6 +124,7 @@ impl App {
         let label_mode = config.ui.label_mode;
         let needs_initial_fit = !camera.has_explicit_view();
         let selected = graph.active_node();
+        let visible = compute_visibility(&graph, &config.filters, selected);
 
         Self {
             graph,
@@ -121,6 +132,10 @@ impl App {
             camera,
             theme,
             ui: config.ui,
+            filters: config.filters,
+            groups: config.groups,
+            provider_meta: config.provider,
+            visible,
             hovered: None,
             selected,
             dragging: None,
@@ -140,6 +155,37 @@ impl App {
             rng,
             pending_events: Vec::new(),
         }
+    }
+
+    /// Returns `true` when node `idx` passes current view filters.
+    pub fn is_visible(&self, idx: usize) -> bool {
+        self.visible.get(idx).copied().unwrap_or(true)
+    }
+
+    /// Recomputes [`Self::visible`] non-destructively from [`Self::filters`]
+    /// and the current anchor node, clearing hover if hidden.
+    pub fn recompute_visibility(&mut self) {
+        let anchor = self.selected.or_else(|| self.graph.active_node());
+        self.visible = compute_visibility(&self.graph, &self.filters, anchor);
+        if let Some(h) = self.hovered
+            && !self.is_visible(h)
+        {
+            self.hovered = None;
+        }
+        if !self.query.is_empty() {
+            self.search_matches = search_nodes(&self.graph, &self.query)
+                .into_iter()
+                .filter(|&i| self.is_visible(i))
+                .collect();
+            self.search_cursor = self
+                .search_cursor
+                .min(self.search_matches.len().saturating_sub(1));
+        }
+    }
+
+    /// Returns the number of currently visible nodes.
+    pub fn visible_count(&self) -> usize {
+        self.visible.iter().filter(|&&v| v).count()
     }
 
     /// Returns the currently focused node, preferring hovered over selected.
@@ -177,6 +223,9 @@ impl App {
 
         let mut best: Option<(usize, f32)> = None;
         for idx in 0..self.graph.nodes.len() {
+            if !self.is_visible(idx) {
+                continue;
+            }
             let (x, y) = self.sim.pos(idx);
             let dx = x - wx;
             let dy = (y - wy) / aspect;
@@ -198,9 +247,23 @@ impl App {
         }
     }
 
-    /// Fits the camera viewport to the current simulation bounding box.
+    /// Fits the camera viewport to the bounding box of currently visible nodes.
     pub fn fit(&mut self) {
-        self.camera.fit_bounds(self.canvas_area, self.sim.bounds());
+        let mut bounds: Option<(f32, f32, f32, f32)> = None;
+        for idx in 0..self.graph.nodes.len() {
+            if !self.is_visible(idx) {
+                continue;
+            }
+            let (x, y) = self.sim.pos(idx);
+            bounds = Some(match bounds {
+                Some((min_x, min_y, max_x, max_y)) => {
+                    (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                }
+                None => (x, y, x, y),
+            });
+        }
+        self.camera
+            .fit_bounds(self.canvas_area, bounds.or_else(|| self.sim.bounds()));
     }
 
     /// Advances the physics simulation for up to `steps_per_frame` iterations
@@ -489,6 +552,7 @@ impl App {
                         self.center_on(idx);
                     }
                 }
+                self.recompute_visibility();
             }
             EngineCommand::FocusNode { id, center } => {
                 if let Some(&idx) = self.graph.id_to_index.get(&id) {
@@ -496,6 +560,7 @@ impl App {
                     if center {
                         self.center_on(idx);
                     }
+                    self.recompute_visibility();
                 }
             }
             EngineCommand::UpsertNodes { nodes, reheat } => {
@@ -599,18 +664,23 @@ impl App {
                     } else {
                         let idx = self.graph.edges.len();
                         edge_map.insert(key, idx);
+                        let dir_from = raw.directed.then_some(src);
                         self.graph.edges.push(Edge {
                             a: key.0,
                             b: key.1,
                             weight,
                             color,
                             label: raw.label,
+                            kind: raw.kind,
+                            directed: raw.directed,
+                            dir_from,
                         });
                     }
                     changed = true;
                 }
                 if changed {
                     self.graph.rebuild_topology(self.ui.hub_min_degree);
+                    self.recompute_visibility();
                     self.sim.reheat(reheat.unwrap_or(default_reheat));
                 }
             }
@@ -631,6 +701,7 @@ impl App {
                     .retain(|e| !remove_keys.contains(&(e.a, e.b)));
                 if self.graph.edges.len() != before {
                     self.graph.rebuild_topology(self.ui.hub_min_degree);
+                    self.recompute_visibility();
                     self.sim.reheat(reheat.unwrap_or(default_reheat));
                 }
             }
@@ -680,7 +751,11 @@ impl App {
                         self.ui = updated.ui;
                         self.theme_config = updated.theme;
                         self.theme = Theme::from_config(&self.theme_config);
+                        self.filters = updated.filters;
+                        self.groups = updated.groups;
+                        self.provider_meta = updated.provider;
                         self.graph.rebuild_topology(self.ui.hub_min_degree);
+                        self.recompute_visibility();
                     }
                 }
             }
@@ -690,12 +765,15 @@ impl App {
     }
 
     /// Captures the current [`GraphConfig`] snapshot for live config merging.
-    fn current_graph_config(&self) -> GraphConfig {
+    pub fn current_graph_config(&self) -> GraphConfig {
         GraphConfig {
             physics: self.sim.config(),
             camera: self.camera.config,
             ui: self.ui.clone(),
             theme: self.theme_config.clone(),
+            filters: self.filters.clone(),
+            groups: self.groups.clone(),
+            provider: self.provider_meta.clone(),
         }
     }
 
@@ -744,6 +822,7 @@ impl App {
                 .search_cursor
                 .min(self.search_matches.len().saturating_sub(1));
         }
+        self.recompute_visibility();
     }
 
     /// Emits [`EngineEvent::Quit`] and marks the application for exit.
@@ -779,7 +858,10 @@ impl App {
 
     /// Recomputes search matches for [`Self::query`] and focuses the top match.
     fn update_search(&mut self) {
-        self.search_matches = search_nodes(&self.graph, &self.query);
+        self.search_matches = search_nodes(&self.graph, &self.query)
+            .into_iter()
+            .filter(|&i| self.is_visible(i))
+            .collect();
         self.search_cursor = 0;
         if let Some(&idx) = self.search_matches.first() {
             self.selected = Some(idx);
@@ -806,14 +888,16 @@ impl App {
         self.center_on(idx);
     }
 
-    /// Cycles [`Self::selected`] through all nodes ordered by descending
+    /// Cycles [`Self::selected`] through visible nodes ordered by descending
     /// degree (breaking ties by ascending index) and centers the camera.
     fn cycle_by_degree(&mut self, forward: bool) {
-        let len = self.graph.nodes.len();
+        let mut order: Vec<usize> = (0..self.graph.nodes.len())
+            .filter(|&i| self.is_visible(i))
+            .collect();
+        let len = order.len();
         if len == 0 {
             return;
         }
-        let mut order: Vec<usize> = (0..len).collect();
         order.sort_by(|&a, &b| {
             self.graph.nodes[b]
                 .degree
@@ -840,6 +924,9 @@ impl App {
         let next = order[next_pos];
         self.selected = Some(next);
         self.center_on(next);
+        if self.filters.local_graph {
+            self.recompute_visibility();
+        }
     }
 
     /// Centers the camera on node `idx`'s current simulation coordinates.

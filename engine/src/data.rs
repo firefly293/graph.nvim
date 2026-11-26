@@ -4,7 +4,7 @@
 //! [`Graph`], [`Node`], and [`Edge`] types, recursive JSON merging, and a
 //! built-in multi-cluster [`demo_graph`] for standalone previews.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use ratatui::style::Color;
 use ratatui::symbols::Marker;
@@ -309,6 +309,10 @@ pub struct UiConfig {
     pub orphan_size_scale: f32,
     /// Poll interval in milliseconds for live inbound command channels.
     pub command_poll_ms: u64,
+    /// Whether to draw directional arrowheads on directed edges.
+    pub show_arrows: bool,
+    /// Width in columns of the collapsible right-side control drawer.
+    pub drawer_width: u16,
 }
 
 impl Default for UiConfig {
@@ -346,11 +350,109 @@ impl Default for UiConfig {
             focus_halo_ratio: 1.38,
             orphan_size_scale: 0.78,
             command_poll_ms: 25,
+            show_arrows: true,
+            drawer_width: 34,
         }
     }
 }
 
-/// Top-level configuration container combining physics, camera, UI, and theme.
+/// Non-destructive view filter settings applied by the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterConfig {
+    /// Whether isolated (`degree == 0`) orphan nodes are shown.
+    pub show_orphans: bool,
+    /// Node `kind` values hidden from the canvas (case-insensitive).
+    pub hidden_kinds: Vec<String>,
+    /// Obsidian-style filter query (`path:`, `tag:`, `group:`, `kind:`, `-`).
+    pub query: String,
+    /// Restrict view to the N-hop neighborhood around the anchor node.
+    pub local_graph: bool,
+    /// Maximum hop distance when `local_graph` is enabled (`1..=6`).
+    pub local_depth: usize,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            show_orphans: true,
+            hidden_kinds: Vec::new(),
+            query: String::new(),
+            local_graph: false,
+            local_depth: 1,
+        }
+    }
+}
+
+/// Ordered query-to-color rule for custom node color-coding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupRule {
+    /// Query matched against nodes (`path:`, `tag:`, `kind:`, bare text).
+    pub query: String,
+    /// Hex color applied to matching nodes (`#RRGGBB`).
+    pub color: String,
+    /// Optional human-readable label for the rule.
+    pub label: Option<String>,
+    /// Whether this rule is currently active.
+    pub enabled: bool,
+}
+
+impl Default for GroupRule {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            color: "#7aa2f7".to_string(),
+            label: None,
+            enabled: true,
+        }
+    }
+}
+
+/// Value specification for a construction-time Lua provider option.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProviderOptionKind {
+    /// Boolean checkbox option.
+    Bool {
+        /// Current boolean value.
+        value: bool,
+    },
+    /// Enumerated string choice option.
+    Choice {
+        /// Currently selected value.
+        value: String,
+        /// Allowed choices to cycle through.
+        choices: Vec<String>,
+    },
+}
+
+/// Construction-time option advertised by the active Lua data provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOption {
+    /// Option key sent back in [`EngineEvent::ProviderOption`].
+    pub key: String,
+    /// Display label rendered in the TUI drawer.
+    pub label: String,
+    /// Option type and current value.
+    #[serde(flatten)]
+    pub kind: ProviderOptionKind,
+}
+
+/// Active and available provider metadata supplied by the host wrapper.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderMeta {
+    /// Name of the currently active provider.
+    pub active: String,
+    /// Names of all registered providers available to switch to.
+    pub available: Vec<String>,
+    /// Construction-time options exposed by the active provider.
+    pub options: Vec<ProviderOption>,
+}
+
+/// Top-level configuration container combining physics, camera, UI, theme,
+/// view filters, color-code group rules, and provider metadata.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphConfig {
@@ -362,6 +464,12 @@ pub struct GraphConfig {
     pub ui: UiConfig,
     /// Color theme overrides.
     pub theme: ThemeConfig,
+    /// Non-destructive view filter settings.
+    pub filters: FilterConfig,
+    /// Ordered query-to-color group rules.
+    pub groups: Vec<GroupRule>,
+    /// Active provider metadata and options.
+    pub provider: ProviderMeta,
 }
 
 /// Raw JSON node definition supplied by a caller.
@@ -376,6 +484,10 @@ pub struct NodeInput {
     pub subtitle: Option<String>,
     /// Optional semantic group or file extension for color assignment.
     pub group: Option<String>,
+    /// Domain-agnostic node kind (e.g. `"source"`, `"note"`, `"attachment"`).
+    pub kind: Option<String>,
+    /// Optional parent node ID for sub-file/hierarchical granularity.
+    pub parent: Option<String>,
     /// Optional explicit hex color override (`#RRGGBB` / `#RGB`).
     pub color: Option<String>,
     /// Optional visual radius multiplier (default `1.0`, clamped `0.4..=3.0`).
@@ -411,6 +523,10 @@ pub struct EdgeInput {
     pub color: Option<String>,
     /// Optional edge label reserved for caller metadata.
     pub label: Option<String>,
+    /// Optional semantic edge kind (e.g. `"import"`, `"wikilink"`, `"embed"`).
+    pub kind: Option<String>,
+    /// Whether this edge carries direction from `source` to `target`.
+    pub directed: bool,
 }
 
 /// Top-level JSON input document passed to the engine on stdin or from file.
@@ -439,6 +555,10 @@ pub struct Node {
     pub subtitle: String,
     /// Optional group/category name.
     pub group: Option<String>,
+    /// Normalized lowercase node kind (defaults to `"node"`).
+    pub kind: String,
+    /// Optional parent node ID for sub-file granularity.
+    pub parent: Option<String>,
     /// Optional explicit parsed RGB color.
     pub color: Option<Color>,
     /// Clamped visual radius multiplier (`0.4..=3.0`).
@@ -457,7 +577,7 @@ pub struct Node {
     pub degree: usize,
 }
 
-/// Runtime undirected edge referencing node indices in [`Graph::nodes`].
+/// Runtime edge referencing node indices in [`Graph::nodes`].
 #[derive(Debug, Clone)]
 pub struct Edge {
     /// Smaller endpoint index in [`Graph::nodes`].
@@ -470,6 +590,12 @@ pub struct Edge {
     pub color: Option<Color>,
     /// Optional edge label.
     pub label: Option<String>,
+    /// Optional semantic edge kind.
+    pub kind: Option<String>,
+    /// Whether this edge is directed.
+    pub directed: bool,
+    /// Originating endpoint index (`a` or `b`) when `directed` is true.
+    pub dir_from: Option<usize>,
 }
 
 /// Runtime graph topology, adjacency lists, and degree metrics.
@@ -477,12 +603,14 @@ pub struct Edge {
 pub struct Graph {
     /// All unique nodes in insertion order.
     pub nodes: Vec<Node>,
-    /// Deduplicated, validated undirected edges sorted by `(a, b)`.
+    /// Deduplicated, validated edges sorted by `(a, b)`.
     pub edges: Vec<Edge>,
     /// Adjacency list mapping each node index to its neighbor indices.
     pub neighbors: Vec<Vec<usize>>,
     /// Lookup table mapping node IDs to their index in `nodes`.
     pub id_to_index: HashMap<String, usize>,
+    /// Sorted unique node `kind` values present in [`Self::nodes`].
+    pub kinds: Vec<String>,
     /// Maximum incident degree across all nodes.
     pub max_degree: usize,
     /// Degree threshold at or above which a node is treated as a label hub.
@@ -538,6 +666,7 @@ impl Graph {
                 .unwrap_or(1.0)
                 .clamp(0.1, 10.0);
             let color = raw_edge.color.as_deref().and_then(parse_hex_color);
+            let dir_from = raw_edge.directed.then_some(src);
 
             edge_map
                 .entry(key)
@@ -551,6 +680,13 @@ impl Graph {
                     if existing.label.is_none() {
                         existing.label = raw_edge.label.clone();
                     }
+                    if existing.kind.is_none() {
+                        existing.kind = raw_edge.kind.clone();
+                    }
+                    if !existing.directed && raw_edge.directed {
+                        existing.directed = true;
+                        existing.dir_from = dir_from;
+                    }
                 })
                 .or_insert_with(|| Edge {
                     a: key.0,
@@ -558,6 +694,9 @@ impl Graph {
                     weight,
                     color,
                     label: raw_edge.label,
+                    kind: raw_edge.kind,
+                    directed: raw_edge.directed,
+                    dir_from,
                 });
         }
 
@@ -567,6 +706,7 @@ impl Graph {
             edges,
             neighbors: Vec::new(),
             id_to_index: HashMap::new(),
+            kinds: Vec::new(),
             max_degree: 0,
             hub_threshold: 0,
         };
@@ -584,6 +724,11 @@ impl Graph {
             .subtitle
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| raw.id.clone());
+        let kind = raw
+            .kind
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "node".to_string());
         let color = raw.color.as_deref().and_then(parse_hex_color);
         let size = raw
             .size
@@ -602,6 +747,8 @@ impl Graph {
             label,
             subtitle,
             group: raw.group,
+            kind,
+            parent: raw.parent,
             color,
             size,
             active: raw.active,
@@ -613,15 +760,18 @@ impl Graph {
         }
     }
 
-    /// Rebuilds lookup indices, adjacency lists, degrees, and hub threshold
-    /// from the current [`Self::nodes`] and [`Self::edges`].
+    /// Rebuilds lookup indices, adjacency lists, degrees, kinds, and hub
+    /// threshold from [`Self::nodes`] and [`Self::edges`].
     pub fn rebuild_topology(&mut self, hub_min_degree: usize) {
         self.id_to_index.clear();
         self.id_to_index.reserve(self.nodes.len());
+        let mut kind_set = BTreeSet::new();
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             node.degree = 0;
             self.id_to_index.insert(node.id.clone(), idx);
+            kind_set.insert(node.kind.clone());
         }
+        self.kinds = kind_set.into_iter().collect();
 
         self.edges.sort_unstable_by_key(|edge| (edge.a, edge.b));
         self.neighbors = vec![Vec::new(); self.nodes.len()];
@@ -708,6 +858,25 @@ pub enum EngineEvent {
         label: String,
         /// Metadata attached to the node.
         metadata: Value,
+    },
+    /// Emitted when the user requests persisting config changes.
+    SaveConfig {
+        /// Persistence scope (`"project"` or `"global"`).
+        scope: String,
+        /// Partial config JSON payload to save.
+        config: Value,
+    },
+    /// Emitted when the user picks a different data provider in the drawer.
+    SwitchProvider {
+        /// Target provider name.
+        provider: String,
+    },
+    /// Emitted when the user toggles a construction-time provider option.
+    ProviderOption {
+        /// Option key name.
+        key: String,
+        /// Updated option value.
+        value: Value,
     },
     /// Emitted when the user exits the engine cleanly.
     Quit,
@@ -855,15 +1024,24 @@ pub fn demo_graph() -> GraphInput {
 
     let nodes = raw_nodes
         .into_iter()
-        .map(|(id, label, group)| NodeInput {
-            id: id.to_string(),
-            label: Some(label.to_string()),
-            subtitle: Some(id.to_string()),
-            group: group.map(str::to_string),
-            active: id == "engine/src/lib.rs",
-            tags: group.into_iter().map(str::to_string).collect(),
-            metadata: json!({ "path": id }),
-            ..NodeInput::default()
+        .map(|(id, label, group)| {
+            let kind = match group {
+                Some("note") => "note",
+                Some("md") => "doc",
+                Some("toml" | "json" | "yml" | "yaml") => "config",
+                _ => "source",
+            };
+            NodeInput {
+                id: id.to_string(),
+                label: Some(label.to_string()),
+                subtitle: Some(id.to_string()),
+                group: group.map(str::to_string),
+                kind: Some(kind.to_string()),
+                active: id == "engine/src/lib.rs",
+                tags: group.into_iter().map(str::to_string).collect(),
+                metadata: json!({ "path": id }),
+                ..NodeInput::default()
+            }
         })
         .collect();
 
@@ -922,18 +1100,21 @@ pub fn demo_graph() -> GraphInput {
         .map(|(source, target)| EdgeInput {
             source: source.to_string(),
             target: target.to_string(),
+            directed: true,
             ..EdgeInput::default()
         })
         .collect();
     edges.push(EdgeInput {
         source: "web/index.html".to_string(),
         target: "web/styles.css".to_string(),
+        directed: true,
         ..EdgeInput::default()
     });
     // Component 4: CI and release pair.
     edges.push(EdgeInput {
         source: "scripts/release.sh".to_string(),
         target: ".github/workflows/ci.yml".to_string(),
+        directed: true,
         ..EdgeInput::default()
     });
 
