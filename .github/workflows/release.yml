@@ -283,7 +283,13 @@ jobs:
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           DRAFT: ${{ needs.prepare.outputs.draft }}
         run: |
-          args=("${TAG}" release-assets/* --title "${TAG}" --generate-notes)
+          args=(
+            "${TAG}"
+            release-assets/*
+            --repo "${GITHUB_REPOSITORY}"
+            --title "${TAG}"
+            --generate-notes
+          )
           if [[ "${PRERELEASE}" == "true" ]]; then
             args+=(--prerelease)
           fi
