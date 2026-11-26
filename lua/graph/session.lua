@@ -523,9 +523,33 @@ function M.start(opts)
     local root = opts.root
     if not demo and not root then
         local prov_name = opts.provider or base_cfg.provider
-        local provisional = providers.resolve(prov_name, nil)
-        root = (provisional.find_root and provisional.find_root(active_path))
-            or vim.fn.getcwd()
+        if not prov_name or prov_name == "" or prov_name == "auto" then
+            for _, name in ipairs(providers.list()) do
+                if name ~= "project" then
+                    local prov = providers.get(name)
+                    if prov and prov.find_root and prov.detect then
+                        local cand = prov.find_root(active_path)
+                        if cand and prov.detect(cand) then
+                            root = cand
+                            break
+                        end
+                    end
+                end
+            end
+        else
+            local provisional = providers.resolve(prov_name, nil)
+            if provisional.find_root then
+                root = provisional.find_root(active_path)
+            end
+        end
+        if not root then
+            local fallback = providers.get("project")
+            root = (
+                fallback
+                and fallback.find_root
+                and fallback.find_root(active_path)
+            ) or vim.fn.getcwd()
+        end
     end
 
     local proj_overlay = project_config.load(root, opts.preset)

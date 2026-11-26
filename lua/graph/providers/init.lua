@@ -47,13 +47,13 @@ function M.list()
     return names
 end
 
---- Resolves a provider by explicit `preferred` name, `detect(root)`, or the
---- default `"project"` provider.
+--- Resolves a provider by explicit `preferred` name (except `"auto"`),
+--- `detect(root)`, or the default `"project"` provider.
 ---@param preferred? string
 ---@param root? string
 ---@return GraphProvider
 function M.resolve(preferred, root)
-    if preferred and preferred ~= "" then
+    if preferred and preferred ~= "" and preferred ~= "auto" then
         local found = registry[preferred]
         if found then
             return found
@@ -79,6 +79,7 @@ function M.resolve(preferred, root)
 end
 
 -- Register built-in providers.
+M.register("obsidian", require("graph.providers.obsidian"))
 M.register("project", require("graph.providers.project"))
 
 return M

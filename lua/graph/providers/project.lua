@@ -667,6 +667,81 @@ local function build_tags(rel, ext)
     return tags
 end
 
+local DOC_EXTS = {
+    md = true,
+    markdown = true,
+    mdx = true,
+    rst = true,
+    txt = true,
+    adoc = true,
+}
+
+local CONFIG_EXTS = {
+    json = true,
+    toml = true,
+    yaml = true,
+    yml = true,
+    ini = true,
+    conf = true,
+    lock = true,
+}
+
+local CONFIG_NAMES = {
+    Makefile = true,
+    makefile = true,
+    Dockerfile = true,
+    Justfile = true,
+    justfile = true,
+}
+
+--- Classifies a project file into `"test"`, `"doc"`, `"config"`, or `"source"`.
+---@param rel string
+---@param ext string
+---@return string
+local function classify_kind(rel, ext)
+    local base = basename(rel)
+    if
+        rel:match("^tests?/")
+        or rel:match("/tests?/")
+        or base:match("_test%.")
+        or base:match("%.test%.")
+        or base:match("_spec%.")
+        or base:match("%.spec%.")
+    then
+        return "test"
+    end
+    if DOC_EXTS[ext] or rel:match("^docs?/") then
+        return "doc"
+    end
+    if
+        CONFIG_EXTS[ext]
+        or CONFIG_NAMES[base]
+        or base:sub(1, 1) == "."
+    then
+        return "config"
+    end
+    return "source"
+end
+
+--- Exposes runtime-toggleable provider options shown in the engine drawer.
+---@param cfg GraphConfig|nil
+---@return table[]
+function M.get_options(cfg)
+    local proj = (cfg and cfg.project) or {}
+    local use_git = true
+    if proj.use_git ~= nil then
+        use_git = proj.use_git == true
+    end
+    return {
+        {
+            key = "use_git",
+            label = "Use git ls-files",
+            type = "bool",
+            value = use_git,
+        },
+    }
+end
+
 --- Scans the project at `ctx.root` and returns a `GraphInput` table.
 ---@param ctx { root?: string, active_path?: string, config?: GraphConfig }
 ---@return table
@@ -696,6 +771,7 @@ function M.scan(ctx)
             label = basename(rel),
             subtitle = rel,
             group = ext ~= "" and ext or nil,
+            kind = classify_kind(rel, ext),
             active = (rel == active_rel),
             tags = build_tags(rel, ext),
             metadata = { path = abs_path },
@@ -704,12 +780,15 @@ function M.scan(ctx)
         local text = read_head(abs_path, max_read)
         for _, target in ipairs(extract_links(rel, ext, text, index)) do
             if target ~= rel and index.by_path[target] then
-                local a = rel < target and rel or target
-                local b = rel < target and target or rel
-                local key = a .. "\0" .. b
+                local key = rel .. "\0" .. target
                 if not edge_seen[key] then
                     edge_seen[key] = true
-                    table.insert(edges, { source = a, target = b })
+                    table.insert(edges, {
+                        source = rel,
+                        target = target,
+                        kind = "import",
+                        directed = true,
+                    })
                 end
             end
         end

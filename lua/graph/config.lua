@@ -36,7 +36,7 @@ local M = {}
 
 ---@class GraphConfig
 ---@field binary_path? string Explicit path to the graph-engine executable.
----@field provider string Default graph provider name.
+---@field provider string Default provider name, or `"auto"` to auto-detect.
 ---@field window GraphWindowConfig Window layout configuration.
 ---@field live GraphLiveConfig Live update and colorscheme sync behavior.
 ---@field project GraphProjectConfig Built-in code project scanner options.
@@ -45,7 +45,7 @@ local M = {}
 ---@type GraphConfig
 M.defaults = {
     binary_path = nil,
-    provider = "project",
+    provider = "auto",
     window = {
         mode = "float",
         enable_mouse_hover = true,

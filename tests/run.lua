@@ -35,16 +35,37 @@ local function test(name, fn)
     end
 end
 
---- Checks that `edges` contains an undirected link between `a` and `b`.
+--- Checks that `edges` contains a link between `a` and `b` in either direction.
 ---@param edges table[]
 ---@param a string
 ---@param b string
 ---@return boolean
 local function has_edge(edges, a, b)
-    local lo = a < b and a or b
-    local hi = a < b and b or a
     for _, edge in ipairs(edges) do
-        if edge.source == lo and edge.target == hi then
+        if
+            (edge.source == a and edge.target == b)
+            or (edge.source == b and edge.target == a)
+        then
+            return true
+        end
+    end
+    return false
+end
+
+--- Checks that `edges` contains a directed edge `src -> dst` of `kind`.
+---@param edges table[]
+---@param src string
+---@param dst string
+---@param kind? string
+---@return boolean
+local function has_directed_edge(edges, src, dst, kind)
+    for _, edge in ipairs(edges) do
+        if
+            edge.source == src
+            and edge.target == dst
+            and edge.directed == true
+            and (not kind or edge.kind == kind)
+        then
             return true
         end
     end
@@ -301,6 +322,192 @@ test("window.open_file jumps to exact line and column", function()
     win_mod.open_file(orig, target, "open", { line = 3, col = 7 })
     local cursor = vim.api.nvim_win_get_cursor(0)
     assert(cursor[1] == 3 and cursor[2] == 6)
+
+    vim.cmd("enew!")
+    vim.fn.delete(dir, "rf")
+end)
+
+test("project.scan classifies node kinds and emits directed edges", function()
+    local project = require("graph.providers.project")
+    local config = require("graph.config")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+
+    write_file(dir .. "/Cargo.toml", "[package]\nname = \"demo\"\n")
+    write_file(dir .. "/src/lib.rs", "pub mod core;\n")
+    write_file(dir .. "/src/core.rs", "pub fn ok() {}\n")
+    write_file(dir .. "/tests/unit.rs", "use demo::core;\n")
+    write_file(dir .. "/README.md", "# Docs\n")
+
+    local cfg = config.merge({ project = { use_git = false } })
+    local graph = project.scan({ root = dir, config = cfg })
+
+    local by_id = {}
+    for _, node in ipairs(graph.nodes) do
+        by_id[node.id] = node
+    end
+
+    assert(by_id["src/lib.rs"].kind == "source")
+    assert(by_id["tests/unit.rs"].kind == "test")
+    assert(by_id["README.md"].kind == "doc")
+    assert(by_id["Cargo.toml"].kind == "config")
+    assert(
+        has_directed_edge(graph.edges, "src/lib.rs", "src/core.rs", "import")
+    )
+    assert(project.get_options(cfg)[1].key == "use_git")
+
+    vim.fn.delete(dir, "rf")
+end)
+
+test("obsidian provider detects vaults and scans obsidian links", function()
+    local obs = require("graph.providers.obsidian")
+    local providers = require("graph.providers")
+    local config = require("graph.config")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/.obsidian", "p")
+
+    write_file(
+        dir .. "/.obsidian/graph.json",
+        vim.json.encode({
+            showOrphans = false,
+            showAttachments = true,
+            showTags = true,
+            hideUnresolved = false,
+            search = "-tag:archive",
+            colorGroups = {
+                {
+                    query = "tag:daily",
+                    color = { a = 1, rgb = 0x7aa2f7 },
+                },
+            },
+        })
+    )
+    write_file(
+        dir .. "/Notes/Index.md",
+        table.concat({
+            "---",
+            "tags: [project/graph, daily]",
+            "aliases:",
+            "  - Home",
+            "---",
+            "# Index Heading",
+            "Link to [[Second#part|Alias]] and ![[diagram.png]]",
+            "Missing [[Future Note]] and inline #idea-box tag.",
+            "```md",
+            "#code-tag-ignored",
+            "```",
+        }, "\n")
+    )
+    write_file(dir .. "/Deep/Second.md", "Back to [[Home]]\n")
+    write_file(dir .. "/assets/diagram.png", "PNG")
+
+    assert(obs.detect(dir) == true)
+    assert(providers.resolve(nil, dir).name == "obsidian")
+    assert(providers.resolve("auto", dir).name == "obsidian")
+    assert(
+        obs.defaults_for_root(dir, {
+            obsidian = { import_obsidian_config = false },
+        }) == nil
+    )
+
+    local imported = obs.defaults_for_root(dir)
+    assert(imported ~= nil)
+    assert(imported.engine.filters.show_orphans == false)
+    assert(imported.engine.filters.query == "-tag:archive")
+    assert(imported.engine.groups[1].color == "#7aa2f7")
+
+    local cfg = config.merge(imported)
+    local graph = obs.scan({
+        root = dir,
+        active_path = dir .. "/Notes/Index.md",
+        config = cfg,
+    })
+
+    local by_id = {}
+    for _, node in ipairs(graph.nodes) do
+        by_id[node.id] = node
+    end
+
+    assert(by_id["Notes/Index.md"].kind == "note")
+    assert(by_id["assets/diagram.png"].kind == "attachment")
+    assert(by_id["tag:idea-box"].kind == "tag")
+    assert(by_id["tag:code-tag-ignored"] == nil)
+    assert(by_id["unresolved:future note"].kind == "unresolved")
+    assert(has_directed_edge(
+        graph.edges,
+        "Notes/Index.md",
+        "Deep/Second.md",
+        "wikilink"
+    ))
+    assert(has_directed_edge(
+        graph.edges,
+        "Deep/Second.md",
+        "Notes/Index.md",
+        "wikilink"
+    ))
+    assert(has_directed_edge(
+        graph.edges,
+        "Notes/Index.md",
+        "assets/diagram.png",
+        "embed"
+    ))
+    assert(has_directed_edge(
+        graph.edges,
+        "Notes/Index.md",
+        "tag:project/graph",
+        "tag"
+    ))
+
+    -- Toggling include_attachments=false hides attachment nodes cleanly.
+    local no_att = obs.scan({
+        root = dir,
+        config = config.merge({ obsidian = { include_attachments = false } }),
+    })
+    for _, node in ipairs(no_att.nodes) do
+        assert(node.kind ~= "attachment")
+    end
+
+    -- on_action triggers live filter for tag nodes and creates missing notes.
+    local sent_cmds = {}
+    local refreshed = 0
+    local handled_tag = obs.on_action(
+        {
+            id = "tag:daily",
+            action = "open",
+            metadata = by_id["tag:daily"].metadata,
+        },
+        {
+            session = { root = dir },
+            send = function(cmd)
+                table.insert(sent_cmds, cmd)
+                return true
+            end,
+            refresh = function()
+                refreshed = refreshed + 1
+                return true
+            end,
+        }
+    )
+    assert(handled_tag == true)
+    assert(sent_cmds[1].cmd == "update_config")
+    assert(sent_cmds[1].config.filters.query == "tag:daily")
+
+    local orig_win = vim.api.nvim_get_current_win()
+    local unres = by_id["unresolved:future note"]
+    local handled_unres = obs.on_action(
+        { id = unres.id, action = "open", metadata = unres.metadata },
+        {
+            session = { root = dir, origin_win = orig_win },
+            send = function() return true end,
+            refresh = function()
+                refreshed = refreshed + 1
+                return true
+            end,
+        }
+    )
+    assert(handled_unres == true)
+    assert(refreshed == 1)
+    assert(vim.uv.fs_stat(dir .. "/Notes/Future Note.md") ~= nil)
 
     vim.cmd("enew!")
     vim.fn.delete(dir, "rf")
