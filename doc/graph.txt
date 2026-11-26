@@ -1,0 +1,247 @@
+*graph.txt*   Interactive force-directed terminal graph viewer for Neovim
+
+==============================================================================
+CONTENTS                                                      *graph-contents*
+
+    1. Introduction ............................ |graph.nvim|
+    2. Requirements & Installation ............. |graph-install|
+    3. Commands ................................ |graph-commands|
+    4. Controls & Drawer ....................... |graph-controls|
+    5. Providers ............................... |graph-providers|
+    6. Configuration & Query DSL ............... |graph-config|
+    7. Lua API ................................. |graph-api|
+
+==============================================================================
+1. INTRODUCTION                                                   *graph.nvim*
+
+`graph.nvim` renders interactive, force-directed graphs inside Neovim using
+Unicode Braille sub-cell dots powered by a Rust simulation/rendering engine
+(`graph-engine`) and extensible Lua data providers.
+
+Architecture:
+- Lua providers construct nodes, edges, options, and node activation hooks.
+- `graph-engine` runs physics (Barnes-Hut quadtree repulsion at scale, spring
+  edges, gravity), screen-space label de-collision, non-destructive filters,
+  color-code groups, N-hop Local Graph BFS, and the `c` control drawer.
+
+==============================================================================
+2. REQUIREMENTS & INSTALLATION                                 *graph-install*
+                                                          *graph-requirements*
+
+Requirements:
+- Neovim >= 0.10.0
+- Rust & Cargo (to compile `graph-engine`, or provide `binary_path`)
+- Optional: `git` on `$PATH` for `.gitignore`-aware project file discovery
+
+Installation with `lazy.nvim`: >lua
+    {
+        "firefly293/graph.nvim",
+        build = "cargo build --release --manifest-path engine/Cargo.toml",
+        cmd = {
+            "Graph",
+            "GraphToggle",
+            "GraphSidebar",
+            "GraphRefresh",
+            "GraphPreset",
+            "GraphDemo",
+            "GraphBuild",
+        },
+        opts = {},
+    }
+<
+Run `:checkhealth graph` to verify Neovim version, engine binary resolution,
+mouse support, and registered providers.
+
+==============================================================================
+3. COMMANDS                                                   *graph-commands*
+
+                                                                      *:Graph*
+:Graph [provider]       Open the graph in the configured default window mode
+                        (`float` by default). Optional `[provider]` overrides
+                        `provider` (`project`, `obsidian`, `symbols`, etc.).
+
+                                                               *:GraphSidebar*
+:GraphSidebar [provider]
+                        Open a persistent, live-updating vertical split
+                        sidebar (`mode = "vsplit"`, `keep_open = true`).
+
+                                                                *:GraphToggle*
+:GraphToggle [provider] Toggle the active graph window open or closed.
+
+                                                               *:GraphRefresh*
+:GraphRefresh           Re-scan the workspace and push updated nodes/edges to
+                        the active graph session.
+
+                                                                *:GraphPreset*
+:GraphPreset {name}     Launch the graph using a named preset from
+                        `<root>/.graph.nvim.json` or global `graph.nvim.json`.
+
+                                                                  *:GraphDemo*
+:GraphDemo              Open the built-in multi-cluster demo graph in a float.
+
+                                                                 *:GraphBuild*
+:GraphBuild             Compile `graph-engine` asynchronously with Cargo in
+                        `--release` mode.
+
+==============================================================================
+4. CONTROLS & DRAWER                                          *graph-controls*
+
+Mouse ~
+- Left click (no drag)       Open node under cursor
+- Left drag (on node)        Move node and reheat local layout
+- Left drag (background)     Pan viewport
+- Right click (on node)      Toggle pin on node
+- Scroll wheel               Zoom anchored at cursor
+
+Canvas Keyboard ~
+- `h` `j` `k` `l` / Arrows   Pan viewport
+- `+` `=` / `-`              Zoom in / out
+- `f` / `0`                  Fit visible graph to viewport
+- `Tab` / `Shift-Tab`        Cycle focus by degree (or search matches)
+- `Enter` `v` `s` `t`        Open in place / vsplit / split / tab
+- `/`                        Fuzzy search (`Enter` open, `Esc` cancel)
+- `p`                        Pin / unpin focused node
+- `L`                        Cycle labels (`auto` -> `all` -> `focus`)
+- `g`                        Toggle background dot grid
+- `r` / `R`                  Reheat physics / re-scatter unpinned nodes
+- `c`                        Toggle right-side control drawer
+- `?`                        Toggle help popup
+- `q` / `Esc`                Clear search, close popup/drawer, or quit
+
+Control Drawer (`c`) ~
+- `1`..`5` or `[` `]`        Switch tabs: Filters, Groups, Display, Forces,
+                             Provider
+- `j` / `k`                  Move selection vertically
+- `h` / `l`                  Adjust slider values or cycle options
+- `Enter` / `Space`          Toggle option, switch provider, or add rule
+- `e` / `#`                  Edit filter/group query or swatch hex color
+- `d` / `x`                  Delete selected group rule
+- `J` / `K`                  Reorder selected group rule priority
+- `S`                        Save drawer settings to `<root>/.graph.nvim.json`
+- `W`                        Save drawer settings to global `graph.nvim.json`
+
+==============================================================================
+5. PROVIDERS                                                 *graph-providers*
+
+Built-in providers registered under |graph-providers|:
+
+`auto` (default)
+    Runs provider `detect(root)` hooks and picks `obsidian` when `.obsidian/`
+    exists, falling back to `project`.
+
+`project`
+    Scans workspace files (`git ls-files` with pure `vim.uv` fallback) and
+    extracts links across Rust, Lua, JS/TS, Python, C/C++, Markdown, and Go.
+    Classifies `kind` as `source`, `test`, `doc`, or `config` with directed
+    `import` edges and runtime option `use_git`.
+
+`obsidian`
+    Auto-imports `.obsidian/graph.json` (`colorGroups`, `showOrphans`,
+    `showAttachments`, `showTags`, `hideUnresolved`, `search`), parses YAML
+    frontmatter `tags`/`aliases`, inline `#tags`, `[[wikilinks]]`,
+    `![[embeds]]`, attachments, and unresolved notes. Activating `#tag` nodes
+    filters live via `update_config`; activating unresolved notes creates and
+    opens the note.
+
+`symbols`
+    Uses `vim.treesitter` (with multi-language regex fallback) to build
+    `file -> struct/class/function/method` nodes (`contains`) and call edges
+    (`calls`), exposing runtime `scope = "workspace" | "current_file"`.
+
+==============================================================================
+6. CONFIGURATION & QUERY DSL                                    *graph-config*
+
+Defaults passed to `require("graph").setup(opts)`: >lua
+    {
+        binary_path = nil,
+        provider = "auto",
+        window = {
+            mode = "float",
+            enable_mouse_hover = true,
+            float = { width = 0.85, height = 0.85, border = "none" },
+            vsplit = { width = 0.38, side = "right" },
+            split = { height = 0.40, side = "bottom" },
+        },
+        live = {
+            enabled = true,
+            follow_buffer = true,
+            center_on_buf_enter = false,
+            rescan_on_save = true,
+            debounce_ms = 250,
+            sync_colorscheme = true,
+            async_scan = true,
+            incremental_updates = true,
+        },
+        project = {
+            max_files = 1000,
+            max_read_bytes = 65536,
+            use_git = true,
+        },
+        obsidian = {
+            include_attachments = true,
+            include_tags = true,
+            include_unresolved = true,
+            import_obsidian_config = true,
+        },
+        symbols = { scope = "workspace", max_files = 120 },
+        engine = {
+            filters = {},
+            groups = {},
+            physics = { barnes_hut_theta = 0.7, barnes_hut_threshold = 128 },
+            camera = {},
+            ui = { show_arrows = true, label_decollide = true },
+            theme = {},
+        },
+    }
+<
+Per-project persistence resolves with precedence (low -> high):
+`defaults < setup() < global graph.nvim.json < .graph.nvim.json < preset`
+`< provider.defaults_for_root() < call opts.config`
+
+Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
+- Space-separated terms act as AND; `OR` combines clauses; `-term` negates.
+- Prefixes: `path:<substr>`, `tag:<prefix>`, `group:<name>`, `kind:<name>`.
+- Quotes preserve spaces: `path:"my notes/"`.
+
+==============================================================================
+7. LUA API                                                         *graph-api*
+
+`require("graph").setup(opts)`                         *graph.setup()*
+    Merge user overrides into defaults.
+
+`require("graph").open(opts)`                           *graph.open()*
+    Start or restart a graph session. Accepts `provider`, `mode`, `root`,
+    `keep_open`, `preset`, `demo`, `sync`, and `config`.
+
+`require("graph").toggle(opts)`                       *graph.toggle()*
+    Toggle active graph session open or closed.
+
+`require("graph").close()`                             *graph.close()*
+    Stop active graph session.
+
+`require("graph").sidebar(opts)`                     *graph.sidebar()*
+    Open persistent right-hand `vsplit` graph session.
+
+`require("graph").demo(opts)`                           *graph.demo()*
+    Open built-in demo graph in a float.
+
+`require("graph").refresh()`                         *graph.refresh()*
+    Trigger workspace re-scan on the active session.
+
+`require("graph").send(cmd_tbl)`                        *graph.send()*
+    Send an `EngineCommand` JSON table to the live engine.
+
+`require("graph").preset(name, opts)`                 *graph.preset()*
+    Open graph with named preset `{name}` from `.graph.nvim.json` or global
+    config.
+
+`require("graph").build(opts)`                         *graph.build()*
+    Compile `graph-engine` via Cargo asynchronously.
+
+`require("graph").register_provider(name, prov)`  *graph.register_provider()*
+    Register a custom `GraphProvider` exposing `name`, `scan(ctx)`, and
+    optional `detect(root)`, `find_root(path)`,
+    `defaults_for_root(root, cfg)`, `get_options(cfg)`, `on_action(ev, ctx)`.
+
+==============================================================================
+vim:tw=78:ts=8:ft=help:norl:

@@ -1,5 +1,8 @@
 # `graph.nvim`
 
+[![CI](https://github.com/firefly293/graph.nvim/actions/workflows/ci.yml/badge.svg)](https://github.com/firefly293/graph.nvim/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 An interactive, force-directed terminal graph viewer for Neovim inspired by
 Obsidian's graph view — powered by a standalone Rust physics and Braille canvas
 engine ([`graph-engine`](engine/Cargo.toml)) and wrapped in an extensible Lua
@@ -7,9 +10,10 @@ plugin.
 
 ## Features
 
-- **Force-directed Braille canvas:** Smooth physics simulation (repulsion,
-  weighted springs, gravity, annealing) rendered at 60 FPS using Unicode Braille
-  sub-cell dots.
+- **Force-directed Braille canvas at scale:** Smooth physics (Barnes-Hut
+  quadtree repulsion above 128 nodes, weighted springs, gravity, annealing)
+  rendered at 60 FPS using Unicode Braille dots with priority-based label
+  de-collision.
 - **Interactive mouse & keyboard controls:** Drag nodes to reheat local layout,
   pan/zoom centered on your cursor, hover to highlight neighbors, fuzzy search
   with `/`, pin nodes with `p` or right-click, and open files in place, splits,
@@ -29,10 +33,10 @@ plugin.
   color groups, display toggles, physics sliders, and provider options inside the
   UI, then save to `.graph.nvim.json` (`S`) or global config (`W`) with named
   presets (`:GraphPreset`).
-- **Live updates without restarting:** In persistent split/sidebar mode
-  (`:GraphSidebar`), switching buffers (`BufEnter`), saving files
-  (`BufWritePost`), and changing colorschemes (`ColorScheme`) smoothly update
-  active focus, topology, and theme colors in place.
+- **Non-blocking async scans & incremental live updates:** Persistent mode
+  (`:GraphSidebar`) launches immediately via async mtime-cached workspace scans,
+  syncs active focus on `BufEnter`, streams minimal node/edge diffs on
+  `BufWritePost`, and adapts theme colors live on `ColorScheme`.
 
 ---
 
@@ -42,7 +46,7 @@ Requires **Neovim >= 0.10** and **Rust/Cargo** to build `graph-engine`:
 
 ```lua
 {
-    "your-username/graph.nvim",
+    "firefly293/graph.nvim",
     build = "cargo build --release --manifest-path engine/Cargo.toml",
     cmd = {
         "Graph",
@@ -58,7 +62,8 @@ Requires **Neovim >= 0.10** and **Rust/Cargo** to build `graph-engine`:
 ```
 
 You can also build or rebuild the Rust binary anytime from inside Neovim with
-`:GraphBuild`, and check setup diagnostics with `:checkhealth graph`.
+`:GraphBuild`, check setup diagnostics with `:checkhealth graph`, and read the
+full Neovim manual via `:help graph`.
 
 ---
 
@@ -188,16 +193,40 @@ require("graph").setup({
 
 ---
 
+## Per-Project Config & Presets (`.graph.nvim.json`)
+
+Press `S` inside the drawer (`c`) to save the active view into
+`<root>/.graph.nvim.json`, or `W` to save global defaults at
+`stdpath("config") .. "/graph.nvim.json"`. Named views under `presets` can be
+opened directly via `:GraphPreset <name>`:
+
+```json
+{
+    "provider": "symbols",
+    "filters": {
+        "show_orphans": false,
+        "query": "-kind:test"
+    },
+    "groups": [
+        { "query": "kind:struct OR kind:class", "color": "#7aa2f7", "enabled": true }
+    ],
+    "presets": {
+        "focus": {
+            "filters": { "local_graph": true, "local_depth": 2 }
+        }
+    }
+}
+```
+
+---
+
 ## Extending with Custom Providers
 
 Register any data source that outputs `{ nodes = ..., edges = ... }`:
 
 ```lua
-require("graph").register_provider("obsidian", {
-    name = "obsidian",
-    detect = function(root)
-        return vim.fn.isdirectory(root .. "/.obsidian") == 1
-    end,
+require("graph").register_provider("buffers", {
+    name = "buffers",
     scan = function(ctx)
         -- Return { nodes = {...}, edges = {...}, initial_focus = "..." }
         return { nodes = {}, edges = {} }
@@ -214,6 +243,12 @@ require("graph").register_provider("obsidian", {
 nvim --headless -u NONE -l tests/run.lua
 
 # Run Rust engine tests & Clippy
-cargo test --manifest-path engine/Cargo.toml
-cargo clippy --manifest-path engine/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path engine/Cargo.toml --locked
+cargo clippy --manifest-path engine/Cargo.toml --all-targets --locked -- -D warnings
 ```
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 firefly293
