@@ -4,6 +4,8 @@
 //! four canvas layers (dot grid, edges, styled nodes/halos, and labels), and a
 //! centered help overlay.
 
+use std::cmp::Reverse;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -534,80 +536,210 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
 
             ctx.layer();
 
-            // Layer 3: Labels.
-            let label_dim =
-                mix(app.theme.fg, app.theme.bg, app.theme.label_dim_factor);
-            let aspect = app.camera.aspect_ratio();
-            for (i, node) in app.graph.nodes.iter().enumerate() {
-                if !app.is_visible(i) {
-                    continue;
-                }
-                let visible = match app.label_mode {
-                    LabelMode::All => true,
-                    LabelMode::FocusOnly => Some(i) == focus || node.active,
-                    LabelMode::Auto => {
-                        Some(i) == focus
-                            || focus
-                                .is_some_and(|f| app.graph.are_neighbors(f, i))
-                            || node.active
-                            || node.degree >= app.graph.hub_threshold
-                            || app.camera.scale < app.ui.label_zoom_threshold
-                    }
-                };
-                if !visible {
-                    continue;
-                }
-
-                let (x, y) = app.sim.pos(i);
-                let r = app.node_radius(i);
-                let style = if Some(i) == focus {
-                    Style::new()
-                        .fg(app.theme.accent2)
-                        .add_modifier(Modifier::BOLD)
-                } else if node.active {
-                    Style::new()
-                        .fg(app.theme.accent)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(label_dim)
-                };
-
-                let (label_x, label_y) = match app.ui.label_position {
-                    LabelPosition::Below => {
-                        let cols = node.label.width() as f32;
-                        let centered = x - (cols * 0.5) * app.camera.scale;
-                        let min_x = x_bounds[0] as f32 + app.camera.scale * 0.5;
-                        let lx = if f64::from(x) >= x_bounds[0] {
-                            centered.max(min_x)
-                        } else {
-                            centered
-                        };
-                        let ly = y
-                            - r
-                            - app.camera.scale
-                                * aspect
-                                * 0.65
-                                * app.ui.label_offset_scale;
-                        (f64::from(lx), f64::from(ly))
-                    }
-                    LabelPosition::Right => (
-                        f64::from(
-                            x + r
-                                + app.camera.scale * app.ui.label_offset_scale,
-                        ),
-                        f64::from(y),
-                    ),
-                };
-
-                ctx.print(
-                    label_x,
-                    label_y,
-                    Line::from(Span::styled(node.label.clone(), style)),
-                );
-            }
+            // Layer 3: Labels (priority-ordered + optional de-collision).
+            draw_labels_layer(ctx, app, canvas_area, x_bounds, y_bounds, focus);
         });
 
     canvas.render(canvas_area, buf);
+}
+
+/// Ordering key ranking which node labels win screen-space when crowded.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LabelPriority {
+    /// Highlight tier (`4` focused, `3` active, `2` neighbor, `1` hub, `0`).
+    tier: u8,
+    /// Node degree tie-breaker.
+    degree: usize,
+    /// Pinned state tie-breaker.
+    pinned: bool,
+    /// Stable tie-breaker preferring earlier node indices.
+    rev_idx: Reverse<usize>,
+}
+
+/// Screen-space terminal bounding span occupied by one rendered label.
+#[derive(Clone, Copy)]
+struct LabelBox {
+    /// Canvas row index (`0..canvas_area.height`).
+    row: i32,
+    /// Inclusive starting terminal column within `canvas_area`.
+    col_start: i32,
+    /// Exclusive ending terminal column including horizontal padding.
+    col_end: i32,
+}
+
+impl LabelBox {
+    /// Returns `true` when `self` and `other` overlap on the same terminal row.
+    fn overlaps(self, other: Self) -> bool {
+        self.row == other.row
+            && self.col_start < other.col_end
+            && self.col_end > other.col_start
+    }
+}
+
+/// Projected node label candidate awaiting de-collision and canvas output.
+struct LabelCandidate<'a> {
+    /// Priority key determining draw order and occlusion survival.
+    prio: LabelPriority,
+    /// Screen-space box used for viewport culling and overlap checks.
+    screen: LabelBox,
+    /// World-space left anchor coordinate.
+    label_x: f64,
+    /// World-space baseline coordinate.
+    label_y: f64,
+    /// Label text slice.
+    text: &'a str,
+    /// Resolved terminal foreground style.
+    style: Style,
+}
+
+/// Draws visible node labels onto `ctx` with priority-based de-collision.
+fn draw_labels_layer(
+    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+    app: &App,
+    canvas_area: Rect,
+    x_bounds: [f64; 2],
+    y_bounds: [f64; 2],
+    focus: Option<usize>,
+) {
+    let label_dim = mix(app.theme.fg, app.theme.bg, app.theme.label_dim_factor);
+    let aspect = app.camera.aspect_ratio();
+    let x_span = (x_bounds[1] - x_bounds[0]).max(1e-6);
+    let y_span = (y_bounds[1] - y_bounds[0]).max(1e-6);
+    let view_w = f64::from(canvas_area.width.max(1));
+    let view_h = f64::from(canvas_area.height.max(1));
+    let mut candidates = Vec::new();
+
+    for (i, node) in app.graph.nodes.iter().enumerate() {
+        if !app.is_visible(i) {
+            continue;
+        }
+        let is_focus = Some(i) == focus;
+        let is_neighbor = focus.is_some_and(|f| app.graph.are_neighbors(f, i));
+        let is_hub = node.degree >= app.graph.hub_threshold;
+        let visible = match app.label_mode {
+            LabelMode::All => true,
+            LabelMode::FocusOnly => is_focus || node.active,
+            LabelMode::Auto => {
+                is_focus
+                    || is_neighbor
+                    || node.active
+                    || is_hub
+                    || app.camera.scale < app.ui.label_zoom_threshold
+            }
+        };
+        if !visible {
+            continue;
+        }
+
+        let (x, y) = app.sim.pos(i);
+        let r = app.node_radius(i);
+        let style = if is_focus {
+            Style::new()
+                .fg(app.theme.accent2)
+                .add_modifier(Modifier::BOLD)
+        } else if node.active {
+            Style::new()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(label_dim)
+        };
+
+        let (label_x, label_y) = match app.ui.label_position {
+            LabelPosition::Below => {
+                let cols = node.label.width() as f32;
+                let centered = x - (cols * 0.5) * app.camera.scale;
+                let min_x = x_bounds[0] as f32 + app.camera.scale * 0.5;
+                let lx = if f64::from(x) >= x_bounds[0] {
+                    centered.max(min_x)
+                } else {
+                    centered
+                };
+                let ly = y
+                    - r
+                    - app.camera.scale
+                        * aspect
+                        * 0.65
+                        * app.ui.label_offset_scale;
+                (f64::from(lx), f64::from(ly))
+            }
+            LabelPosition::Right => (
+                f64::from(x + r + app.camera.scale * app.ui.label_offset_scale),
+                f64::from(y),
+            ),
+        };
+
+        let row = (((y_bounds[1] - label_y) / y_span) * view_h).floor() as i32;
+        if row < 0 || row >= i32::from(canvas_area.height) {
+            continue;
+        }
+        let col_start =
+            (((label_x - x_bounds[0]) / x_span) * view_w).floor() as i32;
+        let text_cols = (node.label.width() as i32).max(1);
+        let col_end = col_start + text_cols + 1;
+        if col_end <= 0 || col_start >= i32::from(canvas_area.width) {
+            continue;
+        }
+
+        let tier = if is_focus {
+            4
+        } else if node.active {
+            3
+        } else if is_neighbor {
+            2
+        } else if is_hub {
+            1
+        } else {
+            0
+        };
+
+        candidates.push(LabelCandidate {
+            prio: LabelPriority {
+                tier,
+                degree: node.degree,
+                pinned: app.sim.is_pinned(i),
+                rev_idx: Reverse(i),
+            },
+            screen: LabelBox {
+                row,
+                col_start,
+                col_end,
+            },
+            label_x,
+            label_y,
+            text: &node.label,
+            style,
+        });
+    }
+
+    if app.ui.label_decollide {
+        candidates.sort_by_key(|a| Reverse(a.prio));
+        let mut placed: Vec<LabelBox> = Vec::with_capacity(candidates.len());
+        let mut accepted = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            if !placed.iter().any(|p| p.overlaps(cand.screen)) {
+                placed.push(cand.screen);
+                accepted.push(cand);
+            }
+        }
+        // Draw lowest-to-highest so top-priority labels sit cleanly on top.
+        for cand in accepted.into_iter().rev() {
+            ctx.print(
+                cand.label_x,
+                cand.label_y,
+                Line::from(Span::styled(cand.text.to_string(), cand.style)),
+            );
+        }
+    } else {
+        candidates.sort_by_key(|a| a.prio);
+        for cand in candidates {
+            ctx.print(
+                cand.label_x,
+                cand.label_y,
+                Line::from(Span::styled(cand.text.to_string(), cand.style)),
+            );
+        }
+    }
 }
 
 /// Computes world-space dot-grid coordinates visible within `x_bounds` and
@@ -920,5 +1052,95 @@ mod tests {
         let mut app = App::new(input, false);
         let buf = render_to_buffer(&mut app, 70, 22);
         assert!(row_text(&buf, 0).contains(&app.ui.title));
+    }
+
+    #[test]
+    fn decollides_overlapping_labels_preferring_focus_and_degree() {
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {
+                    "id": "low",
+                    "label": "LowestPrioLabel",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "pinned": true
+                },
+                {
+                    "id": "hi",
+                    "label": "FocusWinner",
+                    "x": 1.0,
+                    "y": 0.0,
+                    "pinned": true,
+                    "active": true
+                }
+            ],
+            "edges": [],
+            "config": {
+                "camera": {
+                    "initial_x": 0.0,
+                    "initial_y": 0.0,
+                    "initial_scale": 1.0
+                },
+                "ui": {
+                    "label_mode": "all",
+                    "label_position": "right",
+                    "label_decollide": true
+                }
+            }
+        }))
+        .unwrap();
+        let mut app = App::new(input, false);
+        app.apply_command(crate::data::EngineCommand::FocusNode {
+            id: "hi".to_string(),
+            center: false,
+        });
+
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let text = all_text(&buf);
+        assert!(text.contains("FocusWinner"));
+        assert!(!text.contains("LowestPrioLabel"));
+
+        app.ui.label_decollide = false;
+        let buf_off = render_to_buffer(&mut app, 80, 24);
+        let text_off = all_text(&buf_off);
+        assert!(text_off.contains("FocusWinner"));
+    }
+
+    #[test]
+    fn keeps_non_overlapping_labels_visible() {
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {
+                    "id": "top",
+                    "label": "AlphaTop",
+                    "x": -10.0,
+                    "y": 8.0
+                },
+                {
+                    "id": "bot",
+                    "label": "BetaBottom",
+                    "x": 10.0,
+                    "y": -8.0
+                }
+            ],
+            "edges": [],
+            "config": {
+                "camera": {
+                    "initial_x": 0.0,
+                    "initial_y": 0.0,
+                    "initial_scale": 1.0
+                },
+                "ui": {
+                    "label_mode": "all",
+                    "label_decollide": true
+                }
+            }
+        }))
+        .unwrap();
+        let mut app = App::new(input, false);
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let text = all_text(&buf);
+        assert!(text.contains("AlphaTop"));
+        assert!(text.contains("BetaBottom"));
     }
 }
