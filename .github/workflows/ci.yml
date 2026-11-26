@@ -3,7 +3,22 @@ name: CI
 on:
   push:
     branches: ["**"]
+    paths:
+      - "engine/**"
+      - "lua/**"
+      - "plugin/**"
+      - "tests/**"
+      - "rustfmt.toml"
+      - ".stylua.toml"
   pull_request:
+    paths:
+      - "engine/**"
+      - "lua/**"
+      - "plugin/**"
+      - "tests/**"
+      - "rustfmt.toml"
+      - ".stylua.toml"
+  workflow_dispatch:
 
 permissions:
   contents: read
