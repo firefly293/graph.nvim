@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "engine -> target"
+
+      - name: Check formatting rules (.rs and .lua)
+        run: |
+          python3 -c '
+          import pathlib, sys
+          bad = []
+          for ext in ("*.rs", "*.lua"):
+              for p in sorted(pathlib.Path(".").rglob(ext)):
+                  if "target/" in str(p):
+                      continue
+                  raw = p.read_bytes()
+                  if b"\r" in raw:
+                      bad.append((str(p), 0, "CRLF"))
+                  for i, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+                      if "\t" in line:
+                          bad.append((str(p), i, "TAB"))
+                      if len(line) > 80:
+                          bad.append((str(p), i, f"LEN={len(line)}"))
+          if bad:
+              for b in bad:
+                  print(b)
+              sys.exit(1)
+          print("Style check passed across all .rs and .lua files")
+          '
+
+      - name: Check rustfmt
+        run: cargo fmt --manifest-path engine/Cargo.toml -- --check
+
+      - name: Run clippy
+        run: >
+          cargo clippy --manifest-path engine/Cargo.toml
+          --all-targets --locked -- -D warnings
+
+  rust-test:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "engine -> target"
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path engine/Cargo.toml --locked
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path engine/Cargo.toml --locked
+
+  nvim-test:
+    name: Neovim (${{ matrix.os }} / ${{ matrix.nvim_version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        nvim_version: [v0.10.4, stable]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "engine -> target"
+
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: ${{ matrix.nvim_version }}
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path engine/Cargo.toml --locked
+
+      - name: Show Neovim version
+        run: nvim --version
+
+      - name: Run Lua plugin test suite
+        run: nvim --headless -u NONE -l tests/run.lua
+
+      - name: Run checkhealth
+        run: >
+          nvim --headless -u NONE --cmd "set rtp+=."
+          -c "lua require('graph.health').check()" -c "qa!"

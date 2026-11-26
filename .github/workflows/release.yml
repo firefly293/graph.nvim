@@ -1,0 +1,292 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release SemVer version (e.g. 0.1.0 or v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create release as draft"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve version and create tag on workflow_dispatch
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          fi
+
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer version: '${VERSION}'" >&2
+            exit 1
+          fi
+
+          CURRENT_VER="$(python3 -c '
+          import pathlib, re
+          text = pathlib.Path("engine/Cargo.toml").read_text()
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.M)
+          print(m.group(1) if m else "")
+          ')"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists" >&2
+              exit 1
+            fi
+
+            if [[ "${CURRENT_VER}" != "${VERSION}" ]]; then
+              python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+
+          toml_path = pathlib.Path("engine/Cargo.toml")
+          toml_text = toml_path.read_text()
+          new_toml, n = re.subn(
+              r'^(version\s*=\s*)"[^"]+"',
+              rf'\g<1>"{ver}"',
+              toml_text,
+              count=1,
+              flags=re.M,
+          )
+          assert n == 1, "Failed to update engine/Cargo.toml version"
+          toml_path.write_text(new_toml)
+
+          lock_path = pathlib.Path("engine/Cargo.lock")
+          lock_text = lock_path.read_text()
+          new_lock, n2 = re.subn(
+              r'(name = "graph-engine"\nversion = )"[^"]+"',
+              rf'\g<1>"{ver}"',
+              lock_text,
+              count=1,
+          )
+          assert n2 == 1, "Failed to update engine/Cargo.lock version"
+          lock_path.write_text(new_lock)
+          PY
+              cargo metadata --manifest-path engine/Cargo.toml \
+                --locked --format-version 1 >/dev/null
+              git config user.name "github-actions[bot]"
+              git config user.email \
+                "41898282+github-actions[bot]@users.noreply.github.com"
+              git add engine/Cargo.toml engine/Cargo.lock
+              git commit -m "chore: release ${TAG}"
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+            fi
+
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+            SHA="$(git rev-parse HEAD)"
+            PRERELEASE="${INPUT_PRERELEASE}"
+            DRAFT="${INPUT_DRAFT}"
+          else
+            if [[ "${CURRENT_VER}" != "${VERSION}" ]]; then
+              echo "engine/Cargo.toml (${CURRENT_VER}) != tag (${VERSION})" >&2
+              exit 1
+            fi
+            SHA="${GITHUB_SHA}"
+            PRERELEASE="false"
+            DRAFT="false"
+          fi
+
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "sha=${SHA}"
+            echo "prerelease=${PRERELEASE}"
+            echo "draft=${DRAFT}"
+          } >> "${GITHUB_OUTPUT}"
+
+  verify:
+    name: Verify Release Commit
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "engine -> target"
+
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+
+      - name: Check rustfmt & clippy
+        run: |
+          cargo fmt --manifest-path engine/Cargo.toml -- --check
+          cargo clippy --manifest-path engine/Cargo.toml \
+            --all-targets --locked -- -D warnings
+
+      - name: Run Rust & Lua tests
+        run: |
+          cargo test --manifest-path engine/Cargo.toml --locked
+          cargo build --release --manifest-path engine/Cargo.toml --locked
+          nvim --headless -u NONE -l tests/run.lua
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [prepare, verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: graph-engine
+            cross_linux_arm64: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: graph-engine
+            cross_linux_arm64: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: graph-engine
+            cross_linux_arm64: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: graph-engine
+            cross_linux_arm64: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: graph-engine.exe
+            cross_linux_arm64: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" \
+            >> "${GITHUB_ENV}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "engine -> target"
+
+      - name: Build target binary
+        run: >
+          cargo build --release --locked --manifest-path engine/Cargo.toml
+          --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -C "engine/target/${{ matrix.target }}/release" \
+            -czf "dist/graph-engine-${{ matrix.target }}.${{ matrix.archive }}" \
+            "${{ matrix.bin }}"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive `
+            -Path "engine/target/${{ matrix.target }}/release/${{ matrix.bin }}" `
+            -DestinationPath "dist/graph-engine-${{ matrix.target }}.${{ matrix.archive }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: graph-engine-${{ matrix.target }}
+          path: dist/graph-engine-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          (cd release-assets && sha256sum graph-engine-* > SHA256SUMS.txt)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          DRAFT: ${{ needs.prepare.outputs.draft }}
+        run: |
+          args=("${TAG}" release-assets/* --title "${TAG}" --generate-notes)
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          if [[ "${DRAFT}" == "true" ]]; then
+            args+=(--draft)
+          fi
+          gh release create "${args[@]}"
