@@ -610,6 +610,102 @@ test("symbols provider extracts workspace and current_file symbols", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("diff.compute emits minimal ordered incremental commands", function()
+    local diff = require("graph.diff")
+    local g1 = {
+        nodes = {
+            { id = "a", label = "a.lua", active = true, tags = { "lua" } },
+            { id = "b", label = "b.lua", active = false, tags = { "lua" } },
+            { id = "c", label = "c.lua", active = false, tags = { "lua" } },
+        },
+        edges = {
+            { source = "a", target = "b", directed = true, kind = "import" },
+            { source = "b", target = "c", directed = true, kind = "import" },
+        },
+    }
+
+    -- Identical snapshot yields zero commands.
+    assert(#diff.compute(g1, vim.deepcopy(g1)) == 0)
+
+    local g2 = {
+        nodes = {
+            { id = "a", label = "a.lua", active = true, tags = { "lua" } },
+            { id = "b", label = "b_new", active = false, tags = { "lua" } },
+            { id = "d", label = "d.lua", active = false, tags = { "lua" } },
+        },
+        edges = {
+            { source = "a", target = "d", directed = true, kind = "import" },
+        },
+    }
+
+    local cmds = diff.compute(g1, g2)
+    assert(#cmds == 4)
+    assert(cmds[1].cmd == "remove_edges")
+    assert(#cmds[1].edges == 1 and cmds[1].edges[1].target == "b")
+    assert(cmds[2].cmd == "remove_nodes")
+    assert(cmds[2].ids[1] == "c")
+    assert(cmds[3].cmd == "upsert_nodes")
+    assert(#cmds[3].nodes == 2)
+    assert(cmds[4].cmd == "upsert_edges")
+    assert(cmds[4].edges[1].target == "d")
+end)
+
+test("scanner.scan_async caches mtimes and detects dirty edits", function()
+    local scanner = require("graph.scanner")
+    local project = require("graph.providers.project")
+    local config = require("graph.config")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/lua", "p")
+
+    write_file(dir .. "/Cargo.toml", "[package]\nname = \"scn\"\n")
+    write_file(dir .. "/lua/a.lua", "return 1\n")
+    write_file(dir .. "/lua/b.lua", "return 2\n")
+
+    local cfg = config.merge({ project = { use_git = false } })
+    local cache = scanner.new_cache()
+    local first_graph = nil
+
+    scanner.scan_async(
+        project,
+        { root = dir, active_path = dir .. "/lua/a.lua", config = cfg },
+        cache,
+        {},
+        function(res)
+            first_graph = res
+        end
+    )
+    local ok1 = vim.wait(3000, function()
+        return first_graph ~= nil
+    end, 15)
+    assert(ok1 and #first_graph.edges == 0)
+    assert(cache.entries[dir .. "/lua/a.lua"] ~= nil)
+
+    -- Modify only lua/a.lua to link lua/b.lua and scan incrementally.
+    write_file(dir .. "/lua/a.lua", "require(\"b\")\nreturn 1\n")
+    local second_graph = nil
+    scanner.scan_async(
+        project,
+        { root = dir, active_path = dir .. "/lua/a.lua", config = cfg },
+        cache,
+        { dirty_paths = { ["lua/a.lua"] = true } },
+        function(res)
+            second_graph = res
+        end
+    )
+    local ok2 = vim.wait(3000, function()
+        return second_graph ~= nil
+    end, 15)
+    assert(ok2)
+    assert(has_directed_edge(
+        second_graph.edges,
+        "lua/a.lua",
+        "lua/b.lua",
+        "import"
+    ))
+
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

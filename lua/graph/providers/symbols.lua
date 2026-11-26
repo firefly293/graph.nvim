@@ -414,6 +414,9 @@ function M.scan(ctx)
     local max_files = sym_cfg.max_files or 120
     local max_read = proj_cfg.max_read_bytes or 65536
 
+    local file_cache = type(ctx.file_cache) == "table"
+        and ctx.file_cache
+        or nil
     local active_rel = project.to_relative(root, ctx.active_path)
     local target_files = {}
     if scope == "current_file" and active_rel then
@@ -422,7 +425,9 @@ function M.scan(ctx)
             target_files = { active_rel }
         end
     else
-        local all_files = project.list_files(root, proj_cfg)
+        local all_files = type(ctx.files) == "table"
+            and ctx.files
+            or project.list_files(root, proj_cfg)
         for _, rel in ipairs(all_files) do
             if CODE_EXTS[ext_of(rel)] then
                 table.insert(target_files, rel)
@@ -450,7 +455,10 @@ function M.scan(ctx)
         local ext = ext_of(rel)
         local ts_lang = CODE_EXTS[ext]
         local abs_path = root .. "/" .. rel
-        local text = read_file(abs_path, max_read)
+        local text = file_cache and file_cache[abs_path] or nil
+        if text == nil then
+            text = read_file(abs_path, max_read)
+        end
         if text and text ~= "" then
             local lines = split_lines(text)
             local syms = extract_treesitter(text, ts_lang)

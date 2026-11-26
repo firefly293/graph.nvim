@@ -152,6 +152,8 @@ require("graph").setup({
         rescan_on_save = true,
         debounce_ms = 250,
         sync_colorscheme = true,
+        async_scan = true,
+        incremental_updates = true,
     },
     engine = {
         filters = {
@@ -167,10 +169,13 @@ require("graph").setup({
         physics = {
             link_length = 9.0,
             repulsion = 120.0,
+            barnes_hut_theta = 0.7,
+            barnes_hut_threshold = 128,
         },
         ui = {
             node_style = "solid", -- "solid" | "ring"
             label_position = "below", -- "below" | "right"
+            label_decollide = true,
             show_grid = true,
         },
         theme = {

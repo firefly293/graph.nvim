@@ -535,7 +535,12 @@ function M.scan(ctx)
     local include_unres = bool_opt(obs_cfg, "include_unresolved", true)
     local max_read = (cfg.project and cfg.project.max_read_bytes) or 65536
 
-    local files = walk_vault(root, DEFAULT_IGNORE)
+    local files = type(ctx.files) == "table"
+        and ctx.files
+        or walk_vault(root, DEFAULT_IGNORE)
+    local file_cache = type(ctx.file_cache) == "table"
+        and ctx.file_cache
+        or nil
     local idx = {
         notes_by_rel = {},
         notes_by_stem = {},
@@ -555,7 +560,10 @@ function M.scan(ctx)
             idx.notes_by_rel[(rel:gsub("%.[^%.]+$", "")):lower()] = rel
             put_shortest(idx.notes_by_stem, stem, rel)
 
-            local text = read_file(abs_path, max_read) or ""
+            local text = file_cache and file_cache[abs_path] or nil
+            if text == nil then
+                text = read_file(abs_path, max_read) or ""
+            end
             local fm_tags, aliases, body = parse_frontmatter_and_body(text)
             local tags, wikis, mds = extract_note_refs(body, fm_tags)
             for _, alias in ipairs(aliases) do

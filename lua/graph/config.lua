@@ -23,9 +23,11 @@ local M = {}
 ---@field enabled boolean Enable live --commands channel when persistent.
 ---@field follow_buffer boolean Send set_active on BufEnter inside root.
 ---@field center_on_buf_enter boolean Pan camera when following buffer focus.
----@field rescan_on_save boolean Re-scan project and replace_graph on save.
+---@field rescan_on_save boolean Re-scan project on save when persistent.
 ---@field debounce_ms integer Debounce delay for BufWritePost rescans.
 ---@field sync_colorscheme boolean Extract colors from active colorscheme.
+---@field async_scan boolean Run workspace scans asynchronously off-thread.
+---@field incremental_updates boolean Emit node/edge diffs on live rescans.
 
 ---@class GraphProjectConfig
 ---@field max_files integer Maximum files included in a project scan.
@@ -70,6 +72,8 @@ M.defaults = {
         rescan_on_save = true,
         debounce_ms = 250,
         sync_colorscheme = true,
+        async_scan = true,
+        incremental_updates = true,
     },
     project = {
         max_files = 1000,

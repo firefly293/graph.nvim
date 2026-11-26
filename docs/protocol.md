@@ -127,6 +127,8 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `min_repulsion_dist_sq` | `number` | `0.25` | Minimum squared distance clamp for repulsion. |
 | `initial_spread_factor` | `number` | `0.6` | Multiplier controlling initial scatter radius. |
 | `seed` | `integer \| null` | `null` | Optional deterministic PRNG seed (`null` uses wall-clock time). |
+| `barnes_hut_theta` | `number` | `0.7` | Barnes-Hut quadtree opening ratio (`0.0` forces exact pairwise). |
+| `barnes_hut_threshold` | `integer` | `128` | Minimum node count where Barnes-Hut repulsion activates. |
 
 ### 3.4 `config.camera` (`CameraConfig`)
 
@@ -181,8 +183,9 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `active_fps` | `integer` | `60` | Frame rate target while physics is active. |
 | `idle_poll_ms` | `integer` | `100` | Event poll timeout in milliseconds when settled. |
 | `command_poll_ms` | `integer` | `25` | Poll interval in milliseconds for live `--commands` updates. |
-| `show_arrows` | `boolean` | `false` | Draw directional arrowheads on `directed` edges. |
-| `drawer_width` | `integer` | `38` | Column width of the collapsible right-side control drawer (`c`). |
+| `show_arrows` | `boolean` | `true` | Draw directional arrowheads on `directed` edges. |
+| `drawer_width` | `integer` | `34` | Column width of the collapsible right-side control drawer (`c`). |
+| `label_decollide` | `boolean` | `true` | Hide lower-priority screen-space overlapping labels when crowded. |
 
 ### 3.6 `config.theme` (`ThemeConfig`)
 

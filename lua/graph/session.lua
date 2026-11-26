@@ -2,8 +2,10 @@
 
 local binary = require("graph.binary")
 local config_mod = require("graph.config")
+local diff_mod = require("graph.diff")
 local project_config = require("graph.project_config")
 local providers = require("graph.providers")
+local scanner = require("graph.scanner")
 local theme_mod = require("graph.theme")
 local window_mod = require("graph.window")
 
@@ -29,6 +31,10 @@ local uv = vim.uv or vim.loop
 ---@field augroup integer|nil Autocmd group ID for live hooks.
 ---@field hover_augroup integer|nil Autocmd group ID scoping mousemoveevent.
 ---@field prev_mousemoveevent boolean|nil Original `vim.o.mousemoveevent` value.
+---@field scan_cache table Per-session mtime/file cache for incremental scans.
+---@field scan_gen integer Generation token cancelling stale async scans.
+---@field last_graph table|nil Last sent GraphInput snapshot for diffing.
+---@field dirty_paths table<string, boolean> Queued relative paths from save.
 ---@field stopped boolean Guard preventing double cleanup.
 
 ---@type GraphSession|nil
@@ -229,13 +235,16 @@ local function handle_engine_event(session, ev)
         end
         session.provider = next_prov
         session.demo = false
+        session.last_graph = nil
+        session.scan_cache = scanner.new_cache()
+        session.dirty_paths = {}
         local engine_cfg = build_engine_config(
             session.cfg,
             next_prov,
             session.win_handle.has_nvim_border
         )
         M.send({ cmd = "update_config", config = engine_cfg })
-        M.refresh()
+        M.refresh({ fit = true })
     elseif ev.event == "provider_option" then
         if not session.provider or type(ev.key) ~= "string" then
             return
@@ -243,6 +252,9 @@ local function handle_engine_event(session, ev)
         local pname = session.provider.name
         session.cfg[pname] = session.cfg[pname] or {}
         session.cfg[pname][ev.key] = ev.value
+        session.last_graph = nil
+        session.scan_cache = scanner.new_cache()
+        session.dirty_paths = {}
         local opts = session.provider.get_options
                 and session.provider.get_options(session.cfg)
             or {}
@@ -256,7 +268,7 @@ local function handle_engine_event(session, ev)
                 },
             },
         })
-        M.refresh()
+        M.refresh({ fit = false })
     elseif ev.event == "quit" then
         cleanup_session(session)
     end
@@ -360,9 +372,12 @@ function M.send(cmd_tbl)
     return true
 end
 
---- Re-scans the workspace using the active provider and pushes `replace_graph`.
+--- Re-scans the workspace using the active provider and pushes incremental
+--- diffs or `replace_graph`.
+---@param opts? table Optional `{ fit, sync, dirty_paths, active_path }`.
 ---@return boolean
-function M.refresh()
+function M.refresh(opts)
+    opts = opts or {}
     local session = active_session
     if
         not session
@@ -372,25 +387,82 @@ function M.refresh()
     then
         return false
     end
-    local active_path = vim.api.nvim_buf_get_name(0)
-    if
-        session.win_handle
-        and vim.api.nvim_get_current_buf() == session.win_handle.buf
-    then
-        active_path = nil
+
+    local active_path = opts.active_path
+    if active_path == nil then
+        active_path = vim.api.nvim_buf_get_name(0)
+        if
+            session.win_handle
+            and vim.api.nvim_get_current_buf() == session.win_handle.buf
+        then
+            active_path = nil
+        end
     end
-    local graph_data = session.provider.scan({
-        root = session.root,
-        active_path = active_path,
-        config = session.cfg,
-    })
-    return M.send({
-        cmd = "replace_graph",
-        nodes = graph_data.nodes or {},
-        edges = graph_data.edges or {},
-        initial_focus = graph_data.initial_focus,
-        fit = false,
-    })
+
+    session.scan_gen = session.scan_gen + 1
+    local gen = session.scan_gen
+    local fit = opts.fit == true
+
+    local function apply_scan(raw)
+        if session.stopped or gen ~= session.scan_gen then
+            return false
+        end
+        local next_graph = {
+            nodes = raw.nodes or {},
+            edges = raw.edges or {},
+            initial_focus = raw.initial_focus,
+        }
+        local use_inc = session.cfg.live
+            and session.cfg.live.incremental_updates ~= false
+        if use_inc and session.last_graph ~= nil and not fit then
+            local cmds = diff_mod.compute(session.last_graph, next_graph)
+            for _, cmd_tbl in ipairs(cmds) do
+                M.send(cmd_tbl)
+            end
+        else
+            M.send({
+                cmd = "replace_graph",
+                nodes = next_graph.nodes,
+                edges = next_graph.edges,
+                initial_focus = next_graph.initial_focus,
+                fit = fit,
+            })
+        end
+        session.last_graph = next_graph
+        return true
+    end
+
+    local use_async = opts.sync ~= true
+        and session.cfg.live
+        and session.cfg.live.async_scan ~= false
+    if not use_async then
+        local raw = session.provider.scan({
+            root = session.root,
+            active_path = active_path,
+            config = session.cfg,
+        })
+        return apply_scan(raw)
+    end
+
+    scanner.scan_async(
+        session.provider,
+        {
+            root = session.root,
+            active_path = active_path,
+            config = session.cfg,
+        },
+        session.scan_cache,
+        {
+            dirty_paths = opts.dirty_paths,
+            is_cancelled = function()
+                return session.stopped or gen ~= session.scan_gen
+            end,
+        },
+        function(raw)
+            apply_scan(raw)
+        end
+    )
+    return true
 end
 
 --- Attaches Neovim autocmds for live buffer focus, save rescans, and theme
@@ -437,9 +509,11 @@ local function attach_live_autocmds(session)
                     return
                 end
                 local name = vim.api.nvim_buf_get_name(args.buf)
-                if not to_rel_id(session, name) then
+                local rel = to_rel_id(session, name)
+                if not rel then
                     return
                 end
+                session.dirty_paths[rel] = true
                 close_uv(session.save_timer)
                 local timer = uv.new_timer()
                 if not timer then
@@ -450,7 +524,9 @@ local function attach_live_autocmds(session)
                 timer:start(delay, 0, vim.schedule_wrap(function()
                     close_uv(session.save_timer)
                     session.save_timer = nil
-                    M.refresh()
+                    local dirty = session.dirty_paths
+                    session.dirty_paths = {}
+                    M.refresh({ dirty_paths = dirty })
                 end))
             end,
         })
@@ -573,6 +649,10 @@ function M.start(opts)
     local use_commands = live_enabled == true
     local use_live = use_commands and keep_open
 
+    local async_boot = not demo
+        and use_commands
+        and cfg.live.async_scan ~= false
+        and opts.sync ~= true
     local provider, graph_input
     if not demo then
         local prov_name = opts.provider or cfg.provider
@@ -587,11 +667,15 @@ function M.start(opts)
                 end
             end
         end
-        graph_input = provider.scan({
-            root = root,
-            active_path = active_path,
-            config = cfg,
-        })
+        if async_boot then
+            graph_input = { nodes = {}, edges = {} }
+        else
+            graph_input = provider.scan({
+                root = root,
+                active_path = active_path,
+                config = cfg,
+            })
+        end
     end
 
     local enable_hover = cfg.window.enable_mouse_hover ~= false
@@ -657,6 +741,10 @@ function M.start(opts)
         augroup = nil,
         hover_augroup = nil,
         prev_mousemoveevent = prev_mousemove,
+        scan_cache = scanner.new_cache(),
+        scan_gen = 0,
+        last_graph = (not async_boot and graph_input) or nil,
+        dirty_paths = {},
         stopped = false,
     }
     active_session = session
@@ -682,6 +770,9 @@ function M.start(opts)
 
     session.job_id = job_id
     start_event_watcher(session)
+    if async_boot then
+        M.refresh({ fit = true, active_path = active_path })
+    end
     if use_live then
         attach_live_autocmds(session)
     end

@@ -743,14 +743,19 @@ function M.get_options(cfg)
 end
 
 --- Scans the project at `ctx.root` and returns a `GraphInput` table.
----@param ctx { root?: string, active_path?: string, config?: GraphConfig }
+---@param ctx table
 ---@return table
 function M.scan(ctx)
     ctx = ctx or {}
     local cfg = ctx.config or require("graph.config").get()
     local proj_cfg = cfg.project or {}
     local root = norm_abs(ctx.root or M.find_root(ctx.active_path))
-    local files = M.list_files(root, proj_cfg)
+    local files = type(ctx.files) == "table"
+        and ctx.files
+        or M.list_files(root, proj_cfg)
+    local file_cache = type(ctx.file_cache) == "table"
+        and ctx.file_cache
+        or nil
     local index = build_index(root, files)
     local max_read = proj_cfg.max_read_bytes or 65536
 
@@ -777,7 +782,10 @@ function M.scan(ctx)
             metadata = { path = abs_path },
         })
 
-        local text = read_head(abs_path, max_read)
+        local text = file_cache and file_cache[abs_path] or nil
+        if text == nil then
+            text = read_head(abs_path, max_read)
+        end
         for _, target in ipairs(extract_links(rel, ext, text, index)) do
             if target ~= rel and index.by_path[target] then
                 local key = rel .. "\0" .. target
