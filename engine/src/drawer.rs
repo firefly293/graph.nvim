@@ -1,0 +1,1129 @@
+//! Collapsible right-side control drawer for live view, group, physics,
+//! and provider tuning inside the TUI.
+
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::App;
+use crate::data::{
+    EngineEvent, GroupRule, LabelPosition, NodeStyle, ProviderOptionKind,
+};
+use crate::theme::parse_hex_color;
+
+/// Built-in color swatches cycled when creating or adjusting group rules.
+pub const GROUP_SWATCHES: &[&str] = &[
+    "#7aa2f7", "#ff9e64", "#9ece6a", "#bb9af7", "#f7768e", "#7dcfff",
+    "#e0af68", "#73daca",
+];
+
+/// Active tab within the control drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawerTab {
+    /// Non-destructive view filters (query, orphans, local depth, kinds).
+    #[default]
+    Filters,
+    /// Ordered query-to-color group rules.
+    Groups,
+    /// Node style, labels, grid, and arrow toggles.
+    Display,
+    /// Live force-directed physics sliders.
+    Forces,
+    /// Active provider switcher and construction-time provider options.
+    Provider,
+}
+
+impl DrawerTab {
+    /// Ordered list of tabs rendered across the drawer header.
+    pub const ALL: [DrawerTab; 5] = [
+        DrawerTab::Filters,
+        DrawerTab::Groups,
+        DrawerTab::Display,
+        DrawerTab::Forces,
+        DrawerTab::Provider,
+    ];
+
+    /// Short tab label fitting cleanly in narrow drawers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Filters => "Filt",
+            Self::Groups => "Grp",
+            Self::Display => "Disp",
+            Self::Forces => "Phys",
+            Self::Provider => "Src",
+        }
+    }
+
+    /// Moves to the next or previous drawer tab with wraparound.
+    pub fn cycle(self, forward: bool) -> Self {
+        let pos = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        let len = Self::ALL.len();
+        let next = if forward {
+            (pos + 1) % len
+        } else {
+            (pos + len - 1) % len
+        };
+        Self::ALL[next]
+    }
+}
+
+/// Target field currently undergoing inline text editing inside the drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrawerEditTarget {
+    /// Editing `app.filters.query`.
+    FilterQuery,
+    /// Editing `app.groups[idx].query`.
+    GroupQuery(usize),
+    /// Editing `app.groups[idx].color`.
+    GroupColor(usize),
+}
+
+/// Active inline text edit session inside the drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawerEdit {
+    /// Target field to update upon commit.
+    pub target: DrawerEditTarget,
+    /// Current editable string buffer.
+    pub buffer: String,
+}
+
+/// State for the collapsible right-side control drawer.
+#[derive(Debug, Clone, Default)]
+pub struct DrawerState {
+    /// Whether the drawer panel is visible.
+    pub open: bool,
+    /// Currently active drawer tab.
+    pub tab: DrawerTab,
+    /// Highlighted row index inside the active tab.
+    pub selected: usize,
+    /// Active inline text edit session, if any.
+    pub editing: Option<DrawerEdit>,
+    /// Last rendered screen rectangle for mouse hit-testing.
+    pub area: Rect,
+    /// Transient feedback line shown at the bottom of the drawer.
+    pub status_toast: Option<String>,
+}
+
+/// Returns the number of interactive rows in the currently active tab.
+pub fn row_count(app: &App) -> usize {
+    match app.drawer.tab {
+        DrawerTab::Filters => 4 + app.graph.kinds.len(),
+        DrawerTab::Groups => 1 + app.groups.len(),
+        DrawerTab::Display => 7,
+        DrawerTab::Forces => 5,
+        DrawerTab::Provider => {
+            app.provider_meta.available.len() + app.provider_meta.options.len()
+        }
+    }
+}
+
+/// Keeps `app.drawer.selected` within valid bounds for the active tab.
+pub fn clamp_selection(app: &mut App) {
+    let count = row_count(app);
+    if count == 0 {
+        app.drawer.selected = 0;
+    } else if app.drawer.selected >= count {
+        app.drawer.selected = count - 1;
+    }
+}
+
+/// Processes a keyboard event while the drawer is open, returning `true` if
+/// consumed.
+pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+    if !app.drawer.open {
+        return false;
+    }
+
+    if app.drawer.editing.is_some() {
+        return handle_edit_key(app, key);
+    }
+
+    let coarse = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('c') => {
+            app.drawer.open = false;
+            app.drawer.editing = None;
+            true
+        }
+        KeyCode::Char('?') => {
+            app.show_help = !app.show_help;
+            true
+        }
+        KeyCode::Char('q') => false,
+        KeyCode::Char(']') | KeyCode::Tab => {
+            app.drawer.tab = app.drawer.tab.cycle(true);
+            clamp_selection(app);
+            true
+        }
+        KeyCode::Char('[') | KeyCode::BackTab => {
+            app.drawer.tab = app.drawer.tab.cycle(false);
+            clamp_selection(app);
+            true
+        }
+        KeyCode::Char(d @ '1'..='5') => {
+            let idx = (d as usize) - ('1' as usize);
+            app.drawer.tab = DrawerTab::ALL[idx];
+            clamp_selection(app);
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            let count = row_count(app);
+            if count > 0 {
+                app.drawer.selected = (app.drawer.selected + 1) % count;
+            }
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            let count = row_count(app);
+            if count > 0 {
+                app.drawer.selected = if app.drawer.selected == 0 {
+                    count - 1
+                } else {
+                    app.drawer.selected - 1
+                };
+            }
+            true
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            adjust_row(app, -1, coarse);
+            true
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            adjust_row(app, 1, coarse);
+            true
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            activate_row(app);
+            true
+        }
+        KeyCode::Char('e') => {
+            begin_edit_row(app, false);
+            true
+        }
+        KeyCode::Char('#') => {
+            begin_edit_row(app, true);
+            true
+        }
+        KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Backspace => {
+            delete_or_clear_row(app);
+            true
+        }
+        KeyCode::Char('J') => {
+            reorder_group(app, 1);
+            true
+        }
+        KeyCode::Char('K') => {
+            reorder_group(app, -1);
+            true
+        }
+        KeyCode::Char('S') => {
+            app.emit_save_config("project");
+            app.drawer.status_toast = Some("saved project config".into());
+            true
+        }
+        KeyCode::Char('W') => {
+            app.emit_save_config("global");
+            app.drawer.status_toast = Some("saved global config".into());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Handles inline text editing keys inside the drawer.
+fn handle_edit_key(app: &mut App, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Esc => {
+            app.drawer.editing = None;
+            true
+        }
+        KeyCode::Enter => {
+            commit_edit(app);
+            true
+        }
+        KeyCode::Backspace => {
+            if let Some(edit) = &mut app.drawer.editing {
+                edit.buffer.pop();
+            }
+            true
+        }
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            if let Some(edit) = &mut app.drawer.editing {
+                edit.buffer.push(ch);
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Applies the active [`DrawerEdit`] buffer back onto `app` state.
+fn commit_edit(app: &mut App) {
+    let Some(edit) = app.drawer.editing.take() else {
+        return;
+    };
+    match edit.target {
+        DrawerEditTarget::FilterQuery => {
+            app.filters.query = edit.buffer.trim().to_string();
+            app.recompute_visibility();
+        }
+        DrawerEditTarget::GroupQuery(idx) => {
+            if let Some(rule) = app.groups.get_mut(idx) {
+                let trimmed = edit.buffer.trim().to_string();
+                if trimmed.is_empty() {
+                    app.groups.remove(idx);
+                    clamp_selection(app);
+                } else {
+                    rule.query = trimmed;
+                }
+            }
+        }
+        DrawerEditTarget::GroupColor(idx) => {
+            if let Some(rule) = app.groups.get_mut(idx) {
+                let candidate = edit.buffer.trim();
+                if parse_hex_color(candidate).is_some() {
+                    rule.color = if candidate.starts_with('#') {
+                        candidate.to_string()
+                    } else {
+                        format!("#{candidate}")
+                    };
+                } else {
+                    app.drawer.status_toast = Some("invalid hex color".into());
+                }
+            }
+        }
+    }
+}
+
+/// Processes a mouse event inside `app.drawer.area`, returning `true` when
+/// consumed by the drawer.
+pub fn handle_mouse(app: &mut App, event: MouseEvent) -> bool {
+    let area = app.drawer.area;
+    if !app.drawer.open
+        || area.is_empty()
+        || event.column < area.x
+        || event.column >= area.right()
+        || event.row < area.y
+        || event.row >= area.bottom()
+    {
+        return false;
+    }
+
+    let inner = inner_rect(area);
+    if inner.is_empty() {
+        return true;
+    }
+
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            app.drawer.editing = None;
+            // Tab bar sits on `inner.y`.
+            if event.row == inner.y {
+                let rel_x = event.column.saturating_sub(inner.x);
+                if let Some(tab) = tab_at_x(rel_x) {
+                    app.drawer.tab = tab;
+                    clamp_selection(app);
+                }
+                return true;
+            }
+
+            // Footer save bar sits on the bottom inner row.
+            let footer_y = inner.bottom().saturating_sub(1);
+            if event.row == footer_y {
+                let mid = inner.x + inner.width / 2;
+                if event.column < mid {
+                    app.emit_save_config("project");
+                    app.drawer.status_toast =
+                        Some("saved project config".into());
+                } else {
+                    app.emit_save_config("global");
+                    app.drawer.status_toast =
+                        Some("saved global config".into());
+                }
+                return true;
+            }
+
+            let list_start = inner.y.saturating_add(2);
+            let list_rows = inner.height.saturating_sub(4);
+            if event.row >= list_start
+                && event.row < list_start.saturating_add(list_rows)
+            {
+                let offset = scroll_offset(app, usize::from(list_rows));
+                let idx = offset + usize::from(event.row - list_start);
+                if idx < row_count(app) {
+                    app.drawer.selected = idx;
+                    activate_row(app);
+                }
+            }
+            true
+        }
+        MouseEventKind::ScrollUp => {
+            adjust_row(app, 1, false);
+            true
+        }
+        MouseEventKind::ScrollDown => {
+            adjust_row(app, -1, false);
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Resolves which tab occupies column `rel_x` in the drawer header row.
+fn tab_at_x(rel_x: u16) -> Option<DrawerTab> {
+    let mut cursor = 0_u16;
+    for tab in DrawerTab::ALL {
+        let w = u16::try_from(tab.label().len() + 2).unwrap_or(6);
+        if rel_x >= cursor && rel_x < cursor + w {
+            return Some(tab);
+        }
+        cursor += w;
+    }
+    None
+}
+
+/// Activates (`Enter` / `Space` / click) the currently selected row.
+fn activate_row(app: &mut App) {
+    let row = app.drawer.selected;
+    match app.drawer.tab {
+        DrawerTab::Filters => match row {
+            0 => begin_edit_row(app, false),
+            1 => {
+                app.filters.show_orphans = !app.filters.show_orphans;
+                app.recompute_visibility();
+            }
+            2 => {
+                app.filters.local_graph = !app.filters.local_graph;
+                app.recompute_visibility();
+            }
+            3 => {
+                app.filters.local_depth = (app.filters.local_depth % 6) + 1;
+                app.recompute_visibility();
+            }
+            idx => {
+                if let Some(kind) = app.graph.kinds.get(idx - 4).cloned() {
+                    toggle_hidden_kind(app, &kind);
+                }
+            }
+        },
+        DrawerTab::Groups => {
+            if row == 0 {
+                let swatch_idx = app.groups.len() % GROUP_SWATCHES.len();
+                let new_idx = app.groups.len();
+                app.groups.push(GroupRule {
+                    query: String::new(),
+                    color: GROUP_SWATCHES[swatch_idx].to_string(),
+                    label: None,
+                    enabled: true,
+                });
+                app.drawer.selected = new_idx + 1;
+                app.drawer.editing = Some(DrawerEdit {
+                    target: DrawerEditTarget::GroupQuery(new_idx),
+                    buffer: String::new(),
+                });
+            } else if let Some(rule) = app.groups.get_mut(row - 1) {
+                rule.enabled = !rule.enabled;
+            }
+        }
+        DrawerTab::Display => adjust_display_row(app, row, 1),
+        DrawerTab::Forces => adjust_forces_row(app, row, 1, false),
+        DrawerTab::Provider => activate_provider_row(app, row, 1),
+    }
+}
+
+/// Adjusts sliders/toggles (`h`/`l` or scroll) on the selected row.
+fn adjust_row(app: &mut App, dir: i32, coarse: bool) {
+    let row = app.drawer.selected;
+    match app.drawer.tab {
+        DrawerTab::Filters => match row {
+            1 => {
+                app.filters.show_orphans = !app.filters.show_orphans;
+                app.recompute_visibility();
+            }
+            2 => {
+                app.filters.local_graph = !app.filters.local_graph;
+                app.recompute_visibility();
+            }
+            3 => {
+                let next = (app.filters.local_depth as i32 + dir).clamp(1, 6);
+                app.filters.local_depth = next as usize;
+                app.recompute_visibility();
+            }
+            idx if idx >= 4 => {
+                if let Some(kind) = app.graph.kinds.get(idx - 4).cloned() {
+                    toggle_hidden_kind(app, &kind);
+                }
+            }
+            _ => {}
+        },
+        DrawerTab::Groups => {
+            if row > 0
+                && let Some(rule) = app.groups.get_mut(row - 1)
+            {
+                let cur = GROUP_SWATCHES
+                    .iter()
+                    .position(|&s| s.eq_ignore_ascii_case(&rule.color))
+                    .unwrap_or(0);
+                let len = GROUP_SWATCHES.len() as i32;
+                let next = ((cur as i32 + dir).rem_euclid(len)) as usize;
+                rule.color = GROUP_SWATCHES[next].to_string();
+            }
+        }
+        DrawerTab::Display => adjust_display_row(app, row, dir),
+        DrawerTab::Forces => adjust_forces_row(app, row, dir, coarse),
+        DrawerTab::Provider => activate_provider_row(app, row, dir),
+    }
+}
+
+/// Starts inline editing for Filter query or Group query/color rows.
+fn begin_edit_row(app: &mut App, edit_color: bool) {
+    let row = app.drawer.selected;
+    match app.drawer.tab {
+        DrawerTab::Filters if row == 0 => {
+            app.drawer.editing = Some(DrawerEdit {
+                target: DrawerEditTarget::FilterQuery,
+                buffer: app.filters.query.clone(),
+            });
+        }
+        DrawerTab::Groups if row > 0 => {
+            let idx = row - 1;
+            if let Some(rule) = app.groups.get(idx) {
+                let (target, buffer) = if edit_color {
+                    (DrawerEditTarget::GroupColor(idx), rule.color.clone())
+                } else {
+                    (DrawerEditTarget::GroupQuery(idx), rule.query.clone())
+                };
+                app.drawer.editing = Some(DrawerEdit { target, buffer });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Clears filter query or deletes the selected group rule.
+fn delete_or_clear_row(app: &mut App) {
+    let row = app.drawer.selected;
+    match app.drawer.tab {
+        DrawerTab::Filters if row == 0 => {
+            app.filters.query.clear();
+            app.recompute_visibility();
+        }
+        DrawerTab::Groups if row > 0 => {
+            let idx = row - 1;
+            if idx < app.groups.len() {
+                app.groups.remove(idx);
+                clamp_selection(app);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Moves the selected group rule up (`delta < 0`) or down (`delta > 0`).
+fn reorder_group(app: &mut App, delta: i32) {
+    if app.drawer.tab != DrawerTab::Groups || app.drawer.selected == 0 {
+        return;
+    }
+    let idx = app.drawer.selected - 1;
+    let target = idx as i32 + delta;
+    if target >= 0 && (target as usize) < app.groups.len() {
+        app.groups.swap(idx, target as usize);
+        app.drawer.selected = (target as usize) + 1;
+    }
+}
+
+/// Toggles visibility of `kind` inside `app.filters.hidden_kinds`.
+fn toggle_hidden_kind(app: &mut App, kind: &str) {
+    if let Some(pos) = app
+        .filters
+        .hidden_kinds
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(kind))
+    {
+        app.filters.hidden_kinds.remove(pos);
+    } else {
+        app.filters.hidden_kinds.push(kind.to_string());
+    }
+    app.recompute_visibility();
+}
+
+/// Applies Display tab changes (`NodeStyle`, `LabelMode`, grid, sizing).
+fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
+    let d = dir as f32;
+    match row {
+        0 => {
+            app.ui.node_style = match app.ui.node_style {
+                NodeStyle::Solid => NodeStyle::Ring,
+                NodeStyle::Ring => NodeStyle::Solid,
+            };
+        }
+        1 => {
+            app.label_mode = if dir >= 0 {
+                app.label_mode.next()
+            } else {
+                app.label_mode.next().next()
+            };
+        }
+        2 => {
+            app.ui.label_position = match app.ui.label_position {
+                LabelPosition::Below => LabelPosition::Right,
+                LabelPosition::Right => LabelPosition::Below,
+            };
+        }
+        3 => app.ui.show_grid = !app.ui.show_grid,
+        4 => app.ui.show_arrows = !app.ui.show_arrows,
+        5 => {
+            app.ui.node_base_radius =
+                (app.ui.node_base_radius + 0.1 * d).clamp(0.2, 2.5);
+        }
+        6 => {
+            app.ui.label_zoom_threshold =
+                (app.ui.label_zoom_threshold + 0.05 * d).clamp(0.05, 3.0);
+        }
+        _ => {}
+    }
+}
+
+/// Applies live force slider changes and gently reheats physics.
+fn adjust_forces_row(app: &mut App, row: usize, dir: i32, coarse: bool) {
+    let mut cfg = app.sim.config();
+    let mult = if coarse { 3.0 } else { 1.0 } * (dir as f32);
+    match row {
+        0 => cfg.repulsion = (cfg.repulsion + 10.0 * mult).clamp(10.0, 600.0),
+        1 => cfg.link_length = (cfg.link_length + 0.5 * mult).clamp(2.0, 40.0),
+        2 => cfg.spring = (cfg.spring + 0.01 * mult).clamp(0.01, 0.50),
+        3 => cfg.gravity = (cfg.gravity + 0.005 * mult).clamp(0.0, 0.20),
+        4 => cfg.damping = (cfg.damping + 0.02 * mult).clamp(0.50, 0.98),
+        _ => return,
+    }
+    let reheat_temp = cfg.reheat_on_update;
+    app.sim.set_config(cfg);
+    app.sim.reheat(reheat_temp);
+}
+
+/// Switches provider or toggles/cycles a construction-time provider option.
+fn activate_provider_row(app: &mut App, row: usize, dir: i32) {
+    let prov_len = app.provider_meta.available.len();
+    if row < prov_len {
+        let name = app.provider_meta.available[row].clone();
+        if name != app.provider_meta.active {
+            app.drawer.status_toast = Some(format!("switching to {name}..."));
+            app.emit_event(EngineEvent::SwitchProvider { provider: name });
+        }
+        return;
+    }
+
+    let opt_idx = row - prov_len;
+    let Some(opt) = app.provider_meta.options.get_mut(opt_idx) else {
+        return;
+    };
+    let key = opt.key.clone();
+    let new_json = match &mut opt.kind {
+        ProviderOptionKind::Bool { value } => {
+            *value = !*value;
+            serde_json::Value::Bool(*value)
+        }
+        ProviderOptionKind::Choice { value, choices } => {
+            if choices.is_empty() {
+                return;
+            }
+            let cur = choices.iter().position(|c| c == value).unwrap_or(0);
+            let len = choices.len() as i32;
+            let next = ((cur as i32 + dir).rem_euclid(len)) as usize;
+            *value = choices[next].clone();
+            serde_json::Value::String(value.clone())
+        }
+    };
+    app.drawer.status_toast = Some(format!("updated {key}"));
+    app.emit_event(EngineEvent::ProviderOption {
+        key,
+        value: new_json,
+    });
+}
+
+/// Computes the inner content area inside the drawer border.
+fn inner_rect(area: Rect) -> Rect {
+    Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    )
+}
+
+/// Computes vertical scroll offset keeping `app.drawer.selected` visible.
+fn scroll_offset(app: &App, visible_rows: usize) -> usize {
+    if visible_rows == 0 || app.drawer.selected < visible_rows {
+        return 0;
+    }
+    app.drawer.selected - visible_rows + 1
+}
+
+/// Renders the collapsible right-side control drawer into `area`.
+pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
+    if area.width < 18 || area.height < 6 {
+        return;
+    }
+
+    Clear.render(area, buf);
+    let bg = app.theme.status_bg;
+    let base_style = Style::new().fg(app.theme.fg).bg(bg);
+    buf.set_style(area, base_style);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(app.theme.border).bg(bg))
+        .title_top(Line::from(Span::styled(
+            " ⚙ Controls ",
+            Style::new()
+                .fg(app.theme.accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_top(
+            Line::from(Span::styled(
+                " [c] close ",
+                Style::new().fg(app.theme.dim).bg(bg),
+            ))
+            .right_aligned(),
+        )
+        .style(base_style);
+    block.render(area, buf);
+
+    let inner = inner_rect(area);
+    if inner.is_empty() {
+        return;
+    }
+
+    // Row 0: Tab header bar.
+    render_tabs(app, Rect::new(inner.x, inner.y, inner.width, 1), buf);
+
+    // Row 1: Subtle horizontal divider.
+    if inner.height >= 2 {
+        let div = "─".repeat(usize::from(inner.width));
+        buf.set_stringn(
+            inner.x,
+            inner.y + 1,
+            &div,
+            usize::from(inner.width),
+            Style::new().fg(app.theme.border).bg(bg),
+        );
+    }
+
+    // Rows 2..height-2: Interactive tab items.
+    let list_rows = inner.height.saturating_sub(4);
+    let rows = build_tab_rows(app);
+    let offset = scroll_offset(app, usize::from(list_rows));
+    for vis_idx in 0..usize::from(list_rows) {
+        let row_idx = offset + vis_idx;
+        let y = inner.y + 2 + u16::try_from(vis_idx).unwrap_or(0);
+        if let Some(line) = rows.get(row_idx) {
+            let is_sel = row_idx == app.drawer.selected;
+            let row_rect = Rect::new(inner.x, y, inner.width, 1);
+            if is_sel {
+                buf.set_style(
+                    row_rect,
+                    Style::new().bg(app.theme.border).fg(app.theme.fg),
+                );
+            }
+            line.clone().render(row_rect, buf);
+        }
+    }
+
+    // Bottom rows: inline edit/toast bar + save actions.
+    if inner.height >= 4 {
+        let toast_y = inner.bottom() - 2;
+        if let Some(edit) = &app.drawer.editing {
+            let prompt = format!("> {}_", edit.buffer);
+            buf.set_stringn(
+                inner.x,
+                toast_y,
+                &prompt,
+                usize::from(inner.width),
+                Style::new()
+                    .fg(app.theme.accent2)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        } else if let Some(toast) = &app.drawer.status_toast {
+            buf.set_stringn(
+                inner.x,
+                toast_y,
+                toast,
+                usize::from(inner.width),
+                Style::new().fg(app.theme.accent).bg(bg),
+            );
+        }
+
+        let footer_y = inner.bottom() - 1;
+        let save_line = Line::from(vec![
+            Span::styled(
+                "[S]",
+                Style::new()
+                    .fg(app.theme.accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Save proj  ", Style::new().fg(app.theme.dim).bg(bg)),
+            Span::styled(
+                "[W]",
+                Style::new()
+                    .fg(app.theme.accent2)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Global", Style::new().fg(app.theme.dim).bg(bg)),
+        ]);
+        save_line.render(Rect::new(inner.x, footer_y, inner.width, 1), buf);
+    }
+}
+
+/// Renders the tab bar across `area`.
+fn render_tabs(app: &App, area: Rect, buf: &mut Buffer) {
+    let bg = app.theme.status_bg;
+    let mut x = area.x;
+    for tab in DrawerTab::ALL {
+        let active = tab == app.drawer.tab;
+        let text = format!(" {} ", tab.label());
+        let w = u16::try_from(text.width()).unwrap_or(0);
+        let style = if active {
+            Style::new()
+                .fg(app.theme.badge_fg)
+                .bg(app.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(app.theme.dim).bg(bg)
+        };
+        let avail = area.right().saturating_sub(x);
+        if avail == 0 {
+            break;
+        }
+        buf.set_stringn(x, area.y, &text, usize::from(avail), style);
+        x = x.saturating_add(w);
+    }
+}
+
+/// Builds styled display lines for every interactive row of the active tab.
+fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
+    let bg = app.theme.status_bg;
+    let fg = Style::new().fg(app.theme.fg).bg(bg);
+    let dim = Style::new().fg(app.theme.dim).bg(bg);
+    let accent = Style::new().fg(app.theme.accent).bg(bg);
+    let accent2 = Style::new().fg(app.theme.accent2).bg(bg);
+
+    let check = |on: bool| -> Span<'static> {
+        if on {
+            Span::styled("[x] ", accent)
+        } else {
+            Span::styled("[ ] ", dim)
+        }
+    };
+
+    let mut out = Vec::new();
+    match app.drawer.tab {
+        DrawerTab::Filters => {
+            let q = if app.filters.query.is_empty() {
+                "(none - e to edit)".to_string()
+            } else {
+                app.filters.query.clone()
+            };
+            out.push(Line::from(vec![
+                Span::styled("Query: ", dim),
+                Span::styled(q, accent2),
+            ]));
+            out.push(Line::from(vec![
+                check(app.filters.show_orphans),
+                Span::styled("Show orphans", fg),
+            ]));
+            out.push(Line::from(vec![
+                check(app.filters.local_graph),
+                Span::styled("Local graph", fg),
+            ]));
+            out.push(Line::from(vec![
+                Span::styled("Local depth: ", dim),
+                Span::styled(format!("< {} >", app.filters.local_depth), fg),
+            ]));
+            for kind in &app.graph.kinds {
+                let shown = !app
+                    .filters
+                    .hidden_kinds
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(kind));
+                out.push(Line::from(vec![
+                    check(shown),
+                    Span::styled(format!("Kind: {kind}"), fg),
+                ]));
+            }
+        }
+        DrawerTab::Groups => {
+            out.push(Line::from(Span::styled("+ Add color rule", accent)));
+            for rule in &app.groups {
+                let swatch_color =
+                    parse_hex_color(&rule.color).unwrap_or(app.theme.fg);
+                let label = if rule.query.is_empty() {
+                    "(empty query)".to_string()
+                } else {
+                    rule.query.clone()
+                };
+                out.push(Line::from(vec![
+                    check(rule.enabled),
+                    Span::styled("● ", Style::new().fg(swatch_color).bg(bg)),
+                    Span::styled(label, fg),
+                ]));
+            }
+        }
+        DrawerTab::Display => {
+            let node_s = match app.ui.node_style {
+                NodeStyle::Solid => "solid",
+                NodeStyle::Ring => "ring",
+            };
+            let label_p = match app.ui.label_position {
+                LabelPosition::Below => "below",
+                LabelPosition::Right => "right",
+            };
+            out.push(kv_line("Node style", node_s, dim, accent));
+            out.push(kv_line(
+                "Label mode",
+                app.label_mode.as_str(),
+                dim,
+                accent,
+            ));
+            out.push(kv_line("Label pos", label_p, dim, accent));
+            out.push(Line::from(vec![
+                check(app.ui.show_grid),
+                Span::styled("Background grid", fg),
+            ]));
+            out.push(Line::from(vec![
+                check(app.ui.show_arrows),
+                Span::styled("Directed arrows", fg),
+            ]));
+            out.push(kv_line(
+                "Node radius",
+                &format!("{:.1}", app.ui.node_base_radius),
+                dim,
+                fg,
+            ));
+            out.push(kv_line(
+                "Label zoom",
+                &format!("{:.2}", app.ui.label_zoom_threshold),
+                dim,
+                fg,
+            ));
+        }
+        DrawerTab::Forces => {
+            let p = app.sim.config();
+            out.push(kv_line(
+                "Repulsion",
+                &format!("{:.0}", p.repulsion),
+                dim,
+                fg,
+            ));
+            out.push(kv_line(
+                "Link len",
+                &format!("{:.1}", p.link_length),
+                dim,
+                fg,
+            ));
+            out.push(kv_line("Spring", &format!("{:.2}", p.spring), dim, fg));
+            out.push(kv_line("Gravity", &format!("{:.3}", p.gravity), dim, fg));
+            out.push(kv_line("Damping", &format!("{:.2}", p.damping), dim, fg));
+        }
+        DrawerTab::Provider => {
+            for name in &app.provider_meta.available {
+                let active = name == &app.provider_meta.active;
+                let marker = if active { "● " } else { "  " };
+                let style = if active { accent } else { fg };
+                out.push(Line::from(Span::styled(
+                    format!("{marker}Provider: {name}"),
+                    style,
+                )));
+            }
+            for opt in &app.provider_meta.options {
+                match &opt.kind {
+                    ProviderOptionKind::Bool { value } => {
+                        out.push(Line::from(vec![
+                            check(*value),
+                            Span::styled(opt.label.clone(), fg),
+                        ]));
+                    }
+                    ProviderOptionKind::Choice { value, .. } => {
+                        out.push(kv_line(&opt.label, value, dim, accent2));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a two-part `label: value` row line.
+fn kv_line(
+    label: &str,
+    value: &str,
+    label_style: Style,
+    value_style: Style,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label}: "), label_style),
+        Span::styled(format!("< {value} >"), value_style),
+    ])
+}
+
+#[cfg(test)]
+/// Unit tests for drawer tabs, filtering, group rules, forces, and rendering.
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    use super::*;
+    use crate::data::GraphInput;
+    use crate::render::render as render_app;
+
+    /// Builds a test [`App`] with multiple kinds, providers, and orphans.
+    fn test_app() -> App {
+        let input: GraphInput = serde_json::from_value(json!({
+            "nodes": [
+                { "id": "a.rs", "kind": "source", "active": true },
+                { "id": "b.rs", "kind": "source" },
+                { "id": "pic.png", "kind": "attachment" },
+                { "id": "orphan.md", "kind": "doc" }
+            ],
+            "edges": [
+                { "source": "a.rs", "target": "b.rs" },
+                { "source": "a.rs", "target": "pic.png" }
+            ],
+            "config": {
+                "provider": {
+                    "active": "obsidian",
+                    "available": ["project", "obsidian"],
+                    "options": [
+                        {
+                            "key": "include_attachments",
+                            "label": "Attachments",
+                            "type": "bool",
+                            "value": true
+                        }
+                    ]
+                }
+            }
+        }))
+        .expect("valid input");
+        App::new(input, true)
+    }
+
+    /// Sends a plain key press to `app`.
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// Verifies toggling orphans, kinds, and local graph via Filters tab.
+    #[test]
+    fn drawer_filters_orphans_kinds_and_local_graph() {
+        let mut app = test_app();
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.drawer.open);
+        assert_eq!(app.visible_count(), 4);
+
+        // Row 1: Show orphans -> false hides `orphan.md`.
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.filters.show_orphans);
+        assert_eq!(app.visible_count(), 3);
+
+        // Row 4: First kind is "attachment" -> toggling hides `pic.png`.
+        app.drawer.selected = 4;
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.visible_count(), 2);
+    }
+
+    /// Verifies adding, editing, cycling color, and saving group rules.
+    #[test]
+    fn drawer_groups_and_save_config() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.drawer.tab, DrawerTab::Groups);
+
+        // Add rule and type query.
+        press(&mut app, KeyCode::Enter);
+        for ch in "kind:source".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.groups[0].query, "kind:source");
+
+        // Cycle swatch color right.
+        let before_color = app.groups[0].color.clone();
+        press(&mut app, KeyCode::Char('l'));
+        assert_ne!(app.groups[0].color, before_color);
+
+        // Save project config emits SaveConfig event.
+        press(&mut app, KeyCode::Char('S'));
+        let events = app.take_events();
+        assert!(matches!(
+            &events[0],
+            EngineEvent::SaveConfig { scope, .. } if scope == "project"
+        ));
+    }
+
+    /// Verifies live force slider updates reheat physics and Provider options
+    /// emit SwitchProvider / ProviderOption events.
+    #[test]
+    fn drawer_forces_and_provider_events() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.drawer.tab, DrawerTab::Forces);
+
+        let before = app.sim.config().repulsion;
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.sim.config().repulsion > before);
+        assert!(app.is_animating());
+
+        press(&mut app, KeyCode::Char('5'));
+        assert_eq!(app.drawer.tab, DrawerTab::Provider);
+        // Row 0 is "project" (inactive) -> Enter emits SwitchProvider.
+        press(&mut app, KeyCode::Enter);
+        // Row 2 is "include_attachments" bool -> Space emits ProviderOption.
+        app.drawer.selected = 2;
+        press(&mut app, KeyCode::Char(' '));
+
+        let events = app.take_events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            EngineEvent::SwitchProvider { provider } if provider == "project"
+        ));
+        assert!(matches!(
+            &events[1],
+            EngineEvent::ProviderOption { key, value }
+                if key == "include_attachments" && *value == json!(false)
+        ));
+    }
+
+    /// Verifies rendering the drawer beside the canvas in a `TestBackend`.
+    #[test]
+    fn renders_open_drawer_beside_canvas() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        let backend = TestBackend::new(90, 26);
+        let mut term = Terminal::new(backend).expect("term");
+        term.draw(|f| render_app(&mut app, f.area(), f.buffer_mut()))
+            .expect("draw");
+        assert!(!app.drawer.area.is_empty());
+        assert!(app.canvas_area.width < 90 - 20);
+    }
+}

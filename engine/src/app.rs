@@ -15,6 +15,7 @@ use crate::data::{
     GraphInput, GroupRule, LabelMode, NodeAction, ProviderMeta, UiConfig,
     merge_json,
 };
+use crate::drawer::{self, DrawerState};
 use crate::physics::Simulation;
 use crate::query::compute_visibility;
 use crate::rng::Rng;
@@ -73,6 +74,8 @@ pub struct App {
     pub label_mode: LabelMode,
     /// Whether the help overlay is currently visible.
     pub show_help: bool,
+    /// Collapsible right-side live settings drawer state.
+    pub drawer: DrawerState,
     /// Last known canvas rectangle in terminal coordinates.
     pub canvas_area: Rect,
     /// Whether the camera should auto-fit once a non-empty canvas is set.
@@ -146,6 +149,7 @@ impl App {
             search_cursor: 0,
             label_mode,
             show_help: false,
+            drawer: DrawerState::default(),
             canvas_area: Rect::default(),
             needs_initial_fit,
             should_quit: false,
@@ -338,14 +342,21 @@ impl App {
             return;
         }
 
+        if self.drawer.open && drawer::handle_key(self, key) {
+            return;
+        }
+
         match self.mode {
             InputMode::Search => self.handle_search_key(key),
             InputMode::Normal => self.handle_normal_key(key),
         }
     }
 
-    /// Processes a terminal mouse event for hover, drag, pan, pin, and zoom.
+    /// Processes a terminal mouse event for drawer, hover, drag, pan, and zoom.
     pub fn handle_mouse(&mut self, event: MouseEvent) {
+        if drawer::handle_mouse(self, event) {
+            return;
+        }
         match event.kind {
             MouseEventKind::Moved => {
                 self.hovered = self.node_at(event.column, event.row);
@@ -530,8 +541,36 @@ impl App {
             KeyCode::Char('g') => {
                 self.ui.show_grid = !self.ui.show_grid;
             }
+            KeyCode::Char('c') => {
+                self.drawer.open = !self.drawer.open;
+                self.drawer.editing = None;
+                drawer::clamp_selection(self);
+            }
             _ => {}
         }
+    }
+
+    /// Enqueues an outbound [`EngineEvent`] for emission by the CLI loop.
+    pub fn emit_event(&mut self, event: EngineEvent) {
+        self.pending_events.push(event);
+    }
+
+    /// Emits [`EngineEvent::SaveConfig`] containing all user-tunable settings.
+    pub fn emit_save_config(&mut self, scope: &str) {
+        let mut cfg = self.current_graph_config();
+        cfg.ui.label_mode = self.label_mode;
+        let payload = serde_json::json!({
+            "filters": cfg.filters,
+            "groups": cfg.groups,
+            "physics": cfg.physics,
+            "camera": cfg.camera,
+            "ui": cfg.ui,
+            "theme": cfg.theme,
+        });
+        self.pending_events.push(EngineEvent::SaveConfig {
+            scope: scope.to_string(),
+            config: payload,
+        });
     }
 
     /// Applies an inbound live [`EngineCommand`] while preserving layout

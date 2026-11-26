@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode};
 use crate::data::{BorderStyle, LabelMode, LabelPosition, NodeStyle};
+use crate::drawer;
 use crate::query::resolve_group_color;
 use crate::search::search_nodes;
 use crate::theme::mix;
@@ -116,17 +117,27 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
             canvas,
             border_type,
         } => {
-            app.set_canvas_area(canvas);
+            let (graph_area, drawer_area) = split_drawer(app, canvas);
+            app.set_canvas_area(graph_area);
+            app.drawer.area = drawer_area;
             render_frame_border(app, outer, border_type, buf);
-            render_canvas(app, canvas, buf);
+            render_canvas(app, graph_area, buf);
+            if !drawer_area.is_empty() {
+                drawer::render(app, drawer_area, buf);
+            }
         }
         FrameMode::Flat {
             header,
             canvas,
             footer,
         } => {
-            app.set_canvas_area(canvas);
-            render_canvas(app, canvas, buf);
+            let (graph_area, drawer_area) = split_drawer(app, canvas);
+            app.set_canvas_area(graph_area);
+            app.drawer.area = drawer_area;
+            render_canvas(app, graph_area, buf);
+            if !drawer_area.is_empty() {
+                drawer::render(app, drawer_area, buf);
+            }
             if let Some(header_area) = header {
                 render_flat_header(app, header_area, buf);
             }
@@ -139,6 +150,20 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
     if app.show_help {
         render_help_overlay(app, area, buf);
     }
+}
+
+/// Splits `canvas` into `(graph_area, drawer_area)` when the right-side
+/// control drawer is open and enough terminal columns exist.
+fn split_drawer(app: &App, canvas: Rect) -> (Rect, Rect) {
+    if !app.drawer.open || canvas.width < 48 || canvas.height < 8 {
+        return (canvas, Rect::default());
+    }
+    let dw = app.ui.drawer_width.clamp(28, canvas.width / 2);
+    let gw = canvas.width.saturating_sub(dw);
+    (
+        Rect::new(canvas.x, canvas.y, gw, canvas.height),
+        Rect::new(canvas.x + gw, canvas.y, dw, canvas.height),
+    )
 }
 
 /// Renders the outer hairline border with embedded header and footer spans.
@@ -314,7 +339,7 @@ fn build_bottom_right_line(
         ));
     }
     if app.ui.show_hints {
-        spans.push(Span::styled(" ? help ", muted));
+        spans.push(Span::styled(" c panel · ? help ", muted));
     }
 
     Line::from(spans)
@@ -749,6 +774,7 @@ fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
         entry("Tab / S-Tab", "Cycle focus across nodes"),
         entry("Enter / v / s / t", "Open / vsplit / split / tab"),
         entry("/  (Tab / S-Tab)", "Search nodes (cycle matches)"),
+        entry("c", "Toggle control drawer"),
         entry("p / L / g", "Pin / label mode / toggle grid"),
         entry("r / R", "Reheat physics / re-scatter"),
         entry("? / q / Esc", "Toggle help / quit"),
