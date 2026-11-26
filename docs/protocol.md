@@ -43,9 +43,10 @@ When `--config` or `update_config` is applied:
 
 1. The active `GraphConfig` is serialized to a JSON object tree.
 2. `merge_json` recursively merges the overlay JSON object into it:
-   - Nested objects (`physics`, `camera`, `ui`, `theme`, `theme.group_colors`)
-     are merged key-by-key rather than overwritten whole.
-   - Scalar fields, arrays, and `null` values replace the matching key.
+   - Nested objects (`physics`, `camera`, `ui`, `theme`, `filters`, `provider`,
+     `theme.group_colors`) are merged key-by-key rather than overwritten whole.
+   - Scalar fields, arrays (`groups`, `filters.hidden_kinds`, etc.), and `null`
+     values replace the matching key.
 3. The merged object is deserialized back into `GraphConfig`, preserving
    defaults for any omitted fields.
 
@@ -62,7 +63,10 @@ When `--config` or `update_config` is applied:
         "physics": {},
         "camera": {},
         "ui": {},
-        "theme": {}
+        "theme": {},
+        "filters": {},
+        "groups": [],
+        "provider": {}
     }
 }
 ```
@@ -75,12 +79,14 @@ When `--config` or `update_config` is applied:
 | `label` | `string \| null` | `id` | Display label shown on canvas and in search. |
 | `subtitle` | `string \| null` | `id` | Secondary line shown in the footer and matched by search. |
 | `group` | `string \| null` | `null` | Semantic group or file extension (used for group color lookup). |
+| `kind` | `string \| null` | `null` | Semantic node kind (e.g. `"source"`, `"note"`, `"attachment"`, `"function"`). |
+| `parent` | `string \| null` | `null` | Optional parent node ID for hierarchical / sub-file grouping. |
 | `color` | `string \| null` | `null` | Explicit hex color (`#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB`). |
 | `size` | `number \| null` | `1.0` | Visual radius multiplier clamped to `0.4..=3.0` (alias: `weight`). |
 | `active` | `boolean` | `false` | Highlights the node with `theme.accent` + `theme.halo` and keeps its label visible. |
 | `pinned` | `boolean` | `false` | Whether the node starts pinned in place. |
 | `x`, `y` | `number \| null` | `null` | Optional initial world coordinates (random scatter if omitted). |
-| `tags` | `string[]` | `[]` | Extra keywords indexed by fuzzy search. |
+| `tags` | `string[]` | `[]` | Extra keywords indexed by fuzzy search and `tag:` queries. |
 | `metadata` | `any` | `null` | Arbitrary JSON value echoed back verbatim in `node_action` events. |
 
 ### 3.2 `edges` (`EdgeInput[]`)
@@ -92,6 +98,8 @@ When `--config` or `update_config` is applied:
 | `weight` | `number \| null` | `1.0` | Spring stiffness multiplier clamped to `0.1..=10.0`. |
 | `color` | `string \| null` | `null` | Optional explicit edge hex color overriding `theme.edge`. |
 | `label` | `string \| null` | `null` | Optional edge label reserved for caller metadata. |
+| `kind` | `string \| null` | `null` | Semantic edge kind (e.g. `"import"`, `"wikilink"`, `"embed"`, `"calls"`). |
+| `directed` | `boolean` | `false` | Draws a directional arrowhead from `source` to `target` when `ui.show_arrows` is enabled. |
 
 Dangling edges, self-loops, and duplicate undirected pairs `(a, b)` / `(b, a)`
 are ignored/merged (keeping the strongest weight) when building the graph.
@@ -173,6 +181,8 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `active_fps` | `integer` | `60` | Frame rate target while physics is active. |
 | `idle_poll_ms` | `integer` | `100` | Event poll timeout in milliseconds when settled. |
 | `command_poll_ms` | `integer` | `25` | Poll interval in milliseconds for live `--commands` updates. |
+| `show_arrows` | `boolean` | `false` | Draw directional arrowheads on `directed` edges. |
+| `drawer_width` | `integer` | `38` | Column width of the collapsible right-side control drawer (`c`). |
 
 ### 3.6 `config.theme` (`ThemeConfig`)
 
@@ -194,6 +204,43 @@ All color fields accept `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex strings.
 | `label_dim_factor` | `number?` | Dim factor toward `bg` for unfocused labels. |
 | `group_colors` | `map<string, string>` | Per-group hex overrides (e.g. `{"rs": "#ff9e64"}`). |
 | `fallback_palette` | `string[]?` | Hex palette used via deterministic hash for unknown groups. |
+
+### 3.7 `config.filters` (`FilterConfig`) & Query DSL
+
+Filters mask visibility non-destructively while keeping the underlying physics
+positions intact:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `show_orphans` | `boolean` | `true` | Include isolated (`degree == 0`) orphan nodes. |
+| `hidden_kinds` | `string[]` | `[]` | Node `kind` names hidden from the canvas (case-insensitive). |
+| `query` | `string` | `""` | Obsidian-style filter expression (empty shows all). |
+| `local_graph` | `boolean` | `false` | Restrict view to the N-hop neighborhood around the anchor node. |
+| `local_depth` | `integer` | `1` | BFS neighborhood depth (`1..=6`) when `local_graph` is enabled. |
+
+Query DSL terms are space-separated (AND), support `OR`, quoting
+(`path:"my notes/"`), and `-` negation (`-tag:archive`):
+
+- `path:<substr>` — substring match on `id` or `subtitle`
+- `tag:<tag>` — exact or prefix tag match (`tag:project` matches `project/ui`)
+- `group:<name>` — match node `group`
+- `kind:<name>` — match node `kind`
+- `[key:val]` or bare text — substring match on `id`, `label`, `subtitle`, `tags`
+
+### 3.8 `config.groups` (`GroupRule[]`) & `config.provider` (`ProviderMeta`)
+
+Ordered color rules evaluated first-match-wins ahead of `theme.group_colors`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `query` | `string` | `""` | Query DSL rule matched against nodes. |
+| `color` | `string` | `"#7aa2f7"` | Hex color applied to matching nodes. |
+| `label` | `string \| null` | `null` | Optional display label in the drawer. |
+| `enabled` | `boolean` | `true` | Whether this rule participates in coloring. |
+
+`config.provider` describes host-side data construction for the drawer's
+**Provider** tab (`{ active, available, options }`), where each entry in
+`options` has `{ key, label, type = "bool" | "choice", value, choices? }`.
 
 ---
 
@@ -253,7 +300,50 @@ Emitted when the user activates a node (`Enter`, `v`, `s`, `t`, or left-click).
 Valid `action` values: `"open"`, `"vsplit"`, `"split"`, `"tab"`, `"select"`.
 Unless `--keep-open` is set, activating a node also exits the engine cleanly.
 
-### 5.2 `quit`
+### 5.2 `save_config`
+
+Emitted from the control drawer (`S` project scope, `W` global scope) so the
+host plugin writes `.graph.nvim.json` or global config on disk.
+
+```json
+{
+    "event": "save_config",
+    "scope": "project",
+    "config": {
+        "filters": { "show_orphans": false },
+        "groups": [],
+        "physics": {},
+        "ui": {}
+    }
+}
+```
+
+### 5.3 `switch_provider`
+
+Emitted when the user picks another data provider inside the drawer's
+**Provider** tab:
+
+```json
+{
+    "event": "switch_provider",
+    "provider": "symbols"
+}
+```
+
+### 5.4 `provider_option`
+
+Emitted when toggling a construction-time provider option (for example Obsidian
+attachments or `symbols` workspace/current-file scope):
+
+```json
+{
+    "event": "provider_option",
+    "key": "include_attachments",
+    "value": false
+}
+```
+
+### 5.5 `quit`
 
 Emitted when the user quits via `q` or `Esc` (outside search/help popups) or
 via `{"cmd":"quit"}`.
@@ -282,18 +372,22 @@ via `{"cmd":"quit"}`.
 
 | Key | Action |
 | --- | --- |
-| `h` / `j` / `k` / `l` or Arrow keys | Pan viewport |
+| `h` / `j` / `k` / `l` or Arrow keys | Pan viewport (or navigate drawer items when drawer is focused) |
 | `+` / `=` / `-` | Zoom in / out around viewport center |
 | `f` / `0` | Fit entire graph into viewport |
 | `Tab` / `Shift-Tab` | Cycle focus across nodes (or search matches in search mode) |
 | `Enter` / `v` / `s` / `t` | Emit `open` / `vsplit` / `split` / `tab` for focused node |
 | `/` | Enter fuzzy search mode (`Enter` open, `Esc` cancel) |
+| `c` | Open / toggle the right-side control drawer |
+| `1`..`5` or `[` / `]` | Switch drawer tabs (`Filters`, `Groups`, `Display`, `Forces`, `Provider`) |
+| `e` / `#` / `d` / `J` / `K` | Edit rule/filter query, edit group swatch, delete, or reorder group rule in drawer |
+| `S` / `W` | Emit `save_config` for project (`.graph.nvim.json`) or global config |
 | `p` | Toggle pin on focused node |
 | `L` | Cycle label visibility (`auto` -> `all` -> `focus`) |
 | `g` | Toggle background dot grid |
 | `r` / `R` | Reheat physics / re-scatter unpinned nodes |
 | `?` | Toggle centered help overlay |
-| `q` / `Esc` | Clear active search query, dismiss help, or quit engine |
+| `q` / `Esc` | Clear active search query, dismiss drawer/help, or quit engine |
 
 ---
 

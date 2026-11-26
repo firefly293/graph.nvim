@@ -513,6 +513,103 @@ test("obsidian provider detects vaults and scans obsidian links", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("symbols provider extracts workspace and current_file symbols", function()
+    local symbols = require("graph.providers.symbols")
+    local providers = require("graph.providers")
+    local config = require("graph.config")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/src", "p")
+
+    write_file(dir .. "/Cargo.toml", "[package]\nname = \"sym\"\n")
+    write_file(
+        dir .. "/src/lib.rs",
+        table.concat({
+            "pub struct Engine {",
+            "    pub count: usize,",
+            "}",
+            "",
+            "pub fn helper(v: usize) -> usize {",
+            "    v + 1",
+            "}",
+            "",
+            "pub fn run() -> usize {",
+            "    helper(1)",
+            "}",
+        }, "\n")
+    )
+    write_file(
+        dir .. "/lua/mod.lua",
+        table.concat({
+            "local M = {}",
+            "function M.alpha()",
+            "    return beta()",
+            "end",
+            "local function beta()",
+            "    return 42",
+            "end",
+            "return M",
+        }, "\n")
+    )
+
+    assert(providers.get("symbols") ~= nil)
+    local opts = symbols.get_options(config.get())
+    assert(opts[1].key == "scope" and opts[1].type == "choice")
+
+    local ws = symbols.scan({
+        root = dir,
+        active_path = dir .. "/src/lib.rs",
+        config = config.merge({
+            project = { use_git = false },
+            symbols = { scope = "workspace" },
+        }),
+    })
+
+    local by_id = {}
+    for _, n in ipairs(ws.nodes) do
+        by_id[n.id] = n
+    end
+
+    assert(by_id["file:src/lib.rs"].kind == "file")
+    assert(by_id["src/lib.rs::Engine"].kind == "struct")
+    assert(by_id["src/lib.rs::run"].kind == "function")
+    assert(by_id["src/lib.rs::run"].parent == "file:src/lib.rs")
+    assert(by_id["src/lib.rs::run"].metadata.line == 9)
+    assert(has_directed_edge(
+        ws.edges,
+        "file:src/lib.rs",
+        "src/lib.rs::run",
+        "contains"
+    ))
+    assert(has_directed_edge(
+        ws.edges,
+        "src/lib.rs::run",
+        "src/lib.rs::helper",
+        "calls"
+    ))
+    assert(by_id["lua/mod.lua::M.alpha"] ~= nil)
+    assert(by_id["lua/mod.lua::beta"] ~= nil)
+    assert(has_directed_edge(
+        ws.edges,
+        "lua/mod.lua::M.alpha",
+        "lua/mod.lua::beta",
+        "calls"
+    ))
+
+    local single = symbols.scan({
+        root = dir,
+        active_path = dir .. "/src/lib.rs",
+        config = config.merge({
+            project = { use_git = false },
+            symbols = { scope = "current_file" },
+        }),
+    })
+    for _, n in ipairs(single.nodes) do
+        assert(not n.id:match("mod%.lua"))
+    end
+
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

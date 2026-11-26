@@ -14,16 +14,25 @@ plugin.
   pan/zoom centered on your cursor, hover to highlight neighbors, fuzzy search
   with `/`, pin nodes with `p` or right-click, and open files in place, splits,
   or tabs.
+- **Clean two-layer architecture:** Lua **providers** construct nodes and edges
+  from any source (`project`, `obsidian`, `symbols`, or custom), while the Rust
+  TUI handles physics, rendering, non-destructive query filtering, color-code
+  groups, local BFS depth, and live controls.
+- **Obsidian vaults & `.obsidian/graph.json` import:** Auto-detects
+  `.obsidian/`, parses YAML frontmatter tags/aliases, `#tags`, `[[wikilinks]]`,
+  `![[embeds]]`, attachments, and unresolved notes — and lets you filter by tag
+  or create missing notes directly from the graph.
+- **Granular sub-file `symbols` provider:** Uses Treesitter (with multi-language
+  regex fallback) to graph `file -> struct/class/function/method` hierarchies and
+  call edges, jumping straight to exact line and column.
+- **In-TUI control drawer (`c`) & per-project persistence:** Configure filters,
+  color groups, display toggles, physics sliders, and provider options inside the
+  UI, then save to `.graph.nvim.json` (`S`) or global config (`W`) with named
+  presets (`:GraphPreset`).
 - **Live updates without restarting:** In persistent split/sidebar mode
   (`:GraphSidebar`), switching buffers (`BufEnter`), saving files
   (`BufWritePost`), and changing colorschemes (`ColorScheme`) smoothly update
-  active focus, node/edge topology, and theme colors in place.
-- **Multi-language code scanner:** Extracts links across Rust, Lua, JS/TS,
-  Python, C/C++, Markdown, and Go while respecting `.gitignore`.
-- **Extensible provider architecture:** Register custom providers (Obsidian
-  vaults, buffer graphs, LSP call graphs) via `require("graph").register_provider`.
-- **Externally configurable:** Every color, blend factor, physics constant,
-  camera setting, and UI chrome option can be overridden in `setup()`.
+  active focus, topology, and theme colors in place.
 
 ---
 
@@ -40,6 +49,7 @@ Requires **Neovim >= 0.10** and **Rust/Cargo** to build `graph-engine`:
         "GraphToggle",
         "GraphSidebar",
         "GraphRefresh",
+        "GraphPreset",
         "GraphDemo",
         "GraphBuild",
     },
@@ -60,8 +70,25 @@ You can also build or rebuild the Rust binary anytime from inside Neovim with
 | `:GraphSidebar [provider]` | Open a persistent, live-updating vertical split sidebar. |
 | `:GraphToggle [provider]` | Toggle the graph window open or closed. |
 | `:GraphRefresh` | Re-scan the workspace and update the active live graph. |
+| `:GraphPreset <name>` | Launch the graph using a named preset from `.graph.nvim.json` or global config. |
 | `:GraphDemo` | Launch the built-in multi-cluster demo graph (4 components + orphans). |
 | `:GraphBuild` | Build `graph-engine` in release mode via Cargo. |
+
+---
+
+## Built-In Providers
+
+- **`project`**: Multi-language code graph (Rust, Lua, JS/TS, Python, C/C++,
+  Markdown, Go) classifying nodes as `source`, `test`, `doc`, or `config` with
+  directed `import` edges.
+- **`obsidian`**: Auto-detected whenever `.obsidian/` exists. Imports
+  `.obsidian/graph.json` (`colorGroups`, `showOrphans`, `showAttachments`,
+  `showTags`, `hideUnresolved`, `search`), links notes/attachments/tags/unresolved
+  notes, filters on `#tag` click, and creates/opens missing notes on unresolved
+  activation.
+- **`symbols`**: Treesitter + regex symbol extractor for `workspace` or
+  `current_file` scope (`struct`, `class`, `function`, `method` nodes, `contains`
+  and `calls` edges, and exact `{ line, col }` navigation).
 
 ---
 
@@ -87,6 +114,8 @@ You can also build or rebuild the Rust binary anytime from inside Neovim with
 | `Tab` / `Shift-Tab` | Cycle focus by degree (or search matches) |
 | `Enter` / `v` / `s` / `t` | Open / vsplit / split / tab |
 | `/` | Fuzzy search (`Enter` open, `Esc` cancel) |
+| `c` | Toggle right-side control drawer (`1`-`5`, `[`/`]` switch tabs) |
+| `S` / `W` | Save drawer settings to `.graph.nvim.json` / global config |
 | `p` | Pin / unpin focused node |
 | `L` | Cycle label mode (`auto` -> `all` -> `focus`) |
 | `g` | Toggle background dot grid |
@@ -103,7 +132,7 @@ All options have defaults and can be partially overridden in `setup(opts)`. See
 
 ```lua
 require("graph").setup({
-    provider = "project",
+    provider = "auto", -- "auto" | "project" | "obsidian" | "symbols"
     window = {
         mode = "float", -- "float" | "vsplit" | "split" | "tab"
         float = {
@@ -125,6 +154,16 @@ require("graph").setup({
         sync_colorscheme = true,
     },
     engine = {
+        filters = {
+            show_orphans = true,
+            hidden_kinds = {}, -- e.g. { "attachment", "unresolved" }
+            query = "", -- e.g. "path:src/ -tag:draft"
+            local_graph = false,
+            local_depth = 1,
+        },
+        groups = {
+            -- { query = "tag:core", color = "#7aa2f7", enabled = true },
+        },
         physics = {
             link_length = 9.0,
             repulsion = 120.0,

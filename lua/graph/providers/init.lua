@@ -81,5 +81,6 @@ end
 -- Register built-in providers.
 M.register("obsidian", require("graph.providers.obsidian"))
 M.register("project", require("graph.providers.project"))
+M.register("symbols", require("graph.providers.symbols"))
 
 return M
