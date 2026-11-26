@@ -77,6 +77,10 @@ jobs:
               exit 1
             fi
 
+            git config user.name "github-actions[bot]"
+            git config user.email \
+              "41898282+github-actions[bot]@users.noreply.github.com"
+
             if [[ "${CURRENT_VER}" != "${VERSION}" ]]; then
               python3 - "${VERSION}" <<'PY'
           import pathlib, re, sys
@@ -107,9 +111,6 @@ jobs:
           PY
               cargo metadata --manifest-path engine/Cargo.toml \
                 --locked --format-version 1 >/dev/null
-              git config user.name "github-actions[bot]"
-              git config user.email \
-                "41898282+github-actions[bot]@users.noreply.github.com"
               git add engine/Cargo.toml engine/Cargo.lock
               git commit -m "chore: release ${TAG}"
               git push origin "HEAD:${GITHUB_REF_NAME}"
