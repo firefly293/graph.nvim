@@ -71,6 +71,17 @@ function M.send(cmd_tbl)
     return session.send(cmd_tbl)
 end
 
+--- Opens the graph using a named preset from `.graph.nvim.json`.
+---@param name string
+---@param opts? table
+---@return GraphSession|nil
+function M.preset(name, opts)
+    local merged = vim.tbl_deep_extend("force", {
+        preset = name,
+    }, opts or {})
+    return session.start(merged)
+end
+
 --- Builds `graph-engine` in release mode via Cargo.
 ---@param opts? table
 function M.build(opts)

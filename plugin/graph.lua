@@ -15,6 +15,17 @@ local function complete_providers(lead)
     end, names)
 end
 
+--- Completes named presets defined in project/global configs.
+---@param lead string
+---@return string[]
+local function complete_presets(lead)
+    local root = require("graph.providers.project").find_root()
+    local names = require("graph.project_config").list_presets(root)
+    return vim.tbl_filter(function(name)
+        return name:sub(1, #lead) == lead
+    end, names)
+end
+
 vim.api.nvim_create_user_command("Graph", function(opts)
     local provider = opts.args ~= "" and opts.args or nil
     require("graph").open({ provider = provider })
@@ -58,4 +69,12 @@ vim.api.nvim_create_user_command("GraphBuild", function()
     require("graph").build()
 end, {
     desc = "Build graph-engine Rust binary",
+})
+
+vim.api.nvim_create_user_command("GraphPreset", function(opts)
+    require("graph").preset(opts.args)
+end, {
+    nargs = 1,
+    complete = complete_presets,
+    desc = "Open graph using a named preset from .graph.nvim.json",
 })

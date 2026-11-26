@@ -106,11 +106,23 @@ M.defaults = {
             "json",
         },
     },
+    obsidian = {
+        include_attachments = true,
+        include_tags = true,
+        include_unresolved = true,
+        import_obsidian_config = true,
+    },
+    symbols = {
+        scope = "workspace",
+        max_files = 120,
+    },
     engine = {
         physics = {},
         camera = {},
         ui = {},
         theme = {},
+        filters = {},
+        groups = {},
     },
 }
 

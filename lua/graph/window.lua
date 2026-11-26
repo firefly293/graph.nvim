@@ -137,11 +137,12 @@ function M.close(handle)
 end
 
 --- Opens `file_path` in `origin_win` using `action` (`open`, `vsplit`,
---- `split`, `tab`, or `select`).
+--- `split`, `tab`, or `select`) and jumps to optional `pos = { line, col }`.
 ---@param origin_win integer|nil
 ---@param file_path string
 ---@param action string
-function M.open_file(origin_win, file_path, action)
+---@param pos? { line?: integer, col?: integer }
+function M.open_file(origin_win, file_path, action, pos)
     if action == "select" or type(file_path) ~= "string" or file_path == "" then
         return
     end
@@ -162,6 +163,16 @@ function M.open_file(origin_win, file_path, action)
         vim.cmd("tabedit " .. escaped)
     else
         vim.cmd("edit " .. escaped)
+    end
+
+    if
+        type(pos) == "table"
+        and type(pos.line) == "number"
+        and pos.line >= 1
+    then
+        local col = type(pos.col) == "number" and math.max(0, pos.col - 1) or 0
+        pcall(vim.api.nvim_win_set_cursor, 0, { pos.line, col })
+        pcall(vim.cmd, "normal! zz")
     end
 end
 

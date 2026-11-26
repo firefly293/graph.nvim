@@ -2,6 +2,7 @@
 
 local binary = require("graph.binary")
 local config_mod = require("graph.config")
+local project_config = require("graph.project_config")
 local providers = require("graph.providers")
 local theme_mod = require("graph.theme")
 local window_mod = require("graph.window")
@@ -92,15 +93,23 @@ end
 --- Builds the engine config payload for `--config`, preventing double borders
 --- when Neovim draws its own floating window border.
 ---@param cfg GraphConfig
+---@param provider GraphProvider|nil
 ---@param has_nvim_border boolean
 ---@return table
-local function build_engine_config(cfg, has_nvim_border)
+local function build_engine_config(cfg, provider, has_nvim_border)
     local engine_cfg = vim.deepcopy(cfg.engine or {})
     engine_cfg.theme = theme_mod.resolve(cfg)
     engine_cfg.ui = engine_cfg.ui or {}
     if has_nvim_border and engine_cfg.ui.show_border == nil then
         engine_cfg.ui.show_border = false
     end
+    local opts = provider and provider.get_options and provider.get_options(cfg)
+        or {}
+    engine_cfg.provider = {
+        active = provider and provider.name or "demo",
+        available = providers.list(),
+        options = opts,
+    }
     return engine_cfg
 end
 
@@ -160,12 +169,94 @@ local function handle_engine_event(session, ev)
         local path = ev.metadata and ev.metadata.path or ev.id
         local action = ev.action or "open"
         local origin = session.win_handle.origin_win
+
+        if session.provider and session.provider.on_action then
+            local handled = session.provider.on_action(ev, {
+                session = session,
+                send = M.send,
+                refresh = M.refresh,
+                close = function()
+                    cleanup_session(session)
+                end,
+            })
+            if handled then
+                return
+            end
+        end
+
         if not session.keep_open and action ~= "select" then
             cleanup_session(session)
         end
         if type(path) == "string" and path ~= "" then
-            window_mod.open_file(origin, path, action)
+            local pos = type(ev.metadata) == "table" and {
+                line = ev.metadata.line,
+                col = ev.metadata.col,
+            } or nil
+            window_mod.open_file(origin, path, action, pos)
         end
+    elseif ev.event == "save_config" then
+        local scope = ev.scope == "global" and "global" or "project"
+        local extra = nil
+        if session.provider then
+            local p_name = session.provider.name
+            extra = { provider = p_name }
+            if session.cfg[p_name] ~= nil then
+                extra[p_name] = session.cfg[p_name]
+            end
+        end
+        local saved, err = project_config.save(
+            scope,
+            session.root,
+            ev.config or {},
+            extra
+        )
+        if saved then
+            vim.notify("graph.nvim: saved " .. saved, vim.log.levels.INFO)
+        else
+            vim.notify(
+                "graph.nvim: save failed: " .. tostring(err),
+                vim.log.levels.ERROR
+            )
+        end
+    elseif ev.event == "switch_provider" then
+        if type(ev.provider) ~= "string" or ev.provider == "" then
+            return
+        end
+        local ok, next_prov =
+            pcall(providers.resolve, ev.provider, session.root)
+        if not ok or not next_prov then
+            return
+        end
+        session.provider = next_prov
+        session.demo = false
+        local engine_cfg = build_engine_config(
+            session.cfg,
+            next_prov,
+            session.win_handle.has_nvim_border
+        )
+        M.send({ cmd = "update_config", config = engine_cfg })
+        M.refresh()
+    elseif ev.event == "provider_option" then
+        if not session.provider or type(ev.key) ~= "string" then
+            return
+        end
+        local pname = session.provider.name
+        session.cfg[pname] = session.cfg[pname] or {}
+        session.cfg[pname][ev.key] = ev.value
+        local opts = session.provider.get_options
+                and session.provider.get_options(session.cfg)
+            or {}
+        M.send({
+            cmd = "update_config",
+            config = {
+                provider = {
+                    active = pname,
+                    available = providers.list(),
+                    options = opts,
+                },
+            },
+        })
+        M.refresh()
     elseif ev.event == "quit" then
         cleanup_session(session)
     end
@@ -426,30 +517,52 @@ function M.start(opts)
         M.stop()
     end
 
-    local cfg = config_mod.merge(opts.config)
+    local base_cfg = config_mod.get()
+    local demo = opts.demo == true
+    local active_path = vim.api.nvim_buf_get_name(0)
+    local root = opts.root
+    if not demo and not root then
+        local prov_name = opts.provider or base_cfg.provider
+        local provisional = providers.resolve(prov_name, nil)
+        root = (provisional.find_root and provisional.find_root(active_path))
+            or vim.fn.getcwd()
+    end
+
+    local proj_overlay = project_config.load(root, opts.preset)
+    local cfg = config_mod.merge(proj_overlay)
+    if opts.config then
+        cfg = vim.tbl_deep_extend("force", cfg, opts.config)
+    end
+
     local bin_path, bin_err = binary.find(cfg)
     if not bin_path then
         vim.notify("graph.nvim: " .. bin_err, vim.log.levels.ERROR)
         return nil
     end
 
-    local demo = opts.demo == true
     local mode = opts.mode or cfg.window.mode or "float"
     local keep_open = opts.keep_open
     if keep_open == nil then
         keep_open = mode ~= "float"
     end
-    local use_live = (cfg.live and cfg.live.enabled) and keep_open
+    local live_enabled = cfg.live and cfg.live.enabled
+    local use_commands = live_enabled == true
+    local use_live = use_commands and keep_open
 
-    local active_path = vim.api.nvim_buf_get_name(0)
-    local provider, root, graph_input
+    local provider, graph_input
     if not demo then
         local prov_name = opts.provider or cfg.provider
-        local provisional = providers.resolve(prov_name, nil)
-        root = opts.root
-            or (provisional.find_root and provisional.find_root(active_path))
-            or vim.fn.getcwd()
         provider = providers.resolve(prov_name, root)
+        if provider.defaults_for_root then
+            local auto_defaults = provider.defaults_for_root(root, cfg)
+            if type(auto_defaults) == "table" then
+                cfg = vim.tbl_deep_extend("force", cfg, auto_defaults)
+                cfg = vim.tbl_deep_extend("force", cfg, proj_overlay)
+                if opts.config then
+                    cfg = vim.tbl_deep_extend("force", cfg, opts.config)
+                end
+            end
+        end
         graph_input = provider.scan({
             root = root,
             active_path = active_path,
@@ -470,7 +583,8 @@ function M.start(opts)
     }
     write_text(paths.events, "")
 
-    local engine_cfg = build_engine_config(cfg, win_handle.has_nvim_border)
+    local engine_cfg =
+        build_engine_config(cfg, provider, win_handle.has_nvim_border)
     write_text(paths.config, vim.json.encode(engine_cfg))
 
     local cmd = {
@@ -492,7 +606,7 @@ function M.start(opts)
     if keep_open then
         table.insert(cmd, "--keep-open")
     end
-    if use_live then
+    if use_commands then
         paths.commands = base_tmp .. ".cmd.ndjson"
         write_text(paths.commands, "")
         table.insert(cmd, "--commands")

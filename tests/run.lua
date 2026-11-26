@@ -246,6 +246,66 @@ test("session scopes mousemoveevent to focused graph window", function()
     session.stop()
 end)
 
+test("project_config loads, saves, and applies presets cleanly", function()
+    local pc = require("graph.project_config")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+
+    local saved, err = pc.save("project", dir, {
+        filters = { show_orphans = false, query = "kind:note" },
+        groups = { { query = "tag:core", color = "#7aa2f7", enabled = true } },
+    }, {
+        provider = "obsidian",
+    })
+    assert(saved ~= nil, tostring(err))
+
+    local raw_text = table.concat(vim.fn.readfile(saved), "\n")
+    assert(raw_text:find("\n    \"", 1, true) ~= nil, "4-space indent expected")
+
+    local overlay = pc.load(dir, nil)
+    assert(overlay.provider == "obsidian")
+    assert(overlay.engine.filters.show_orphans == false)
+    assert(overlay.engine.filters.query == "kind:note")
+    assert(overlay.engine.groups[1].color == "#7aa2f7")
+
+    -- Presets override base project settings cleanly.
+    write_file(
+        pc.path(dir),
+        pc.encode_pretty({
+            provider = "project",
+            filters = { show_orphans = true },
+            presets = {
+                focused = {
+                    filters = { local_graph = true, local_depth = 2 },
+                },
+            },
+        })
+    )
+    local preset_overlay = pc.load(dir, "focused")
+    assert(preset_overlay.engine.filters.show_orphans == true)
+    assert(preset_overlay.engine.filters.local_graph == true)
+    assert(preset_overlay.engine.filters.local_depth == 2)
+    assert(pc.list_presets(dir)[1] == "focused")
+
+    vim.fn.delete(dir, "rf")
+end)
+
+test("window.open_file jumps to exact line and column", function()
+    local win_mod = require("graph.window")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    local target = dir .. "/sample.lua"
+    write_file(target, "local a = 1\nlocal b = 2\nlocal target_sym = 3\n")
+
+    local orig = vim.api.nvim_get_current_win()
+    win_mod.open_file(orig, target, "open", { line = 3, col = 7 })
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    assert(cursor[1] == 3 and cursor[2] == 6)
+
+    vim.cmd("enew!")
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")
