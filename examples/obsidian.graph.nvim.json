@@ -1,0 +1,78 @@
+{
+    "$schema": "./graph.nvim.schema.json",
+    "provider": "obsidian",
+    "obsidian": {
+        "include_attachments": false,
+        "include_tags": true,
+        "include_unresolved": true,
+        "import_obsidian_config": true
+    },
+    "filters": {
+        "show_orphans": true,
+        "hidden_kinds": [],
+        "query": "-tag:archive -tag:template",
+        "local_graph": false,
+        "local_depth": 1
+    },
+    "groups": [
+        {
+            "label": "Maps of Content",
+            "query": "tag:moc OR tag:index",
+            "color": "#bb9af7",
+            "enabled": true
+        },
+        {
+            "label": "Daily Notes",
+            "query": "tag:daily",
+            "color": "#7aa2f7",
+            "enabled": true
+        },
+        {
+            "label": "Attachments",
+            "query": "kind:attachment",
+            "color": "#e0af68",
+            "enabled": true
+        },
+        {
+            "label": "Unresolved",
+            "query": "kind:unresolved",
+            "color": "#f7768e",
+            "enabled": true
+        }
+    ],
+    "physics": {
+        "link_length": 10.0,
+        "repulsion": 140.0
+    },
+    "ui": {
+        "show_arrows": true,
+        "label_decollide": true
+    },
+    "presets": {
+        "clean": {
+            "obsidian": {
+                "include_attachments": false,
+                "include_tags": false,
+                "include_unresolved": false
+            },
+            "filters": {
+                "show_orphans": false
+            }
+        },
+        "local": {
+            "filters": {
+                "local_graph": true,
+                "local_depth": 2
+            }
+        },
+        "tags": {
+            "obsidian": {
+                "include_tags": true,
+                "include_attachments": false
+            },
+            "filters": {
+                "query": "kind:tag OR kind:note"
+            }
+        }
+    }
+}

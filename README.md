@@ -218,6 +218,14 @@ opened directly via `:GraphPreset <name>`:
 }
 ```
 
+Ready-to-copy templates live in [`examples/`](examples):
+
+- [examples/project.graph.nvim.json](examples/project.graph.nvim.json) — code project config with `source`/`test`/`doc`/`config` color rules and presets
+- [examples/obsidian.graph.nvim.json](examples/obsidian.graph.nvim.json) — Obsidian vault config with `moc`/`daily`/`attachment`/`unresolved` groups and presets
+- [examples/symbols.graph.nvim.json](examples/symbols.graph.nvim.json) — sub-file `symbols` config (`file`/`struct`/`function`/`method`)
+- [examples/graph.nvim.schema.json](examples/graph.nvim.schema.json) — JSON Schema for autocompletion and validation (`"$schema"`)
+- [examples/custom_provider.lua](examples/custom_provider.lua) — complete custom `buffers` `GraphProvider` with runtime options
+
 ---
 
 ## Extending with Custom Providers

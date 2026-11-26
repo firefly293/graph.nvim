@@ -1,0 +1,71 @@
+{
+    "$schema": "./graph.nvim.schema.json",
+    "provider": "project",
+    "project": {
+        "use_git": true,
+        "max_files": 1200
+    },
+    "filters": {
+        "show_orphans": false,
+        "hidden_kinds": [],
+        "query": "-path:vendor/",
+        "local_graph": false,
+        "local_depth": 1
+    },
+    "groups": [
+        {
+            "label": "Source",
+            "query": "kind:source",
+            "color": "#7aa2f7",
+            "enabled": true
+        },
+        {
+            "label": "Tests",
+            "query": "kind:test",
+            "color": "#9ece6a",
+            "enabled": true
+        },
+        {
+            "label": "Docs",
+            "query": "kind:doc",
+            "color": "#e0af68",
+            "enabled": true
+        },
+        {
+            "label": "Config",
+            "query": "kind:config",
+            "color": "#bb9af7",
+            "enabled": true
+        }
+    ],
+    "ui": {
+        "show_arrows": true,
+        "label_decollide": true
+    },
+    "presets": {
+        "architecture": {
+            "filters": {
+                "show_orphans": false,
+                "hidden_kinds": ["test", "config"],
+                "local_graph": false
+            }
+        },
+        "local": {
+            "filters": {
+                "show_orphans": true,
+                "local_graph": true,
+                "local_depth": 2
+            }
+        },
+        "symbols": {
+            "provider": "symbols",
+            "symbols": {
+                "scope": "current_file"
+            },
+            "filters": {
+                "show_orphans": true,
+                "local_graph": false
+            }
+        }
+    }
+}

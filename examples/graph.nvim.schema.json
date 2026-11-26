@@ -1,0 +1,194 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://raw.githubusercontent.com/firefly293/graph.nvim/main/examples/graph.nvim.schema.json",
+    "title": "graph.nvim Configuration",
+    "description": "Schema for per-project .graph.nvim.json and global graph.nvim.json files.",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+        "$schema": {
+            "type": "string"
+        },
+        "provider": {
+            "type": "string",
+            "description": "Default provider ('auto', 'project', 'obsidian', 'symbols', or custom)."
+        },
+        "binary_path": {
+            "type": ["string", "null"]
+        },
+        "window": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["float", "vsplit", "split", "tab"]
+                },
+                "enable_mouse_hover": { "type": "boolean" }
+            }
+        },
+        "live": {
+            "type": "object",
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "follow_buffer": { "type": "boolean" },
+                "center_on_buf_enter": { "type": "boolean" },
+                "rescan_on_save": { "type": "boolean" },
+                "debounce_ms": { "type": "integer", "minimum": 20 },
+                "sync_colorscheme": { "type": "boolean" },
+                "async_scan": { "type": "boolean" },
+                "incremental_updates": { "type": "boolean" }
+            }
+        },
+        "project": {
+            "type": "object",
+            "properties": {
+                "max_files": { "type": "integer", "minimum": 1 },
+                "max_read_bytes": { "type": "integer", "minimum": 256 },
+                "use_git": { "type": "boolean" },
+                "ignore_dirs": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "extensions": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                }
+            }
+        },
+        "obsidian": {
+            "type": "object",
+            "properties": {
+                "include_attachments": { "type": "boolean" },
+                "include_tags": { "type": "boolean" },
+                "include_unresolved": { "type": "boolean" },
+                "import_obsidian_config": { "type": "boolean" }
+            }
+        },
+        "symbols": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["workspace", "current_file"]
+                },
+                "max_files": { "type": "integer", "minimum": 1 }
+            }
+        },
+        "filters": { "$ref": "#/$defs/filters" },
+        "groups": { "$ref": "#/$defs/groups" },
+        "physics": { "$ref": "#/$defs/physics" },
+        "camera": { "$ref": "#/$defs/camera" },
+        "ui": { "$ref": "#/$defs/ui" },
+        "theme": { "$ref": "#/$defs/theme" },
+        "engine": {
+            "type": "object",
+            "properties": {
+                "filters": { "$ref": "#/$defs/filters" },
+                "groups": { "$ref": "#/$defs/groups" },
+                "physics": { "$ref": "#/$defs/physics" },
+                "camera": { "$ref": "#/$defs/camera" },
+                "ui": { "$ref": "#/$defs/ui" },
+                "theme": { "$ref": "#/$defs/theme" }
+            }
+        },
+        "presets": {
+            "type": "object",
+            "description": "Named overlays launchable via :GraphPreset <name>.",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "project": { "type": "object" },
+                    "obsidian": { "type": "object" },
+                    "symbols": { "type": "object" },
+                    "filters": { "$ref": "#/$defs/filters" },
+                    "groups": { "$ref": "#/$defs/groups" },
+                    "physics": { "$ref": "#/$defs/physics" },
+                    "camera": { "$ref": "#/$defs/camera" },
+                    "ui": { "$ref": "#/$defs/ui" },
+                    "theme": { "$ref": "#/$defs/theme" },
+                    "engine": { "type": "object" }
+                }
+            }
+        }
+    },
+    "$defs": {
+        "filters": {
+            "type": "object",
+            "properties": {
+                "show_orphans": { "type": "boolean" },
+                "hidden_kinds": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "query": { "type": "string" },
+                "local_graph": { "type": "boolean" },
+                "local_depth": { "type": "integer", "minimum": 1, "maximum": 6 }
+            }
+        },
+        "groups": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["query", "color"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "color": { "type": "string", "pattern": "^#?[0-9a-fA-F]{3,6}$" },
+                    "label": { "type": ["string", "null"] },
+                    "enabled": { "type": "boolean" }
+                }
+            }
+        },
+        "physics": {
+            "type": "object",
+            "properties": {
+                "link_length": { "type": "number" },
+                "repulsion": { "type": "number" },
+                "spring": { "type": "number" },
+                "gravity": { "type": "number" },
+                "damping": { "type": "number" },
+                "max_speed": { "type": "number" },
+                "cooling": { "type": "number" },
+                "settled_threshold": { "type": "number" },
+                "steps_per_frame": { "type": "integer", "minimum": 1 },
+                "pre_settle_steps": { "type": "integer", "minimum": 0 },
+                "barnes_hut_theta": { "type": "number", "minimum": 0 },
+                "barnes_hut_threshold": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "camera": {
+            "type": "object",
+            "properties": {
+                "aspect_ratio": { "type": "number" },
+                "zoom_step": { "type": "number" },
+                "hit_radius_cells": { "type": "number" }
+            }
+        },
+        "ui": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string" },
+                "node_style": { "type": "string", "enum": ["solid", "ring"] },
+                "label_position": { "type": "string", "enum": ["below", "right"] },
+                "label_mode": { "type": "string", "enum": ["auto", "all", "focus_only"] },
+                "label_decollide": { "type": "boolean" },
+                "show_grid": { "type": "boolean" },
+                "show_arrows": { "type": "boolean" },
+                "drawer_width": { "type": "integer", "minimum": 20 }
+            }
+        },
+        "theme": {
+            "type": "object",
+            "properties": {
+                "accent": { "type": "string" },
+                "accent2": { "type": "string" },
+                "edge": { "type": "string" },
+                "edge_active": { "type": "string" },
+                "group_colors": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                }
+            }
+        }
+    }
+}

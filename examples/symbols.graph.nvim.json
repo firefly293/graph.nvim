@@ -1,0 +1,66 @@
+{
+    "$schema": "./graph.nvim.schema.json",
+    "provider": "symbols",
+    "symbols": {
+        "scope": "workspace",
+        "max_files": 80
+    },
+    "filters": {
+        "show_orphans": true,
+        "hidden_kinds": [],
+        "query": "",
+        "local_graph": false,
+        "local_depth": 1
+    },
+    "groups": [
+        {
+            "label": "Files",
+            "query": "kind:file",
+            "color": "#565f89",
+            "enabled": true
+        },
+        {
+            "label": "Types",
+            "query": "kind:struct OR kind:class",
+            "color": "#e0af68",
+            "enabled": true
+        },
+        {
+            "label": "Functions",
+            "query": "kind:function",
+            "color": "#7aa2f7",
+            "enabled": true
+        },
+        {
+            "label": "Methods",
+            "query": "kind:method",
+            "color": "#7dcfff",
+            "enabled": true
+        }
+    ],
+    "physics": {
+        "link_length": 8.0,
+        "repulsion": 110.0
+    },
+    "ui": {
+        "show_arrows": true,
+        "label_mode": "auto",
+        "label_decollide": true
+    },
+    "presets": {
+        "current_file": {
+            "symbols": {
+                "scope": "current_file"
+            },
+            "ui": {
+                "label_mode": "all"
+            }
+        },
+        "calls_only": {
+            "filters": {
+                "hidden_kinds": ["file"],
+                "show_orphans": false
+            }
+        }
+    }
+}
