@@ -215,6 +215,9 @@ pub struct PhysicsConfig {
     /// Wall-clock cap in milliseconds on warm-up steps (`0` = unlimited);
     /// large graphs show their first frame quickly and keep settling live.
     pub pre_settle_budget_ms: u64,
+    /// Worker threads for Barnes-Hut repulsion on large graphs (`0` = all
+    /// available cores, `1` = single-threaded).
+    pub threads: usize,
     /// Temperature target when a node is actively dragged.
     pub reheat_on_drag: f32,
     /// Minimum temperature maintained while dragging a node.
@@ -253,6 +256,7 @@ impl Default for PhysicsConfig {
             steps_per_frame: 3,
             pre_settle_steps: 80,
             pre_settle_budget_ms: 150,
+            threads: 0,
             reheat_on_drag: 0.4,
             drag_min_temperature: 0.25,
             reheat_on_pin: 0.3,
@@ -404,6 +408,9 @@ pub struct UiConfig {
     pub edge_flow: EdgeFlow,
     /// Flow particle speed in terminal columns per second.
     pub flow_speed: f32,
+    /// Zoom level of detail: when zoomed out, shrink `disc` nodes toward dots
+    /// and fade resting edges so dense graphs stay legible.
+    pub lod: bool,
 }
 
 impl Default for UiConfig {
@@ -450,6 +457,7 @@ impl Default for UiConfig {
             edge_taper: false,
             edge_flow: EdgeFlow::Off,
             flow_speed: 8.0,
+            lod: true,
         }
     }
 }
