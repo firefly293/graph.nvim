@@ -399,6 +399,9 @@ fn build_bottom_right_line(
 fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
     let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
     let focus = app.focus_node();
+    // Only a hovered or user-picked node dims the rest of the graph; the
+    // host's active buffer is highlighted without greying everything out.
+    let dim_others = app.spotlight_node().is_some();
     let node_count = app.graph.nodes.len();
     let grid_points = compute_grid_points(app, x_bounds, y_bounds);
     let (sub_x, sub_y) = app.ui.marker.sub_cells();
@@ -444,7 +447,7 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 let incident = focus == Some(edge.a) || focus == Some(edge.b);
                 let item = EdgeDraw {
                     geom,
-                    color: edge_color(app, edge, focus, incident),
+                    color: edge_color(app, edge, focus, incident, dim_others),
                     incident,
                 };
                 if incident {
@@ -485,7 +488,8 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                     app.theme.accent2
                 } else if node.active {
                     app.theme.accent
-                } else if focus.is_some_and(|f| !app.graph.are_neighbors(f, i))
+                } else if dim_others
+                    && focus.is_some_and(|f| !app.graph.are_neighbors(f, i))
                 {
                     mix(base, app.theme.bg, app.theme.node_dim_factor)
                 } else {
@@ -665,12 +669,14 @@ fn edge_geometry(app: &App, edge: &Edge) -> Option<EdgeGeom> {
 }
 
 /// Resolves an edge's base color: direction-aware accents when incident to
-/// the focused node, otherwise its own/theme color (dimmed while focusing).
+/// the focused node, otherwise its own/theme color (dimmed while a node is
+/// spotlit).
 fn edge_color(
     app: &App,
     edge: &Edge,
     focus: Option<usize>,
     incident: bool,
+    dim_others: bool,
 ) -> Color {
     if incident {
         if edge.directed && app.ui.edge_direction_colors {
@@ -683,7 +689,7 @@ fn edge_color(
         return app.theme.edge_active;
     }
     let base = edge.color.unwrap_or(app.theme.edge);
-    if focus.is_some() {
+    if dim_others {
         mix(base, app.theme.bg, app.theme.edge_dim_factor)
     } else {
         base
@@ -1505,6 +1511,58 @@ mod tests {
         let mut app = App::new(input, false);
         let buf = render_to_buffer(&mut app, 70, 22);
         assert!(row_text(&buf, 0).contains(&app.ui.title));
+    }
+
+    /// Verifies following the host's active buffer highlights its links
+    /// without dimming the rest, while a user focus spotlights and dims.
+    #[test]
+    fn active_buffer_highlights_without_dimming_graph() {
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                { "id": "a", "x": -20.0, "y": 6.0, "pinned": true },
+                { "id": "b", "x": 20.0, "y": 6.0, "pinned": true },
+                { "id": "c", "x": -20.0, "y": -6.0, "pinned": true },
+                { "id": "d", "x": 20.0, "y": -6.0, "pinned": true }
+            ],
+            "edges": [
+                { "source": "a", "target": "b" },
+                { "source": "c", "target": "d" }
+            ],
+            "config": {
+                "camera": {
+                    "initial_x": 0.0,
+                    "initial_y": 0.0,
+                    "initial_scale": 1.0
+                },
+                "theme": { "edge": "#555555", "edge_active": "#00aaff" },
+                "ui": { "show_grid": false, "label_mode": "focus" }
+            }
+        }))
+        .unwrap();
+        let mut app = App::new(input, true);
+        let resting = Color::Rgb(0x55, 0x55, 0x55);
+        let highlight = Color::Rgb(0x00, 0xaa, 0xff);
+
+        app.apply_command(crate::data::EngineCommand::SetActive {
+            id: Some("a".to_string()),
+            center: false,
+        });
+        assert_eq!(app.focus_node(), app.graph.id_to_index.get("a").copied());
+        assert_eq!(app.spotlight_node(), None);
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 24));
+        assert!(colors.contains(&highlight), "active links stay highlighted");
+        assert!(colors.contains(&resting), "unrelated edges stay undimmed");
+
+        app.apply_command(crate::data::EngineCommand::FocusNode {
+            id: "a".to_string(),
+            center: false,
+        });
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 24));
+        assert!(colors.contains(&highlight));
+        assert!(
+            !colors.contains(&resting),
+            "user focus dims unrelated edges"
+        );
     }
 
     /// Verifies focused edges own every Braille cell they cross: no gaps from

@@ -9,7 +9,7 @@ use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 
 /// Default blend factor for resting edges between `bg` and `fg`.
-const DEFAULT_EDGE_MIX: f32 = 0.20;
+const DEFAULT_EDGE_MIX: f32 = 0.30;
 
 /// Default blend factor for subtle background dot grid between `bg` and `fg`.
 const DEFAULT_GRID_MIX: f32 = 0.08;

@@ -209,9 +209,9 @@ All color fields accept `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex strings.
 | `status_bg`, `status_fg` | `string?` | Borderless header/footer status bar background and foreground. |
 | `badge_bg`, `badge_fg` | `string?` | Badge background and foreground overrides. |
 | `help_bg`, `help_fg`, `help_border` | `string?` | Centered help popup background, text, and border colors. |
-| `edge_mix` | `number?` | Blend factor (`0.0..1.0`) between `bg` and `fg` for default `edge`. |
-| `edge_dim_factor` | `number?` | Dim factor toward `bg` for non-incident edges when focused. |
-| `node_dim_factor` | `number?` | Dim factor toward `bg` for non-neighbor nodes when focused. |
+| `edge_mix` | `number?` | Blend factor (`0.0..1.0`) between `bg` and `fg` for default `edge` (default `0.3`). |
+| `edge_dim_factor` | `number?` | Dim factor toward `bg` for non-incident edges while a node is hovered or user-selected (following the host's active node highlights without dimming). |
+| `node_dim_factor` | `number?` | Dim factor toward `bg` for non-neighbor nodes while a node is hovered or user-selected. |
 | `label_dim_factor` | `number?` | Dim factor toward `bg` for unfocused labels. |
 | `group_colors` | `map<string, string>` | Per-group hex overrides (e.g. `{"rs": "#ff9e64"}`). |
 | `fallback_palette` | `string[]?` | Hex palette used via deterministic hash for unknown groups. |

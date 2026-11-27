@@ -64,6 +64,10 @@ pub struct App {
     pub hovered: Option<usize>,
     /// Currently selected node index.
     pub selected: Option<usize>,
+    /// Whether [`Self::selected`] was chosen by the user (click, keys, search,
+    /// or an explicit `focus_node`) rather than following the host's active
+    /// buffer. Only user selections spotlight the graph.
+    pub selection_spotlit: bool,
     /// Active node drag `(node_idx, moved_since_press)`.
     pub dragging: Option<(usize, bool)>,
     /// Active background pan anchor `(column, row)`.
@@ -149,6 +153,7 @@ impl App {
             visible,
             hovered: None,
             selected,
+            selection_spotlit: false,
             dragging: None,
             panning: None,
             mode: InputMode::Normal,
@@ -204,6 +209,20 @@ impl App {
     /// Returns the currently focused node, preferring hovered over selected.
     pub fn focus_node(&self) -> Option<usize> {
         self.hovered.or(self.selected)
+    }
+
+    /// Returns the node whose neighborhood is emphasized (everything else
+    /// dims): the hovered node, else a user-chosen selection. Following the
+    /// host's active buffer marks a node active without dimming the graph.
+    pub fn spotlight_node(&self) -> Option<usize> {
+        self.hovered
+            .or(self.selected.filter(|_| self.selection_spotlit))
+    }
+
+    /// Selects `idx` as an explicit user choice that spotlights the graph.
+    fn select_spotlit(&mut self, idx: usize) {
+        self.selected = Some(idx);
+        self.selection_spotlit = true;
     }
 
     /// Computes the world-space visual radius of node `idx`.
@@ -416,7 +435,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(idx) = self.node_at(event.column, event.row) {
                     self.dragging = Some((idx, false));
-                    self.selected = Some(idx);
+                    self.select_spotlit(idx);
                 } else if rect_contains(
                     self.canvas_area,
                     event.column,
@@ -639,6 +658,7 @@ impl App {
                 {
                     self.graph.nodes[idx].active = true;
                     self.selected = Some(idx);
+                    self.selection_spotlit = false;
                     if center {
                         self.center_on(idx);
                     }
@@ -647,7 +667,7 @@ impl App {
             }
             EngineCommand::FocusNode { id, center } => {
                 if let Some(&idx) = self.graph.id_to_index.get(&id) {
-                    self.selected = Some(idx);
+                    self.select_spotlit(idx);
                     if center {
                         self.center_on(idx);
                     }
@@ -902,10 +922,13 @@ impl App {
         self.hovered = hovered_id
             .as_deref()
             .and_then(|id| self.graph.id_to_index.get(id).copied());
-        self.selected = selected_id
+        let restored = selected_id
             .as_deref()
-            .and_then(|id| self.graph.id_to_index.get(id).copied())
-            .or_else(|| self.graph.active_node());
+            .and_then(|id| self.graph.id_to_index.get(id).copied());
+        if restored.is_none() {
+            self.selection_spotlit = false;
+        }
+        self.selected = restored.or_else(|| self.graph.active_node());
         self.dragging = dragging_id.and_then(|(id, moved)| {
             self.graph
                 .id_to_index
@@ -961,7 +984,7 @@ impl App {
             .collect();
         self.search_cursor = 0;
         if let Some(&idx) = self.search_matches.first() {
-            self.selected = Some(idx);
+            self.select_spotlit(idx);
             self.center_on(idx);
         }
     }
@@ -981,7 +1004,7 @@ impl App {
             self.search_cursor - 1
         };
         let idx = self.search_matches[self.search_cursor];
-        self.selected = Some(idx);
+        self.select_spotlit(idx);
         self.center_on(idx);
     }
 
@@ -1019,7 +1042,7 @@ impl App {
         };
 
         let next = order[next_pos];
-        self.selected = Some(next);
+        self.select_spotlit(next);
         self.center_on(next);
         if self.filters.local_graph {
             self.recompute_visibility();
