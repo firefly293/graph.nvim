@@ -71,6 +71,24 @@ end, {
     desc = "Build graph-engine Rust binary",
 })
 
+-- Session restore recreates the graph terminal as a bare `graph-engine`
+-- process (Neovim keeps only the executable in `term://` names). Swap it for
+-- a real live session in the same split.
+vim.api.nvim_create_autocmd("SessionLoadPost", {
+    group = vim.api.nvim_create_augroup("GraphNvimSessionRestore", {}),
+    callback = function()
+        vim.schedule(function()
+            require("graph.session").restore_orphans()
+        end)
+    end,
+    desc = "Restore graph.nvim sidebars recreated by session restore",
+})
+
+-- Lazy-loaded after a session was already restored: fix up any orphans now.
+vim.schedule(function()
+    require("graph.session").restore_orphans()
+end)
+
 vim.api.nvim_create_user_command("GraphPreset", function(opts)
     require("graph").preset(opts.args)
 end, {

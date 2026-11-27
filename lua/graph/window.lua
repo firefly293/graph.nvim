@@ -47,11 +47,12 @@ local function find_target_win(preferred)
 end
 
 --- Opens a scratch buffer in the configured window layout (`float`, `vsplit`,
---- `split`, or `tab`).
+--- `split`, or `tab`), or in `reuse_win` when given (keeping its layout).
 ---@param win_cfg GraphWindowConfig
 ---@param mode_override? string
+---@param reuse_win? integer Existing non-floating window to display in.
 ---@return GraphWindowHandle
-function M.open(win_cfg, mode_override)
+function M.open(win_cfg, mode_override, reuse_win)
     local origin_win = vim.api.nvim_get_current_win()
     local mode = mode_override or win_cfg.mode or "float"
     local buf = vim.api.nvim_create_buf(false, true)
@@ -60,7 +61,15 @@ function M.open(win_cfg, mode_override)
     local win
     local has_nvim_border = false
 
-    if mode == "vsplit" then
+    if is_normal_win(reuse_win) then
+        ---@cast reuse_win integer
+        win = reuse_win
+        vim.api.nvim_set_current_win(win)
+        vim.api.nvim_win_set_buf(win, buf)
+        if mode == "float" then
+            mode = "vsplit"
+        end
+    elseif mode == "vsplit" then
         local vcfg = win_cfg.vsplit or {}
         local cmd = vcfg.side == "left" and "topleft vsplit"
             or "botright vsplit"

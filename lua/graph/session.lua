@@ -245,11 +245,8 @@ local function handle_engine_event(session, ev)
         session.last_graph = nil
         session.scan_cache = scanner.new_cache()
         session.dirty_paths = {}
-        local engine_cfg = build_engine_config(
-            session.cfg,
-            next_prov,
-            session.win_handle.has_nvim_border
-        )
+        local engine_cfg =
+            build_engine_config(session.cfg, next_prov, session.win_handle)
         M.send({ cmd = "update_config", config = engine_cfg })
         M.refresh({ fit = true })
     elseif ev.event == "provider_option" then
@@ -706,7 +703,7 @@ function M.start(opts)
     if enable_hover then
         prev_mousemove = vim.o.mousemoveevent
     end
-    local win_handle = window_mod.open(cfg.window, mode)
+    local win_handle = window_mod.open(cfg.window, mode, opts.win)
     local base_tmp = vim.fn.tempname()
     local paths = {
         config = base_tmp .. ".cfg.json",
@@ -814,6 +811,92 @@ function M.start(opts)
     end
 
     return session
+end
+
+--- Returns `true` if `buf` is a terminal running `graph-engine` that graph.nvim
+--- does not own, e.g. one recreated by `:mksession` / session restore. Neovim
+--- names terminals `term://{cwd}//{pid}:{cmd}`, keeping only the executable,
+--- so such a terminal relaunches a bare engine showing the demo graph.
+---@param buf integer
+---@return boolean
+local function is_orphan_engine_buf(buf)
+    if active_session and active_session.win_handle.buf == buf then
+        return false
+    end
+    if
+        not vim.api.nvim_buf_is_valid(buf)
+        or vim.bo[buf].buftype ~= "terminal"
+    then
+        return false
+    end
+    local cmd = vim.api.nvim_buf_get_name(buf):match("^term://.-//%d+:(.*)$")
+    if not cmd then
+        return false
+    end
+    local exe = vim.fn.fnamemodify(vim.trim(cmd):match("^%S+") or "", ":t")
+    if exe == "graph-engine" or exe == "graph-engine.exe" then
+        return true
+    end
+    local bin = binary.find(config_mod.get())
+    return bin ~= nil and exe == vim.fn.fnamemodify(bin, ":t")
+end
+
+--- Wipes every orphaned `graph-engine` terminal buffer, stopping its job.
+local function delete_orphan_bufs()
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if is_orphan_engine_buf(buf) then
+            pcall(vim.api.nvim_buf_delete, buf, { force = true })
+        end
+    end
+end
+
+--- Replaces orphaned `graph-engine` terminals (see `is_orphan_engine_buf`)
+--- with a real live session in the first such split, keeping the restored
+--- layout and focus. Extra orphans are closed. When a session is already
+--- active, orphans are only closed.
+function M.restore_orphans()
+    local target
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+        local buf = vim.api.nvim_win_get_buf(win)
+        if is_orphan_engine_buf(buf) then
+            local floating = vim.api.nvim_win_get_config(win).relative ~= ""
+            if not target and not floating and not M.is_open() then
+                target = win
+            elseif #vim.api.nvim_list_wins() > 1 then
+                pcall(vim.api.nvim_win_close, win, true)
+            end
+        end
+    end
+
+    if target then
+        local prev_win = vim.api.nvim_get_current_win()
+        local origin = nil
+        local tab = vim.api.nvim_win_get_tabpage(target)
+        for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+            local buf = vim.api.nvim_win_get_buf(win)
+            if
+                win ~= target
+                and vim.api.nvim_win_get_config(win).relative == ""
+                and vim.bo[buf].buftype == ""
+            then
+                origin = win
+                break
+            end
+        end
+        if origin then
+            vim.api.nvim_set_current_win(origin)
+        end
+        local mode = vim.fn.winwidth(target) < vim.o.columns and "vsplit"
+            or "split"
+        M.start({ mode = mode, keep_open = true, win = target })
+        delete_orphan_bufs()
+        if prev_win ~= target and vim.api.nvim_win_is_valid(prev_win) then
+            vim.api.nvim_set_current_win(prev_win)
+            pcall(vim.cmd.stopinsert)
+        end
+    else
+        delete_orphan_bufs()
+    end
 end
 
 --- Returns `true` if a graph session is currently open.

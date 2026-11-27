@@ -315,6 +315,42 @@ test("session scopes mousemoveevent to focused graph window", function()
     session.stop()
 end)
 
+test("session.restore_orphans revives restored engine terminals", function()
+    local session = require("graph.session")
+    local cfg = require("graph.config").get()
+    local bin = assert(require("graph.binary").find(cfg))
+
+    -- Mimic `:mksession` restore: a split running a bare `graph-engine`.
+    vim.cmd("only")
+    local file_win = vim.api.nvim_get_current_win()
+    vim.cmd("botright vsplit")
+    local graph_win = vim.api.nvim_get_current_win()
+    local orphan = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_win_set_buf(graph_win, orphan)
+    vim.fn.jobstart({ bin, "--demo" }, { term = true })
+    assert(vim.bo[orphan].buftype == "terminal")
+    vim.api.nvim_set_current_win(file_win)
+
+    session.restore_orphans()
+
+    assert(session.is_open(), "orphan should be replaced by a live session")
+    assert(vim.api.nvim_win_is_valid(graph_win), "split should be reused")
+    assert(vim.api.nvim_win_get_buf(graph_win) ~= orphan)
+    assert(not vim.api.nvim_buf_is_valid(orphan), "orphan buffer wiped")
+    assert(vim.api.nvim_get_current_win() == file_win, "focus preserved")
+    local file_buf = vim.api.nvim_win_get_buf(file_win)
+    assert(vim.bo[file_buf].buftype == "", "file window left untouched")
+    local graph_buf = vim.api.nvim_win_get_buf(graph_win)
+    assert(vim.bo[graph_buf].buftype == "terminal", "engine runs in split")
+
+    -- A live session's own terminal is never treated as an orphan.
+    local live_buf = vim.api.nvim_win_get_buf(graph_win)
+    session.restore_orphans()
+    assert(vim.api.nvim_buf_is_valid(live_buf))
+    session.stop()
+    vim.cmd("only")
+end)
+
 test("project_config loads, saves, and applies presets cleanly", function()
     local pc = require("graph.project_config")
     local dir = vim.fn.tempname()
