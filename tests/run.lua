@@ -327,7 +327,7 @@ test("session.restore_orphans revives restored engine terminals", function()
     local graph_win = vim.api.nvim_get_current_win()
     local orphan = vim.api.nvim_create_buf(true, false)
     vim.api.nvim_win_set_buf(graph_win, orphan)
-    vim.fn.jobstart({ bin, "--demo" }, { term = true })
+    require("graph.window").start_terminal({ bin, "--demo" }, {})
     assert(vim.bo[orphan].buftype == "terminal")
     vim.api.nvim_set_current_win(file_win)
 

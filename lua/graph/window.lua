@@ -131,6 +131,23 @@ function M.open(win_cfg, mode_override, reuse_win)
     }
 end
 
+--- Runs `cmd` as a terminal job in the current buffer. Uses
+--- `jobstart(..., { term = true })` on Neovim 0.11+, where `termopen()` is
+--- deprecated, and `termopen()` on 0.10, which lacks the `term` option.
+---@param cmd string[]
+---@param opts table Job options (`on_exit`, etc.).
+---@return integer job_id
+function M.start_terminal(cmd, opts)
+    if vim.fn.has("nvim-0.11") == 1 then
+        return vim.fn.jobstart(
+            cmd,
+            vim.tbl_extend("force", opts, { term = true })
+        )
+    end
+    -- An empty Lua table converts to a list, which `termopen()` rejects.
+    return vim.fn.termopen(cmd, next(opts) and opts or vim.empty_dict())
+end
+
 --- Closes the graph window and deletes its scratch terminal buffer if valid.
 ---@param handle GraphWindowHandle|nil
 function M.close(handle)

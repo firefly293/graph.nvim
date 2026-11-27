@@ -773,8 +773,7 @@ function M.start(opts)
     }
     active_session = session
 
-    local job_id = vim.fn.jobstart(cmd, {
-        term = true,
+    local job_id = window_mod.start_terminal(cmd, {
         on_exit = function()
             vim.schedule(function()
                 drain_events(session)
