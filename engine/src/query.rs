@@ -8,28 +8,42 @@ use ratatui::style::Color;
 use crate::data::{FilterConfig, Graph, GroupRule, Node};
 use crate::theme::parse_hex_color;
 
+/// One whitespace-separated query token.
+struct Token {
+    /// Token text with quotes removed.
+    text: String,
+    /// Whether any part of the token was double-quoted.
+    quoted: bool,
+}
+
 /// Splits `query` into whitespace-separated tokens, respecting double-quoted
 /// substrings (e.g. `path:"my notes/file"`).
-fn tokenize_query(query: &str) -> Vec<String> {
+fn tokenize_query(query: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
+    let mut quoted = false;
     let mut in_quotes = false;
 
     for ch in query.chars() {
         match ch {
             '"' => {
                 in_quotes = !in_quotes;
+                quoted = true;
             }
             c if c.is_whitespace() && !in_quotes => {
                 if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
+                    tokens.push(Token {
+                        text: std::mem::take(&mut cur),
+                        quoted,
+                    });
                 }
+                quoted = false;
             }
             c => cur.push(c),
         }
     }
     if !cur.is_empty() {
-        tokens.push(cur);
+        tokens.push(Token { text: cur, quoted });
     }
     tokens
 }
@@ -143,35 +157,53 @@ impl Term {
 /// A query parsed once and evaluated against many nodes.
 ///
 /// Supports `path:`, `file:`, `tag:`, `group:`, `kind:`, bare substring
-/// tokens, double-quoted values, and `-` negation prefixes; every token must
-/// match (negated tokens must not).
+/// tokens, double-quoted values, and `-` negation prefixes. Space-separated
+/// tokens must all match (negated tokens must not); a standalone, unquoted,
+/// uppercase `OR` separates alternatives, binding looser than AND, so
+/// `a b OR c` means `(a AND b) OR c`.
 #[derive(Debug, Clone, Default)]
 pub struct Query {
-    /// Parsed tokens, all of which must hold.
-    terms: Vec<Term>,
+    /// `OR`-separated alternatives, each a list of AND-ed terms.
+    alternatives: Vec<Vec<Term>>,
 }
 
 impl Query {
-    /// Parses `query` into terms.
+    /// Parses `query` into alternatives of terms. Empty alternatives (from
+    /// leading, trailing, or repeated `OR`) are dropped.
     pub fn parse(query: &str) -> Self {
-        let terms = tokenize_query(query.trim())
-            .iter()
-            .map(|raw| match raw.strip_prefix('-') {
+        let mut alternatives = Vec::new();
+        let mut current = Vec::new();
+        for token in tokenize_query(query.trim()) {
+            if token.text == "OR" && !token.quoted {
+                if !current.is_empty() {
+                    alternatives.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            current.push(match token.text.strip_prefix('-') {
                 Some(rest) if !rest.is_empty() => Term::parse(rest, true),
-                _ => Term::parse(raw, false),
-            })
-            .collect();
-        Self { terms }
+                _ => Term::parse(&token.text, false),
+            });
+        }
+        if !current.is_empty() {
+            alternatives.push(current);
+        }
+        Self { alternatives }
     }
 
     /// Returns `true` when the query has no terms (matches everything).
     pub fn is_empty(&self) -> bool {
-        self.terms.is_empty()
+        self.alternatives.is_empty()
     }
 
-    /// Returns `true` when `node` satisfies every term.
+    /// Returns `true` when `node` satisfies every term of any alternative
+    /// (or the query is empty).
     pub fn matches(&self, node: &Node) -> bool {
-        self.terms.iter().all(|t| t.matches(node) != t.negated)
+        self.is_empty()
+            || self
+                .alternatives
+                .iter()
+                .any(|terms| terms.iter().all(|t| t.matches(node) != t.negated))
     }
 }
 
@@ -360,6 +392,36 @@ mod tests {
         assert!(matches_query(own, "kind:note group:md file:owner"));
         assert!(matches_query(own, "\"notes/rust/ownership\""));
         assert!(!matches_query(own, "-kind:note"));
+    }
+
+    /// Verifies `OR` alternatives, AND-over-OR precedence, and that quoted or
+    /// lowercase `or` stays a literal term.
+    #[test]
+    fn matches_or_alternatives() {
+        let g = sample_graph();
+        let (own, png, life, orphan) =
+            (&g.nodes[0], &g.nodes[1], &g.nodes[2], &g.nodes[3]);
+
+        let q = "kind:attachment OR tag:archive";
+        assert!(!matches_query(own, q));
+        assert!(matches_query(png, q));
+        assert!(matches_query(life, q));
+        assert!(!matches_query(orphan, q));
+
+        // AND binds tighter: (tag:rust -tag:archive) OR file:orphan.
+        let q = "tag:rust -tag:archive OR file:orphan";
+        assert!(matches_query(own, q));
+        assert!(!matches_query(life, q));
+        assert!(matches_query(orphan, q));
+
+        // Leading/trailing/repeated OR are ignored; bare OR matches all.
+        assert!(matches_query(png, "OR OR kind:attachment OR"));
+        assert!(matches_query(png, "OR"));
+
+        // Quoted or lowercase `or` is a literal substring term.
+        assert!(matches_query(orphan, "\"OR\""));
+        assert!(!matches_query(png, "\"OR\""));
+        assert!(!matches_query(png, "kind:attachment or tag:archive"));
     }
 
     /// Verifies ordered `GroupRule` evaluation and disabled rule skipping.

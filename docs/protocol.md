@@ -230,14 +230,19 @@ positions intact:
 | `local_graph` | `boolean` | `false` | Restrict view to the N-hop neighborhood around the anchor node. |
 | `local_depth` | `integer` | `1` | BFS neighborhood depth (`1..=6`) when `local_graph` is enabled. |
 
-Query DSL terms are space-separated (AND), support `OR`, quoting
-(`path:"my notes/"`), and `-` negation (`-tag:archive`):
+Query DSL terms are space-separated (AND) and support quoting
+(`path:"my notes/"`) and `-` negation (`-tag:archive`). A standalone uppercase
+`OR` separates alternatives and binds looser than AND, so
+`kind:test OR tag:core -tag:draft` means
+`kind:test OR (tag:core AND NOT tag:draft)`. Quoted (`"OR"`) or lowercase `or`
+is matched as plain text. All matching is case-insensitive substring matching:
 
-- `path:<substr>` — substring match on `id` or `subtitle`
-- `tag:<tag>` — exact or prefix tag match (`tag:project` matches `project/ui`)
-- `group:<name>` — match node `group`
-- `kind:<name>` — match node `kind`
-- `[key:val]` or bare text — substring match on `id`, `label`, `subtitle`, `tags`
+- `path:<substr>` — `id`, `subtitle`, or `parent`
+- `file:<substr>` — `label` or `id`
+- `tag:<substr>` — any tag (leading `#` ignored; `tag:project` matches `project/ui`)
+- `group:<substr>` — node `group`
+- `kind:<substr>` — node `kind`
+- bare text — `id`, `label`, `subtitle`, `kind`, `group`, or tags
 
 ### 3.8 `config.groups` (`GroupRule[]`) & `config.provider` (`ProviderMeta`)
 

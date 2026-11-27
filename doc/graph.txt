@@ -201,8 +201,12 @@ Per-project persistence resolves with precedence (low -> high):
 `< provider.defaults_for_root() < call opts.config`
 
 Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
-- Space-separated terms act as AND; `OR` combines clauses; `-term` negates.
-- Prefixes: `path:<substr>`, `tag:<prefix>`, `group:<name>`, `kind:<name>`.
+- Space-separated terms act as AND; `-term` negates.
+- A standalone uppercase `OR` separates alternatives and binds looser than
+  AND: `kind:test OR tag:core -tag:draft`. Quoted `"OR"` or lowercase `or`
+  is plain text.
+- Prefixes (case-insensitive substring): `path:`, `file:`, `tag:`, `group:`,
+  `kind:`. Bare text searches id, label, subtitle, kind, group, and tags.
 - Quotes preserve spaces: `path:"my notes/"`.
 
 ==============================================================================
