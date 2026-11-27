@@ -180,6 +180,8 @@
         "theme": {
             "type": "object",
             "properties": {
+                "bg": { "type": "string" },
+                "terminal_bg": { "type": "boolean" },
                 "accent": { "type": "string" },
                 "accent2": { "type": "string" },
                 "edge": { "type": "string" },

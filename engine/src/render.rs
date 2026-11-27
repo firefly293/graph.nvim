@@ -111,7 +111,7 @@ pub fn render(app: &mut App, area: Rect, buf: &mut Buffer) {
     };
 
     Clear.render(area, buf);
-    buf.set_style(area, Style::new().bg(app.theme.bg));
+    buf.set_style(area, Style::new().bg(app.theme.canvas_bg));
 
     match layout {
         FrameMode::Framed {
@@ -175,27 +175,28 @@ fn render_frame_border(
     border_type: BorderType,
     buf: &mut Buffer,
 ) {
-    let border_style = Style::new().fg(app.theme.border).bg(app.theme.bg);
+    let border_style =
+        Style::new().fg(app.theme.border).bg(app.theme.canvas_bg);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(border_type)
         .border_style(border_style)
-        .style(Style::new().bg(app.theme.bg));
+        .style(Style::new().bg(app.theme.canvas_bg));
 
     if app.ui.show_header {
-        block = block.title_top(build_top_left_line(app, app.theme.bg));
-        let top_right = build_top_right_line(app, app.theme.bg);
+        block = block.title_top(build_top_left_line(app, app.theme.canvas_bg));
+        let top_right = build_top_right_line(app, app.theme.canvas_bg);
         if !top_right.spans.is_empty() {
             block = block.title_top(top_right.right_aligned());
         }
     }
 
     if app.ui.show_footer {
-        let bottom_left = build_bottom_left_line(app, app.theme.bg);
+        let bottom_left = build_bottom_left_line(app, app.theme.canvas_bg);
         if !bottom_left.spans.is_empty() {
             block = block.title_bottom(bottom_left);
         }
-        let bottom_right = build_bottom_right_line(app, app.theme.bg);
+        let bottom_right = build_bottom_right_line(app, app.theme.canvas_bg);
         if !bottom_right.spans.is_empty() {
             block = block.title_bottom(bottom_right.right_aligned());
         }
@@ -356,7 +357,7 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
 
     let canvas = Canvas::default()
         .marker(app.ui.marker.to_ratatui())
-        .background_color(app.theme.bg)
+        .background_color(app.theme.canvas_bg)
         .x_bounds(x_bounds)
         .y_bounds(y_bounds)
         .paint(|ctx| {

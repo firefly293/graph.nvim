@@ -193,7 +193,8 @@ All color fields accept `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex strings.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `bg`, `fg`, `dim` | `string?` | Canvas background, primary foreground, and muted foreground. |
+| `bg`, `fg`, `dim` | `string?` | Canvas background (also the blend target for derived/dimmed colors), primary foreground, and muted foreground. |
+| `terminal_bg` | `bool?` | Paint the canvas, frame, and titles with the terminal's default background instead of `bg` (default `false`). `bg` remains the blend target. |
 | `accent`, `accent2` | `string?` | Active node accent and focused/selected highlight accent. |
 | `edge`, `edge_active` | `string?` | Resting edge color and focused-edge highlight color. |
 | `border`, `grid`, `halo` | `string?` | Outer border, background dot grid, and active-node halo colors. |

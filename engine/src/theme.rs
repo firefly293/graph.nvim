@@ -30,8 +30,12 @@ const DEFAULT_LABEL_DIM_FACTOR: f32 = 0.22;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
-    /// Canvas background hex color.
+    /// Canvas background hex color (also the blend target for dimming).
     pub bg: Option<String>,
+    /// Paints the canvas with the terminal's default background instead of
+    /// `bg`, so the host (e.g. a Neovim window highlight) shows through. `bg`
+    /// is still used as the blend target for derived colors.
+    pub terminal_bg: Option<bool>,
     /// Primary foreground hex color.
     pub fg: Option<String>,
     /// Muted text/element hex color.
@@ -83,8 +87,11 @@ pub struct ThemeConfig {
 /// Resolved color theme used by the terminal renderer.
 #[derive(Debug, Clone)]
 pub struct Theme {
-    /// Canvas background color.
+    /// Background reference color used for blending derived colors.
     pub bg: Color,
+    /// Color painted behind the canvas, frame, and titles (`bg`, or
+    /// `Color::Reset` when `terminal_bg` is enabled).
+    pub canvas_bg: Color,
     /// Primary foreground color.
     pub fg: Color,
     /// Muted foreground color.
@@ -147,6 +154,7 @@ impl Default for Theme {
 
         Self {
             bg,
+            canvas_bg: bg,
             fg,
             dim,
             accent,
@@ -179,6 +187,11 @@ impl Theme {
         let defaults = Self::default();
 
         let bg = parse_opt(config.bg.as_deref()).unwrap_or(defaults.bg);
+        let canvas_bg = if config.terminal_bg.unwrap_or(false) {
+            Color::Reset
+        } else {
+            bg
+        };
         let fg = parse_opt(config.fg.as_deref()).unwrap_or(defaults.fg);
         let dim = parse_opt(config.dim.as_deref()).unwrap_or(defaults.dim);
         let accent =
@@ -239,6 +252,7 @@ impl Theme {
 
         Self {
             bg,
+            canvas_bg,
             fg,
             dim,
             accent,
@@ -481,6 +495,7 @@ mod tests {
 
         let theme = Theme::from_config(&cfg);
         assert_eq!(theme.bg, Color::Rgb(0, 0, 0));
+        assert_eq!(theme.canvas_bg, Color::Rgb(0, 0, 0));
         assert_eq!(theme.fg, Color::Rgb(255, 255, 255));
         assert_eq!(theme.edge, Color::Rgb(128, 128, 128));
         assert_eq!(theme.edge_active, Color::Rgb(0, 255, 0));
@@ -539,6 +554,24 @@ mod tests {
         assert_eq!(theme.edge_dim_factor, 0.0);
         assert_eq!(theme.node_dim_factor, DEFAULT_NODE_DIM_FACTOR);
         assert_eq!(theme.label_dim_factor, DEFAULT_LABEL_DIM_FACTOR);
+    }
+
+    /// Verifies `terminal_bg` paints the canvas with the terminal default while
+    /// derived colors still blend toward `bg`.
+    #[test]
+    fn terminal_bg_keeps_blend_reference() {
+        let cfg = ThemeConfig {
+            bg: Some("#000000".into()),
+            fg: Some("#ffffff".into()),
+            terminal_bg: Some(true),
+            edge_mix: Some(0.5),
+            ..ThemeConfig::default()
+        };
+        let theme = Theme::from_config(&cfg);
+        assert_eq!(theme.canvas_bg, Color::Reset);
+        assert_eq!(theme.bg, Color::Rgb(0, 0, 0));
+        assert_eq!(theme.edge, Color::Rgb(128, 128, 128));
+        assert_eq!(theme.badge_fg, Color::Rgb(0, 0, 0));
     }
 
     /// Verifies `border`, `grid`, and `halo` overrides and defaults.
