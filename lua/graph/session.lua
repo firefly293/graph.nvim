@@ -216,12 +216,13 @@ local function handle_engine_event(session, ev)
                 extra[p_name] = session.cfg[p_name]
             end
         end
-        local saved, err = project_config.save(
-            scope,
-            session.root,
-            ev.config or {},
-            extra
-        )
+        local payload = ev.config or {}
+        -- The drawer cannot edit the theme; the engine's copy is the
+        -- colorscheme-resolved palette, which would freeze colors (and
+        -- defeat `sync_colorscheme`) if persisted. Keep the file's own theme.
+        payload.theme = nil
+        local saved, err =
+            project_config.save(scope, session.root, payload, extra)
         if saved then
             vim.notify("graph.nvim: saved " .. saved, vim.log.levels.INFO)
         else
