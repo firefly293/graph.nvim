@@ -187,8 +187,8 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `drawer_width` | `integer` | `34` | Column width of the collapsible right-side control drawer (`c`). |
 | `label_decollide` | `boolean` | `true` | Hide lower-priority screen-space overlapping labels when crowded. |
 | `arrow_position` | `string` | `"end"` | Arrowhead placement on directed edges: `"end"` (tip clear of the target node), `"middle"` (never occluded), or `"both"`. |
-| `arrow_size` | `number` | `1.0` | Arrowhead size multiplier (`0.5..=3.0`). Arrowheads shrink to fit short edges. |
-| `edge_direction_colors` | `boolean` | `true` | Color the focused node's outgoing/incoming directed edges with `theme.edge_out` / `theme.edge_in`. |
+| `arrow_size` | `number` | `1.0` | Arrowhead size multiplier (`0.5..=3.0`). Arrowheads cover at most ~25% of the visible edge, shrinking (and hiding) as edges get short when zoomed out. |
+| `edge_direction_colors` | `boolean` | `false` | Color the focused node's outgoing/incoming directed edges with `theme.edge_out` / `theme.edge_in`. |
 | `edge_taper` | `boolean` | `false` | Fade directed edges from dim at the source to bright at the target. |
 | `edge_flow` | `string` | `"off"` | Animated particles flowing source -> target: `"off"`, `"focus"` (focused node's directed edges), or `"all"`. Redraws at up to 30 FPS while active. |
 | `flow_speed` | `number` | `8.0` | Flow particle speed in terminal columns per second. |

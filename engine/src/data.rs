@@ -442,7 +442,7 @@ impl Default for UiConfig {
             label_decollide: true,
             arrow_position: ArrowPosition::End,
             arrow_size: 1.0,
-            edge_direction_colors: true,
+            edge_direction_colors: false,
             edge_taper: false,
             edge_flow: EdgeFlow::Off,
             flow_speed: 8.0,

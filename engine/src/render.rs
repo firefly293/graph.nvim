@@ -44,19 +44,20 @@ const DISC_EDGE_GAP_DOTS: f32 = 1.5;
 const DISC_RING_GAP_DOTS: f64 = 2.0;
 
 /// Gap in sub-cell points between an end arrowhead's tip and the target rim.
-const ARROW_CLEARANCE_DOTS: f32 = 2.0;
+const ARROW_CLEARANCE_DOTS: f32 = 1.5;
 
 /// Arrowhead length in sub-cell points at `ui.arrow_size = 1.0`.
-const ARROW_LEN_DOTS: f32 = 5.0;
+const ARROW_LEN_DOTS: f32 = 4.0;
 
 /// Arrowhead half-width as a fraction of its length.
-const ARROW_WIDTH_RATIO: f32 = 0.3;
+const ARROW_WIDTH_RATIO: f32 = 0.28;
 
 /// Arrowheads shorter than this many sub-cell points are skipped.
 const MIN_ARROW_DOTS: f32 = 2.0;
 
-/// Brightening toward `fg` applied to resting (unfocused) arrowheads.
-const ARROW_REST_BOOST: f32 = 0.3;
+/// Maximum fraction of an edge's visible length an arrowhead may cover, so
+/// arrowheads shrink (and eventually hide) as edges shorten when zoomed out.
+const ARROW_MAX_EDGE_FRACTION: f32 = 0.25;
 
 /// Dimming toward `bg` at the source end of tapered edges.
 const TAPER_START_DIM: f32 = 0.7;
@@ -745,12 +746,10 @@ fn draw_edge_markers(
     }
     let mut painted = false;
     let dot = dot_size(app);
-    let head_color = if item.incident {
-        item.color
-    } else if app.ui.edge_taper {
+    let head_color = if app.ui.edge_taper && !item.incident {
         taper_color(app, item.color, 1.0)
     } else {
-        mix(item.color, app.theme.fg, ARROW_REST_BOOST)
+        item.color
     };
 
     let flow_on = match app.ui.edge_flow {
@@ -781,13 +780,13 @@ fn draw_edge_markers(
 
     if app.ui.show_arrows {
         let size = app.ui.arrow_size.clamp(0.5, 3.0);
+        let len =
+            (dot * ARROW_LEN_DOTS * size).min(g.len * ARROW_MAX_EDGE_FRACTION);
         let mut tips = Vec::with_capacity(2);
         if g.end_arrow {
-            let len = (dot * ARROW_LEN_DOTS * size).min(g.len);
             tips.push((g.end, len));
         }
         if app.ui.arrow_position != ArrowPosition::End {
-            let len = (dot * ARROW_LEN_DOTS * size).min(g.len * 0.5);
             let half = g.len * 0.5 + len * 0.5;
             let tip = (g.start.0 + g.dir.0 * half, g.start.1 + g.dir.1 * half);
             tips.push((tip, len));
@@ -1716,7 +1715,10 @@ mod tests {
     /// and fall back to `edge_active` when direction colors are disabled.
     #[test]
     fn focused_directed_edges_use_in_out_colors() {
-        let ui = serde_json::json!({ "show_grid": false });
+        let ui = serde_json::json!({
+            "show_grid": false,
+            "edge_direction_colors": true
+        });
         let mut app = directed_line_app(ui);
         app.apply_command(crate::data::EngineCommand::FocusNode {
             id: "a".to_string(),

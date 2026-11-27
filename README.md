@@ -183,7 +183,7 @@ require("graph").setup({
             label_decollide = true,
             arrow_position = "end", -- "end" | "middle" | "both"
             arrow_size = 1.0,
-            edge_direction_colors = true, -- focused out/in edge colors
+            edge_direction_colors = false, -- focused out/in edge colors
             edge_taper = false, -- dim source -> bright target
             edge_flow = "off", -- "off" | "focus" | "all" (animated)
             show_grid = true,
