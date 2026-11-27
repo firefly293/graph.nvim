@@ -187,6 +187,7 @@ require("graph").setup({
             edge_taper = false, -- dim source -> bright target
             edge_flow = "off", -- "off" | "focus" | "all" (animated)
             show_grid = true,
+            show_border = true, -- outer frame (toggle: drawer Display tab)
         },
         theme = {
             -- Optional hex overrides layered over active Neovim colorscheme.

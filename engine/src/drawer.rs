@@ -116,7 +116,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 13,
+        DrawerTab::Display => 14,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -590,8 +590,9 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
             };
         }
         3 => app.ui.show_grid = !app.ui.show_grid,
-        4 => app.ui.show_arrows = !app.ui.show_arrows,
-        5 => {
+        4 => app.ui.show_border = !app.ui.show_border,
+        5 => app.ui.show_arrows = !app.ui.show_arrows,
+        6 => {
             const POSITIONS: [ArrowPosition; 3] = [
                 ArrowPosition::End,
                 ArrowPosition::Middle,
@@ -600,24 +601,24 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
             app.ui.arrow_position =
                 cycle_value(&POSITIONS, app.ui.arrow_position, dir);
         }
-        6 => {
+        7 => {
             app.ui.arrow_size = (app.ui.arrow_size + 0.25 * d).clamp(0.5, 3.0);
         }
-        7 => app.ui.edge_direction_colors = !app.ui.edge_direction_colors,
-        8 => app.ui.edge_taper = !app.ui.edge_taper,
-        9 => {
+        8 => app.ui.edge_direction_colors = !app.ui.edge_direction_colors,
+        9 => app.ui.edge_taper = !app.ui.edge_taper,
+        10 => {
             const FLOWS: [EdgeFlow; 3] =
                 [EdgeFlow::Off, EdgeFlow::Focus, EdgeFlow::All];
             app.ui.edge_flow = cycle_value(&FLOWS, app.ui.edge_flow, dir);
         }
-        10 => {
+        11 => {
             app.ui.flow_speed = (app.ui.flow_speed + 1.0 * d).clamp(1.0, 40.0);
         }
-        11 => {
+        12 => {
             app.ui.node_base_radius =
                 (app.ui.node_base_radius + 0.1 * d).clamp(0.2, 2.5);
         }
-        12 => {
+        13 => {
             app.ui.label_zoom_threshold =
                 (app.ui.label_zoom_threshold + 0.05 * d).clamp(0.05, 3.0);
         }
@@ -937,6 +938,10 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 Span::styled("Background grid", fg),
             ]));
             out.push(Line::from(vec![
+                check(app.ui.show_border),
+                Span::styled("Frame border", fg),
+            ]));
+            out.push(Line::from(vec![
                 check(app.ui.show_arrows),
                 Span::styled("Directed arrows", fg),
             ]));
@@ -1110,6 +1115,29 @@ mod tests {
         app.drawer.selected = 4;
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.visible_count(), 2);
+    }
+
+    /// Verifies the Display tab toggles the outer frame border, and that the
+    /// change is included in saved config.
+    #[test]
+    fn drawer_display_toggles_frame_border() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.drawer.tab, DrawerTab::Display);
+        assert!(app.ui.show_border);
+
+        app.drawer.selected = 4;
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.ui.show_border);
+
+        press(&mut app, KeyCode::Char('S'));
+        let events = app.take_events();
+        assert!(matches!(
+            &events[0],
+            EngineEvent::SaveConfig { config, .. }
+                if config["ui"]["show_border"] == false
+        ));
     }
 
     /// Verifies adding, editing, cycling color, and saving group rules.
