@@ -1,21 +1,22 @@
 //! Terminal canvas and chrome renderer using Ratatui.
 //!
 //! Renders an optional hairline Neovim-style frame with embedded metadata,
-//! four canvas layers (dot grid, edges, styled nodes/halos, and labels), and a
+//! layered canvas (dot grid, resting and focused edges, styled nodes/halos,
+//! and labels), and a
 //! centered help overlay.
 
 use std::cmp::Reverse;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Circle, Line as Segment, Points};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode};
-use crate::data::{BorderStyle, LabelMode, LabelPosition, NodeStyle};
+use crate::data::{BorderStyle, Edge, LabelMode, LabelPosition, NodeStyle};
 use crate::drawer;
 use crate::query::resolve_group_color;
 use crate::search::search_nodes;
@@ -348,7 +349,8 @@ fn build_bottom_right_line(
     Line::from(spans)
 }
 
-/// Renders the four-layer graph [`Canvas`] (dot grid, edges, nodes, labels).
+/// Renders the layered graph [`Canvas`] (dot grid, resting edges, focused
+/// edges, nodes, labels).
 fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
     let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
     let focus = app.focus_node();
@@ -370,7 +372,13 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 ctx.layer();
             }
 
-            // Layer 1: Edges and optional directed arrowheads.
+            // Layer 1: Resting/dimmed edges and arrowheads.
+            //
+            // Braille cells carry a single foreground color, so edges incident
+            // to the focused node are deferred to their own layer above. Each
+            // shared cell then shows only the highlighted edge's dots instead
+            // of tinting crossing edges or being recolored by later edges.
+            let mut highlighted = Vec::new();
             for edge in &app.graph.edges {
                 if edge.a >= node_count
                     || edge.b >= node_count
@@ -379,71 +387,30 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 {
                     continue;
                 }
-                let (x1, y1) = app.sim.pos(edge.a);
-                let (x2, y2) = app.sim.pos(edge.b);
+                if focus == Some(edge.a) || focus == Some(edge.b) {
+                    highlighted.push(edge);
+                    continue;
+                }
                 let base = edge.color.unwrap_or(app.theme.edge);
-                let color = if focus == Some(edge.a) || focus == Some(edge.b) {
-                    app.theme.edge_active
-                } else if focus.is_some() {
+                let color = if focus.is_some() {
                     mix(base, app.theme.bg, app.theme.edge_dim_factor)
                 } else {
                     base
                 };
-                ctx.draw(&Segment {
-                    x1: f64::from(x1),
-                    y1: f64::from(y1),
-                    x2: f64::from(x2),
-                    y2: f64::from(y2),
-                    color,
-                });
-
-                if edge.directed
-                    && app.ui.show_arrows
-                    && let Some(from_idx) = edge.dir_from
-                {
-                    let to_idx =
-                        if from_idx == edge.a { edge.b } else { edge.a };
-                    let (fx, fy) = app.sim.pos(from_idx);
-                    let (tx, ty) = app.sim.pos(to_idx);
-                    let dx = tx - fx;
-                    let dy = ty - fy;
-                    let dist = dx.hypot(dy);
-                    let target_r = app.node_radius(to_idx);
-                    let min_dist = target_r + app.camera.scale * 1.5;
-                    if dist > min_dist && dist > 1e-4 {
-                        let ux = dx / dist;
-                        let uy = dy / dist;
-                        let tip_off = target_r + app.camera.scale * 0.35;
-                        let tip_x = tx - ux * tip_off;
-                        let tip_y = ty - uy * tip_off;
-                        let wing = app.camera.scale * 1.35;
-                        let cos_a = 0.883_f32;
-                        let sin_a = 0.469_f32;
-                        let lx = tip_x - (ux * cos_a - uy * sin_a) * wing;
-                        let ly = tip_y - (ux * sin_a + uy * cos_a) * wing;
-                        let rx = tip_x - (ux * cos_a + uy * sin_a) * wing;
-                        let ry = tip_y - (-ux * sin_a + uy * cos_a) * wing;
-                        ctx.draw(&Segment {
-                            x1: f64::from(tip_x),
-                            y1: f64::from(tip_y),
-                            x2: f64::from(lx),
-                            y2: f64::from(ly),
-                            color,
-                        });
-                        ctx.draw(&Segment {
-                            x1: f64::from(tip_x),
-                            y1: f64::from(tip_y),
-                            x2: f64::from(rx),
-                            y2: f64::from(ry),
-                            color,
-                        });
-                    }
-                }
+                draw_edge(ctx, app, edge, color);
             }
 
             ctx.layer();
 
-            // Layer 2: Halos, filled/ring nodes, and pinned markers.
+            // Layer 2: Edges incident to the focused node.
+            if !highlighted.is_empty() {
+                for edge in highlighted {
+                    draw_edge(ctx, app, edge, app.theme.edge_active);
+                }
+                ctx.layer();
+            }
+
+            // Layer 3: Halos, filled/ring nodes, and pinned markers.
             for (i, node) in app.graph.nodes.iter().enumerate() {
                 if !app.is_visible(i) {
                     continue;
@@ -537,11 +504,68 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
 
             ctx.layer();
 
-            // Layer 3: Labels (priority-ordered + optional de-collision).
+            // Layer 4: Labels (priority-ordered + optional de-collision).
             draw_labels_layer(ctx, app, canvas_area, x_bounds, y_bounds, focus);
         });
 
     canvas.render(canvas_area, buf);
+}
+
+/// Draws `edge` as a Braille segment plus an optional directed arrowhead.
+fn draw_edge(
+    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+    app: &App,
+    edge: &Edge,
+    color: Color,
+) {
+    let (x1, y1) = app.sim.pos(edge.a);
+    let (x2, y2) = app.sim.pos(edge.b);
+    ctx.draw(&Segment {
+        x1: f64::from(x1),
+        y1: f64::from(y1),
+        x2: f64::from(x2),
+        y2: f64::from(y2),
+        color,
+    });
+
+    if !edge.directed || !app.ui.show_arrows {
+        return;
+    }
+    let Some(from_idx) = edge.dir_from else {
+        return;
+    };
+    let to_idx = if from_idx == edge.a { edge.b } else { edge.a };
+    let (fx, fy) = app.sim.pos(from_idx);
+    let (tx, ty) = app.sim.pos(to_idx);
+    let dx = tx - fx;
+    let dy = ty - fy;
+    let dist = dx.hypot(dy);
+    let target_r = app.node_radius(to_idx);
+    let min_dist = target_r + app.camera.scale * 1.5;
+    if dist <= min_dist || dist <= 1e-4 {
+        return;
+    }
+    let ux = dx / dist;
+    let uy = dy / dist;
+    let tip_off = target_r + app.camera.scale * 0.35;
+    let tip_x = tx - ux * tip_off;
+    let tip_y = ty - uy * tip_off;
+    let wing = app.camera.scale * 1.35;
+    let cos_a = 0.883_f32;
+    let sin_a = 0.469_f32;
+    let lx = tip_x - (ux * cos_a - uy * sin_a) * wing;
+    let ly = tip_y - (ux * sin_a + uy * cos_a) * wing;
+    let rx = tip_x - (ux * cos_a + uy * sin_a) * wing;
+    let ry = tip_y - (-ux * sin_a + uy * cos_a) * wing;
+    for (wx, wy) in [(lx, ly), (rx, ry)] {
+        ctx.draw(&Segment {
+            x1: f64::from(tip_x),
+            y1: f64::from(tip_y),
+            x2: f64::from(wx),
+            y2: f64::from(wy),
+            color,
+        });
+    }
 }
 
 /// Ordering key ranking which node labels win screen-space when crowded.
@@ -1053,6 +1077,83 @@ mod tests {
         let mut app = App::new(input, false);
         let buf = render_to_buffer(&mut app, 70, 22);
         assert!(row_text(&buf, 0).contains(&app.ui.title));
+    }
+
+    /// Verifies focused edges own every Braille cell they cross: no gaps from
+    /// later-drawn edges and no tinting of crossing edges' dots.
+    #[test]
+    fn focused_edges_render_above_crossing_edges() {
+        for edges in [
+            serde_json::json!([["a", "b"], ["c", "d"]]),
+            serde_json::json!([["c", "d"], ["a", "b"]]),
+        ] {
+            let edges: Vec<_> = edges
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| serde_json::json!({ "source": e[0], "target": e[1] }))
+                .collect();
+            let input: GraphInput = serde_json::from_value(serde_json::json!({
+                "nodes": [
+                    { "id": "a", "x": -20.0, "y": 0.3, "pinned": true },
+                    { "id": "b", "x": 20.0, "y": 0.3, "pinned": true },
+                    { "id": "c", "x": 0.3, "y": -12.0, "pinned": true },
+                    { "id": "d", "x": 0.3, "y": 12.0, "pinned": true }
+                ],
+                "edges": edges,
+                "config": {
+                    "camera": {
+                        "initial_x": 0.0,
+                        "initial_y": 0.0,
+                        "initial_scale": 1.0
+                    },
+                    "ui": { "show_grid": false, "label_mode": "focus" }
+                }
+            }))
+            .unwrap();
+            let mut app = App::new(input, false);
+            app.apply_command(crate::data::EngineCommand::FocusNode {
+                id: "a".to_string(),
+                center: false,
+            });
+            let active = app.theme.edge_active;
+            let buf = render_to_buffer(&mut app, 80, 30);
+
+            let active_cells: Vec<(u16, u16)> = buf
+                .area
+                .positions()
+                .filter(|&p| {
+                    let cell = &buf[p];
+                    cell.fg == active
+                        && cell
+                            .symbol()
+                            .chars()
+                            .all(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                })
+                .map(|p| (p.x, p.y))
+                .collect();
+            let row = active_cells[0].1;
+            assert!(
+                active_cells.iter().all(|&(_, y)| y == row),
+                "highlight leaked off the focused edge's row"
+            );
+
+            // Contiguous run across the middle of the edge (away from node
+            // orbs and labels), including the crossing column.
+            let cols: Vec<u16> = active_cells.iter().map(|&(x, _)| x).collect();
+            let (lo, hi) = (cols[0], *cols.last().unwrap());
+            let mid = (lo + hi) / 2;
+            let pattern = buf[(mid - 8, row)].symbol().to_string();
+            for x in (mid - 8)..=(mid + 8) {
+                let cell = &buf[(x, row)];
+                assert_eq!(cell.fg, active, "gap in focused edge at col {x}");
+                assert_eq!(
+                    cell.symbol(),
+                    pattern,
+                    "crossing edge dots merged into focused cell at col {x}"
+                );
+            }
+        }
     }
 
     #[test]
