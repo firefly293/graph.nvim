@@ -118,11 +118,59 @@ test("theme.extract and theme.resolve respect explicit overrides", function()
     local resolved = theme.resolve(cfg)
     assert(resolved.bg == "#0f111a")
     assert(resolved.accent == "#ff00ff")
+    assert(resolved.terminal_bg == true)
+
+    cfg.engine.theme.bg = "#123456"
+    local pinned_bg = theme.resolve(cfg)
+    assert(pinned_bg.bg == "#123456")
+    assert(pinned_bg.terminal_bg == nil)
+    cfg.engine.theme.bg = nil
 
     cfg.live.sync_colorscheme = false
     local no_sync = theme.resolve(cfg)
     assert(no_sync.bg == nil)
+    assert(no_sync.terminal_bg == nil)
     assert(no_sync.accent == "#ff00ff")
+end)
+
+test("theme.extract follows the graph window's highlight group", function()
+    local theme = require("graph.theme")
+
+    vim.api.nvim_set_hl(0, "Normal", { fg = 0xc8d3f5, bg = 0x0f111a })
+    vim.api.nvim_set_hl(0, "NormalFloat", { bg = 0x222436 })
+    vim.api.nvim_set_hl(0, "GraphTestNormal", { bg = 0x333333 })
+
+    local buf = vim.api.nvim_create_buf(false, true)
+    local float = vim.api.nvim_open_win(buf, false, {
+        relative = "editor",
+        width = 10,
+        height = 3,
+        row = 0,
+        col = 0,
+    })
+    assert(theme.window_group(float) == "NormalFloat")
+    local float_theme = theme.extract(float)
+    assert(float_theme.bg == "#222436")
+    -- Missing `fg` on NormalFloat falls back to Normal, as Neovim renders it.
+    assert(float_theme.fg == "#c8d3f5")
+
+    vim.wo[float].winhighlight = "Normal:GraphTestNormal"
+    assert(theme.extract(float).bg == "#333333")
+    vim.wo[float].winhighlight = "NormalFloat:GraphTestNormal"
+    assert(theme.extract(float).bg == "#333333")
+    vim.api.nvim_win_close(float, true)
+
+    assert(theme.extract(vim.api.nvim_get_current_win()).bg == "#0f111a")
+
+    vim.o.background = "light"
+    vim.api.nvim_set_hl(0, "Normal", {})
+    vim.api.nvim_set_hl(0, "NormalFloat", {})
+    local transparent = theme.extract()
+    assert(transparent.bg == "#f5f5f5")
+    assert(transparent.fg == "#1f2335")
+    vim.o.background = "dark"
+    vim.api.nvim_set_hl(0, "Normal", {})
+    assert(theme.extract().bg == "#16161e")
 end)
 
 test("providers registry registers and resolves custom providers", function()

@@ -39,13 +39,49 @@ local function first(...)
     return nil
 end
 
+--- Blend-reference colors used when the colorscheme leaves `Normal`
+--- transparent (no `bg`/`fg`), keyed by `vim.o.background`.
+local FALLBACK = {
+    dark = { bg = "#16161e", fg = "#c0caf5" },
+    light = { bg = "#f5f5f5", fg = "#1f2335" },
+}
+
+--- Returns the highlight group Neovim uses for default-colored cells in `win`,
+--- honoring floating windows (`NormalFloat`) and `'winhighlight'` remaps.
+---@param win integer|nil
+---@return string
+function M.window_group(win)
+    if not win or not vim.api.nvim_win_is_valid(win) then
+        return "Normal"
+    end
+    local is_float = vim.api.nvim_win_get_config(win).relative ~= ""
+    local remap = {}
+    for entry in vim.wo[win].winhighlight:gmatch("[^,]+") do
+        local from, to = entry:match("^%s*([^:%s]+):%s*(%S+)")
+        if from then
+            remap[from] = to
+        end
+    end
+    if is_float and remap.NormalFloat then
+        return remap.NormalFloat
+    end
+    if remap.Normal then
+        return remap.Normal
+    end
+    return is_float and "NormalFloat" or "Normal"
+end
+
 --- Extracts available `#rrggbb` colors from the active Neovim colorscheme.
 ---
---- Missing groups or terminal-default (`nil`) colors are omitted so the Rust
+--- `bg`/`fg` come from the highlight group backing `win` (falling back to
+--- `Normal`, as Neovim does), or from a `vim.o.background` default when the
+--- colorscheme is transparent. Other missing groups are omitted so the Rust
 --- engine falls back cleanly to its built-in defaults.
+---@param win integer|nil Graph window used to pick `Normal`/`NormalFloat`.
 ---@return table
-function M.extract()
+function M.extract(win)
     local normal = get_hl("Normal")
+    local base = get_hl(M.window_group(win))
     local comment = get_hl("Comment")
     local func = get_hl("Function")
     local special = get_hl("Special")
@@ -55,10 +91,11 @@ function M.extract()
     local border = get_hl("FloatBorder")
     local separator = get_hl("WinSeparator")
     local status = get_hl("StatusLine")
+    local fallback = FALLBACK[vim.o.background] or FALLBACK.dark
 
     local extracted = {
-        bg = normal.bg,
-        fg = normal.fg,
+        bg = first(base.bg, normal.bg, fallback.bg),
+        fg = first(base.fg, normal.fg, fallback.fg),
         dim = comment.fg,
         accent = first(func.fg, info.fg, special.fg),
         accent2 = first(constant.fg, warn.fg, special.fg),
@@ -80,14 +117,24 @@ end
 --- Resolves the final `ThemeConfig` table for `cfg`, layering explicit
 --- `cfg.engine.theme` overrides on top of extracted Neovim highlights when
 --- `cfg.live.sync_colorscheme` is enabled.
+---
+--- When syncing without an explicit `bg`, enables `terminal_bg` so Neovim
+--- paints the canvas with the graph window's own highlight (including
+--- transparency and `'winblend'`), keeping the extracted `bg` only as the
+--- blend target for derived colors.
 ---@param cfg GraphConfig
+---@param win integer|nil Graph window used to pick `Normal`/`NormalFloat`.
 ---@return table
-function M.resolve(cfg)
+function M.resolve(cfg, win)
     local explicit = vim.deepcopy((cfg.engine and cfg.engine.theme) or {})
-    if cfg.live and cfg.live.sync_colorscheme then
-        return vim.tbl_deep_extend("force", M.extract(), explicit)
+    if not (cfg.live and cfg.live.sync_colorscheme) then
+        return explicit
     end
-    return explicit
+    local resolved = vim.tbl_deep_extend("force", M.extract(win), explicit)
+    if explicit.bg == nil and resolved.terminal_bg == nil then
+        resolved.terminal_bg = true
+    end
+    return resolved
 end
 
 return M

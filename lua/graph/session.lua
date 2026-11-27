@@ -30,6 +30,7 @@ local uv = vim.uv or vim.loop
 ---@field save_timer userdata|nil Debounce timer for `BufWritePost` rescans.
 ---@field augroup integer|nil Autocmd group ID for live hooks.
 ---@field hover_augroup integer|nil Autocmd group ID scoping mousemoveevent.
+---@field theme_augroup integer|nil Autocmd group ID for colorscheme sync.
 ---@field prev_mousemoveevent boolean|nil Original `vim.o.mousemoveevent` value.
 ---@field scan_cache table Per-session mtime/file cache for incremental scans.
 ---@field scan_gen integer Generation token cancelling stale async scans.
@@ -100,13 +101,13 @@ end
 --- when Neovim draws its own floating window border.
 ---@param cfg GraphConfig
 ---@param provider GraphProvider|nil
----@param has_nvim_border boolean
+---@param win_handle GraphWindowHandle
 ---@return table
-local function build_engine_config(cfg, provider, has_nvim_border)
+local function build_engine_config(cfg, provider, win_handle)
     local engine_cfg = vim.deepcopy(cfg.engine or {})
-    engine_cfg.theme = theme_mod.resolve(cfg)
+    engine_cfg.theme = theme_mod.resolve(cfg, win_handle.win)
     engine_cfg.ui = engine_cfg.ui or {}
-    if has_nvim_border and engine_cfg.ui.show_border == nil then
+    if win_handle.has_nvim_border and engine_cfg.ui.show_border == nil then
         engine_cfg.ui.show_border = false
     end
     local opts = provider and provider.get_options and provider.get_options(cfg)
@@ -146,6 +147,11 @@ local function cleanup_session(session)
     if session.hover_augroup then
         pcall(vim.api.nvim_del_augroup_by_id, session.hover_augroup)
         session.hover_augroup = nil
+    end
+
+    if session.theme_augroup then
+        pcall(vim.api.nvim_del_augroup_by_id, session.theme_augroup)
+        session.theme_augroup = nil
     end
 
     if session.prev_mousemoveevent ~= nil then
@@ -465,8 +471,8 @@ function M.refresh(opts)
     return true
 end
 
---- Attaches Neovim autocmds for live buffer focus, save rescans, and theme
---- syncing to `session`.
+--- Attaches Neovim autocmds for live buffer focus and save rescans to
+--- `session`.
 ---@param session GraphSession
 local function attach_live_autocmds(session)
     local group = vim.api.nvim_create_augroup(
@@ -531,21 +537,37 @@ local function attach_live_autocmds(session)
             end,
         })
     end
+end
 
-    if session.cfg.live.sync_colorscheme then
-        vim.api.nvim_create_autocmd("ColorScheme", {
-            group = group,
-            callback = function()
+--- Re-sends the resolved theme on `ColorScheme` for any session with a live
+--- command channel (float or sidebar). Deferred with `vim.schedule` so it runs
+--- after other `ColorScheme` handlers (e.g. transparency plugins) finish.
+---@param session GraphSession
+local function attach_theme_autocmds(session)
+    local group = vim.api.nvim_create_augroup(
+        "GraphNvimTheme_" .. session.id,
+        { clear = true }
+    )
+    session.theme_augroup = group
+    vim.api.nvim_create_autocmd("ColorScheme", {
+        group = group,
+        callback = function()
+            vim.schedule(function()
                 if session.stopped then
                     return
                 end
                 M.send({
                     cmd = "update_config",
-                    config = { theme = theme_mod.resolve(session.cfg) },
+                    config = {
+                        theme = theme_mod.resolve(
+                            session.cfg,
+                            session.win_handle.win
+                        ),
+                    },
                 })
-            end,
-        })
-    end
+            end)
+        end,
+    })
 end
 
 --- Scopes `vim.o.mousemoveevent = true` to when `session.win_handle.win` has
@@ -691,8 +713,7 @@ function M.start(opts)
     }
     write_text(paths.events, "")
 
-    local engine_cfg =
-        build_engine_config(cfg, provider, win_handle.has_nvim_border)
+    local engine_cfg = build_engine_config(cfg, provider, win_handle)
     write_text(paths.config, vim.json.encode(engine_cfg))
 
     local cmd = {
@@ -775,6 +796,9 @@ function M.start(opts)
     end
     if use_live then
         attach_live_autocmds(session)
+    end
+    if use_commands and cfg.live.sync_colorscheme then
+        attach_theme_autocmds(session)
     end
     if enable_hover then
         attach_hover_autocmds(session)

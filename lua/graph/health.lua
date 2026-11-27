@@ -51,6 +51,15 @@ function M.check()
         vim.health.ok("mouse enabled (" .. vim.o.mouse .. ")")
     end
 
+    if vim.o.termguicolors then
+        vim.health.ok("termguicolors enabled (exact 24-bit theme colors)")
+    else
+        vim.health.warn(
+            "termguicolors is off; graph colors are approximated to 256 colors",
+            { "Add `vim.o.termguicolors = true` to your config" }
+        )
+    end
+
     vim.health.info(
         "Registered providers: " .. table.concat(providers.list(), ", ")
     )

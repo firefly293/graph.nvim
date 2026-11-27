@@ -184,7 +184,10 @@ require("graph").setup({
             show_grid = true,
         },
         theme = {
-            -- Optional hex overrides layered over active Neovim colorscheme
+            -- Optional hex overrides layered over active Neovim colorscheme.
+            -- The canvas uses the graph window's own highlight (Normal /
+            -- NormalFloat / 'winhighlight', incl. transparency) unless `bg`
+            -- is set here.
             -- accent = "#7aa2f7",
         },
     },
