@@ -562,10 +562,14 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
     let d = dir as f32;
     match row {
         0 => {
-            app.ui.node_style = match app.ui.node_style {
-                NodeStyle::Solid => NodeStyle::Ring,
-                NodeStyle::Ring => NodeStyle::Solid,
-            };
+            const STYLES: [NodeStyle; 3] =
+                [NodeStyle::Disc, NodeStyle::Solid, NodeStyle::Ring];
+            let cur = STYLES
+                .iter()
+                .position(|&s| s == app.ui.node_style)
+                .unwrap_or(0);
+            let next = (cur as i32 + dir.signum().max(-1)).rem_euclid(3);
+            app.ui.node_style = STYLES[next as usize];
         }
         1 => {
             app.label_mode = if dir >= 0 {
@@ -885,6 +889,7 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
         }
         DrawerTab::Display => {
             let node_s = match app.ui.node_style {
+                NodeStyle::Disc => "disc",
                 NodeStyle::Solid => "solid",
                 NodeStyle::Ring => "ring",
             };

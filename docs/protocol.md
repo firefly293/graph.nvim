@@ -163,7 +163,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `border_style` | `string` | `"rounded"` | `"rounded"`, `"plain"`, or `"none"`. |
 | `show_grid` | `boolean` | `true` | Draw subtle world-space background dot grid. |
 | `grid_spacing` | `number` | `16.0` | World-unit spacing between background grid dots. |
-| `node_style` | `string` | `"solid"` | `"solid"` (filled orb) or `"ring"` (outline + center dot). |
+| `node_style` | `string` | `"disc"` | `"disc"` (compact dot-exact disc; edges stop short; thin selection ring; hollow orphans and pinned centers), `"solid"` (classic filled orb), or `"ring"` (outline + center dot). |
 | `label_position` | `string` | `"below"` | `"below"` (centered under node) or `"right"`. |
 | `settling_text` | `string` | `"settling..."` | Indicator text while cooling. |
 | `empty_message` | `string` | `"no nodes to graph"` | Footer text shown when the graph has no nodes. |

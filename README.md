@@ -178,7 +178,7 @@ require("graph").setup({
             barnes_hut_threshold = 128,
         },
         ui = {
-            node_style = "solid", -- "solid" | "ring"
+            node_style = "disc", -- "disc" | "solid" (classic orbs) | "ring"
             label_position = "below", -- "below" | "right"
             label_decollide = true,
             show_grid = true,

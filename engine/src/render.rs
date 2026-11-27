@@ -11,7 +11,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Circle, Line as Segment, Points};
+use ratatui::widgets::canvas::{
+    Canvas, Circle, Line as Segment, Painter, Points, Shape,
+};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
@@ -31,6 +33,12 @@ const MAX_GRID_POINTS: i64 = 1200;
 
 /// Maximum concentric rings drawn when filling a solid Braille node orb.
 const MAX_FILL_RINGS: usize = 8;
+
+/// Gap in sub-cell points between a [`NodeStyle::Disc`] node and its edges.
+const DISC_EDGE_GAP_DOTS: f32 = 1.5;
+
+/// Distance in sub-cell points from a disc's rim to its selection ring.
+const DISC_RING_GAP_DOTS: f64 = 2.0;
 
 /// Computed layout regions for borderless or framed rendering.
 enum FrameMode {
@@ -356,6 +364,11 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
     let focus = app.focus_node();
     let node_count = app.graph.nodes.len();
     let grid_points = compute_grid_points(app, x_bounds, y_bounds);
+    let (sub_x, sub_y) = app.ui.marker.sub_cells();
+    let dot_res = (
+        f64::from(canvas_area.width) * f64::from(sub_x),
+        f64::from(canvas_area.height) * f64::from(sub_y),
+    );
 
     let canvas = Canvas::default()
         .marker(app.ui.marker.to_ratatui())
@@ -430,6 +443,11 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 } else {
                     base
                 };
+
+                if app.ui.node_style == NodeStyle::Disc {
+                    draw_disc_node(ctx, app, i, color, focus, dot_res);
+                    continue;
+                }
 
                 let radius = app.node_radius(i);
                 let xf = f64::from(x);
@@ -518,8 +536,25 @@ fn draw_edge(
     edge: &Edge,
     color: Color,
 ) {
-    let (x1, y1) = app.sim.pos(edge.a);
-    let (x2, y2) = app.sim.pos(edge.b);
+    let (mut x1, mut y1) = app.sim.pos(edge.a);
+    let (mut x2, mut y2) = app.sim.pos(edge.b);
+    let disc = app.ui.node_style == NodeStyle::Disc;
+    if disc {
+        // Stop short of both discs so nodes float on their links.
+        let gap = disc_edge_gap(app);
+        let trim_a = app.node_visual_radius(edge.a) + gap;
+        let trim_b = app.node_visual_radius(edge.b) + gap;
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let len = dx.hypot(dy);
+        if len <= trim_a + trim_b {
+            return;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        x1 += ux * trim_a;
+        y1 += uy * trim_a;
+        x2 -= ux * trim_b;
+        y2 -= uy * trim_b;
+    }
     ctx.draw(&Segment {
         x1: f64::from(x1),
         y1: f64::from(y1),
@@ -540,14 +575,18 @@ fn draw_edge(
     let dx = tx - fx;
     let dy = ty - fy;
     let dist = dx.hypot(dy);
-    let target_r = app.node_radius(to_idx);
+    let (target_r, tip_pad) = if disc {
+        (app.node_visual_radius(to_idx), disc_edge_gap(app))
+    } else {
+        (app.node_radius(to_idx), app.camera.scale * 0.35)
+    };
     let min_dist = target_r + app.camera.scale * 1.5;
     if dist <= min_dist || dist <= 1e-4 {
         return;
     }
     let ux = dx / dist;
     let uy = dy / dist;
-    let tip_off = target_r + app.camera.scale * 0.35;
+    let tip_off = target_r + tip_pad;
     let tip_x = tx - ux * tip_off;
     let tip_y = ty - uy * tip_off;
     let wing = app.camera.scale * 1.35;
@@ -565,6 +604,123 @@ fn draw_edge(
             y2: f64::from(wy),
             color,
         });
+    }
+}
+
+/// World-space gap left between a [`NodeStyle::Disc`] node and its edges.
+fn disc_edge_gap(app: &App) -> f32 {
+    let (sub_x, _) = app.ui.marker.sub_cells();
+    app.camera.scale / f32::from(sub_x) * DISC_EDGE_GAP_DOTS
+}
+
+/// Draws node `idx` in [`NodeStyle::Disc`]: a filled disc (hollow ring for
+/// orphans, hollow center when pinned) plus a thin same-color selection ring
+/// when focused or active, so no cell mixes two node colors.
+fn draw_disc_node(
+    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+    app: &App,
+    idx: usize,
+    color: Color,
+    focus: Option<usize>,
+    dot_res: (f64, f64),
+) {
+    let node = &app.graph.nodes[idx];
+    let (x, y) = app.sim.pos(idx);
+    let (x, y) = (f64::from(x), f64::from(y));
+    let r = f64::from(app.node_visual_radius(idx));
+    let (sub_x, _) = app.ui.marker.sub_cells();
+    let dot = f64::from(app.camera.scale) / f64::from(sub_x);
+    let half_line = dot * 0.5;
+
+    let (outer, inner) = if node.degree == 0 {
+        (r + half_line, (r - half_line).max(0.0))
+    } else if app.sim.is_pinned(idx) {
+        (r, (r * 0.45).max(dot * 0.6))
+    } else {
+        (r, 0.0)
+    };
+    ctx.draw(&Disc {
+        x,
+        y,
+        outer,
+        inner,
+        color,
+        res: dot_res,
+    });
+
+    if Some(idx) == focus || node.active {
+        let ring = r + dot * DISC_RING_GAP_DOTS;
+        ctx.draw(&Disc {
+            x,
+            y,
+            outer: ring + half_line,
+            inner: ring - half_line,
+            color,
+            res: dot_res,
+        });
+    }
+}
+
+/// Filled disc or annulus rasterized point-by-point in world space at the
+/// canvas marker's sub-cell resolution, so it stays round and hole-free at any
+/// zoom or cell aspect ratio.
+struct Disc {
+    /// World-space center x.
+    x: f64,
+    /// World-space center y.
+    y: f64,
+    /// Outer radius in world units (inclusive).
+    outer: f64,
+    /// Inner radius in world units (`0.0` for a solid disc).
+    inner: f64,
+    /// Point color.
+    color: Color,
+    /// Canvas grid resolution in sub-cell points `(width, height)`.
+    res: (f64, f64),
+}
+
+impl Shape for Disc {
+    fn draw(&self, painter: &mut Painter<'_, '_>) {
+        let (&[left, right], &[bottom, top]) = painter.bounds();
+        let (res_x, res_y) = self.res;
+        if res_x < 2.0 || res_y < 2.0 || right <= left || top <= bottom {
+            return;
+        }
+        // World units per grid point, matching `Painter::get_point`.
+        let step_x = (right - left) / (res_x - 1.0);
+        let step_y = (top - bottom) / (res_y - 1.0);
+        let gx0 = ((self.x - self.outer - left) / step_x).floor().max(0.0);
+        let gx1 = ((self.x + self.outer - left) / step_x)
+            .ceil()
+            .min(res_x - 1.0);
+        let gy0 = ((top - self.y - self.outer) / step_y).floor().max(0.0);
+        let gy1 = ((top - self.y + self.outer) / step_y)
+            .ceil()
+            .min(res_y - 1.0);
+
+        // Snap the center to the nearest grid point so a moving node keeps a
+        // stable, symmetric dot pattern instead of shimmering between shapes.
+        let cx = ((self.x - left) / step_x).round();
+        let cy = ((top - self.y) / step_y).round();
+
+        let mut painted = false;
+        if gx0 <= gx1 && gy0 <= gy1 {
+            for gy in gy0 as usize..=gy1 as usize {
+                let wy = (gy as f64 - cy) * step_y;
+                for gx in gx0 as usize..=gx1 as usize {
+                    let wx = (gx as f64 - cx) * step_x;
+                    let d = wx.hypot(wy);
+                    if d <= self.outer && d >= self.inner {
+                        painter.paint(gx, gy, self.color);
+                        painted = true;
+                    }
+                }
+            }
+        }
+        // Sub-point radii still mark the node with its nearest point.
+        if !painted && let Some((gx, gy)) = painter.get_point(self.x, self.y) {
+            painter.paint(gx, gy, self.color);
+        }
     }
 }
 
@@ -657,7 +813,7 @@ fn draw_labels_layer(
         }
 
         let (x, y) = app.sim.pos(i);
-        let r = app.node_radius(i);
+        let r = app.node_visual_radius(i);
         let style = if is_focus {
             Style::new()
                 .fg(app.theme.accent2)
@@ -1154,6 +1310,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Decodes every painted Braille dot in `buf` into absolute dot coords.
+    fn braille_dots(buf: &Buffer) -> std::collections::BTreeSet<(i32, i32)> {
+        const BITS: [(u32, i32, i32); 8] = [
+            (0x01, 0, 0),
+            (0x02, 0, 1),
+            (0x04, 0, 2),
+            (0x08, 1, 0),
+            (0x10, 1, 1),
+            (0x20, 1, 2),
+            (0x40, 0, 3),
+            (0x80, 1, 3),
+        ];
+        let mut dots = std::collections::BTreeSet::new();
+        for pos in buf.area.positions() {
+            let Some(ch) = buf[pos].symbol().chars().next() else {
+                continue;
+            };
+            let code = ch as u32;
+            if !(0x2800..=0x28ff).contains(&code) {
+                continue;
+            }
+            for (bit, dx, dy) in BITS {
+                if (code - 0x2800) & bit != 0 {
+                    dots.insert((
+                        i32::from(pos.x) * 2 + dx,
+                        i32::from(pos.y) * 4 + dy,
+                    ));
+                }
+            }
+        }
+        dots
+    }
+
+    /// Verifies [`Disc`] rasterizes round, symmetric, hole-free discs and
+    /// hollow annuli at Braille resolution.
+    #[test]
+    fn disc_shape_is_round_symmetric_and_hole_free() {
+        let area = Rect::new(0, 0, 20, 10);
+        // 40x40 dots over a 39x39 world: one world unit per dot.
+        let res = (40.0, 40.0);
+        let draw = |outer: f64, inner: f64| {
+            let mut buf = Buffer::empty(area);
+            Canvas::default()
+                .x_bounds([0.0, 39.0])
+                .y_bounds([0.0, 39.0])
+                .paint(|ctx| {
+                    ctx.draw(&Disc {
+                        x: 20.2,
+                        y: 18.9,
+                        outer,
+                        inner,
+                        color: Color::White,
+                        res,
+                    });
+                })
+                .render(area, &mut buf);
+            braille_dots(&buf)
+        };
+
+        let solid = draw(3.0, 0.0);
+        // Center snaps to grid point (20, 39 - 19 = 20).
+        let (cx, cy) = (20, 20);
+        for dy in -4..=4_i32 {
+            for dx in -4..=4_i32 {
+                let inside = f64::from(dx * dx + dy * dy).sqrt() <= 3.0;
+                assert_eq!(
+                    solid.contains(&(cx + dx, cy + dy)),
+                    inside,
+                    "dot ({dx}, {dy}) wrong for solid disc"
+                );
+            }
+        }
+
+        let hollow = draw(3.0, 1.5);
+        assert!(!hollow.contains(&(cx, cy)), "pinned disc center not hollow");
+        assert!(
+            hollow.contains(&(cx + 2, cy)) && hollow.contains(&(cx, cy - 3))
+        );
+
+        // Sub-point radii still leave a single visible dot.
+        assert_eq!(draw(0.2, 0.0).len(), 1);
     }
 
     #[test]

@@ -79,6 +79,16 @@ impl CanvasMarker {
             Self::Bar => Marker::Bar,
         }
     }
+
+    /// Returns the `(columns, rows)` of addressable sub-cell points per
+    /// terminal cell for this marker.
+    pub fn sub_cells(self) -> (u16, u16) {
+        match self {
+            Self::Braille => (2, 4),
+            Self::HalfBlock => (1, 2),
+            Self::Dot | Self::Block | Self::Bar => (1, 1),
+        }
+    }
 }
 
 /// Visual drawing style for graph nodes on the Braille canvas.
@@ -87,8 +97,12 @@ impl CanvasMarker {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStyle {
-    /// Filled circular Braille orb drawn with concentric rings.
+    /// Compact dot-exact filled disc with edges stopping short of the node,
+    /// thin same-color selection rings, hollow orphans, and hollow-centered
+    /// pinned nodes.
     #[default]
+    Disc,
+    /// Filled circular Braille orb drawn with concentric rings.
     Solid,
     /// Hollow outer circle with a single center dot.
     Ring,
@@ -301,7 +315,7 @@ pub struct UiConfig {
     pub show_grid: bool,
     /// World-unit spacing between background grid dots.
     pub grid_spacing: f32,
-    /// Node drawing style (`solid` filled orb vs `ring` outline).
+    /// Node drawing style (`disc`, `solid` orb, or `ring` outline).
     pub node_style: NodeStyle,
     /// Label anchor position relative to each node.
     pub label_position: LabelPosition,
@@ -351,7 +365,7 @@ impl Default for UiConfig {
             border_style: BorderStyle::Rounded,
             show_grid: true,
             grid_spacing: 16.0,
-            node_style: NodeStyle::Solid,
+            node_style: NodeStyle::Disc,
             label_position: LabelPosition::Below,
             show_zoom_badge: true,
             active_halo_ratio: 1.45,
@@ -1391,7 +1405,7 @@ mod tests {
         }
 
         let ui = UiConfig::default();
-        assert_eq!(ui.node_style, NodeStyle::Solid);
+        assert_eq!(ui.node_style, NodeStyle::Disc);
         assert_eq!(ui.label_position, LabelPosition::Below);
         assert_eq!(ui.border_style, BorderStyle::Rounded);
         assert!(ui.show_border);

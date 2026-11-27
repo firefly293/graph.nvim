@@ -12,8 +12,8 @@ use ratatui::layout::Rect;
 use crate::camera::Camera;
 use crate::data::{
     Edge, EngineCommand, EngineEvent, FilterConfig, Graph, GraphConfig,
-    GraphInput, GroupRule, LabelMode, NodeAction, ProviderMeta, UiConfig,
-    merge_json,
+    GraphInput, GroupRule, LabelMode, NodeAction, NodeStyle, ProviderMeta,
+    UiConfig, merge_json,
 };
 use crate::drawer::{self, DrawerState};
 use crate::physics::Simulation;
@@ -21,6 +21,9 @@ use crate::query::compute_visibility;
 use crate::rng::Rng;
 use crate::search::search_nodes;
 use crate::theme::{Theme, ThemeConfig, parse_hex_color};
+
+/// Fraction of [`App::node_radius`] used when drawing [`NodeStyle::Disc`].
+const DISC_RADIUS_SCALE: f32 = 0.75;
 
 /// Active keyboard input mode for the interactive graph viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -212,6 +215,16 @@ impl App {
             * node.size
             * orphan_scale
             * visual_scale
+    }
+
+    /// Computes the world-space radius node `idx` is actually drawn at, which
+    /// is tighter than [`Self::node_radius`] for [`NodeStyle::Disc`].
+    pub fn node_visual_radius(&self, idx: usize) -> f32 {
+        let factor = match self.ui.node_style {
+            NodeStyle::Disc => DISC_RADIUS_SCALE,
+            NodeStyle::Solid | NodeStyle::Ring => 1.0,
+        };
+        self.node_radius(idx) * factor
     }
 
     /// Finds the nearest node within pointer hit-test reach at terminal cell

@@ -168,7 +168,7 @@
             "type": "object",
             "properties": {
                 "title": { "type": "string" },
-                "node_style": { "type": "string", "enum": ["solid", "ring"] },
+                "node_style": { "type": "string", "enum": ["disc", "solid", "ring"] },
                 "label_position": { "type": "string", "enum": ["below", "right"] },
                 "label_mode": { "type": "string", "enum": ["auto", "all", "focus_only"] },
                 "label_decollide": { "type": "boolean" },
