@@ -1,5 +1,7 @@
 //! Force-directed physics simulation for 2D graph layout.
 
+use std::sync::OnceLock;
+
 use crate::data::{Graph, PhysicsConfig};
 use crate::rng::Rng;
 
@@ -64,6 +66,24 @@ impl QuadNode {
         let dy = if q & 2 == 2 { child_half } else { -child_half };
         (self.cx + dx, self.cy + dy, child_half)
     }
+}
+
+/// Minimum bodies per repulsion worker thread; smaller graphs stay
+/// single-threaded since spawning would cost more than it saves.
+const BODIES_PER_THREAD: usize = 2048;
+
+/// Returns how many threads to split Barnes-Hut repulsion for `n` bodies
+/// across, honoring `configured` (`0` = all available cores).
+fn repulsion_threads(n: usize, configured: usize) -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let cores = if configured == 0 {
+        *CORES.get_or_init(|| {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        })
+    } else {
+        configured
+    };
+    cores.min(n / BODIES_PER_THREAD).max(1)
 }
 
 /// 2D Barnes-Hut spatial quadtree accelerating long-range repulsion forces.
@@ -516,16 +536,34 @@ impl Simulation {
             let tree = QuadTree::build(&self.pos);
             let theta2 =
                 self.config.barnes_hut_theta * self.config.barnes_hut_theta;
-            let mut stack = Vec::with_capacity(64);
-            for (i, force) in forces.iter_mut().enumerate() {
-                *force = tree.accumulate_repulsion(
-                    i,
-                    &self.pos,
-                    self.config.repulsion,
-                    min_dist2,
-                    theta2,
-                    &mut stack,
-                );
+            let repulsion = self.config.repulsion;
+            let pos = &self.pos;
+            // Each body's force only reads the shared tree, so chunks run
+            // independently and results don't depend on the thread count.
+            let fill = |start: usize, out: &mut [(f32, f32)]| {
+                let mut stack = Vec::with_capacity(64);
+                for (k, force) in out.iter_mut().enumerate() {
+                    *force = tree.accumulate_repulsion(
+                        start + k,
+                        pos,
+                        repulsion,
+                        min_dist2,
+                        theta2,
+                        &mut stack,
+                    );
+                }
+            };
+            let threads = repulsion_threads(n, self.config.threads);
+            if threads > 1 {
+                let chunk = n.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (ci, out) in forces.chunks_mut(chunk).enumerate() {
+                        let fill = &fill;
+                        scope.spawn(move || fill(ci * chunk, out));
+                    }
+                });
+            } else {
+                fill(0, &mut forces);
             }
         } else {
             for i in 0..n {
@@ -626,6 +664,37 @@ mod tests {
         let input: GraphInput =
             serde_json::from_value(value).expect("valid graph input json");
         Graph::from_input(input).0
+    }
+
+    /// Verifies multi-threaded Barnes-Hut repulsion is bit-identical to the
+    /// single-threaded result.
+    #[test]
+    fn parallel_repulsion_matches_single_thread() {
+        let n = BODIES_PER_THREAD * 3;
+        let nodes: Vec<_> =
+            (0..n).map(|i| json!({ "id": i.to_string() })).collect();
+        let edges: Vec<_> = (1..n)
+            .map(|i| {
+                let (src, dst) = ((i / 2).to_string(), i.to_string());
+                json!({ "source": src, "target": dst })
+            })
+            .collect();
+        let graph = graph_from_json(json!({ "nodes": nodes, "edges": edges }));
+        let run = |threads: usize| {
+            let config = PhysicsConfig {
+                seed: Some(7),
+                threads,
+                ..PhysicsConfig::default()
+            };
+            let mut sim = Simulation::new(&graph, config, &mut Rng::seeded(7));
+            for _ in 0..3 {
+                sim.step(&graph, None);
+            }
+            sim.positions().to_vec()
+        };
+        assert_eq!(repulsion_threads(n, 4), 3);
+        assert_eq!(repulsion_threads(100, 0), 1);
+        assert_eq!(run(1), run(4));
     }
 
     /// Computes Euclidean distance between two 2D points.
