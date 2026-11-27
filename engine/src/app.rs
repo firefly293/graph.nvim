@@ -126,8 +126,13 @@ impl App {
             .map(Rng::seeded)
             .unwrap_or_else(Rng::from_clock);
         let mut sim = Simulation::new(&graph, config.physics, &mut rng);
+        let budget_ms = sim.config().pre_settle_budget_ms;
+        let started = Instant::now();
         for _ in 0..sim.config().pre_settle_steps {
-            if sim.is_settled() {
+            if sim.is_settled()
+                || (budget_ms > 0
+                    && started.elapsed() >= Duration::from_millis(budget_ms))
+            {
                 break;
             }
             sim.step(&graph, None);
@@ -311,10 +316,16 @@ impl App {
     }
 
     /// Advances the physics simulation for up to `steps_per_frame` iterations
-    /// while settling or dragging.
+    /// while settling or dragging, stopping early (after at least one step)
+    /// once half the frame budget is spent so large graphs stay responsive.
     pub fn tick(&mut self) {
-        for _ in 0..self.sim.config().steps_per_frame {
-            if !self.physics_active() {
+        let fps = u64::from(self.ui.active_fps.clamp(1, 240));
+        let budget = Duration::from_micros(500_000 / fps);
+        let started = Instant::now();
+        for step in 0..self.sim.config().steps_per_frame {
+            if !self.physics_active()
+                || (step > 0 && started.elapsed() >= budget)
+            {
                 break;
             }
             let dragged = self.dragging.map(|(idx, _)| idx);
@@ -684,7 +695,7 @@ impl App {
             }
             EngineCommand::UpsertNodes { nodes, reheat } => {
                 let ids = self.snapshot_focus_ids();
-                let old_graph = self.graph.clone();
+                let old_len = self.graph.nodes.len();
                 let has_new_active = nodes.iter().any(|n| n.active);
                 if has_new_active {
                     for node in &mut self.graph.nodes {
@@ -704,26 +715,43 @@ impl App {
                         self.graph.nodes.push(parsed);
                     }
                 }
-                self.graph.rebuild_topology(self.ui.hub_min_degree);
-                self.sim.reconcile(
-                    &old_graph,
+                // Existing nodes keep their index; new ones are appended and
+                // already indexed above, so only kinds/adjacency change.
+                self.graph.rebuild_kinds();
+                self.graph.rebuild_adjacency(self.ui.hub_min_degree);
+                let prev: Vec<Option<usize>> = (0..self.graph.nodes.len())
+                    .map(|i| (i < old_len).then_some(i))
+                    .collect();
+                self.sim.reconcile_mapped(
                     &self.graph,
+                    &prev,
                     &mut self.rng,
                     reheat.unwrap_or(default_reheat),
                 );
                 self.restore_focus_ids(ids);
-                self.recompute_visibility();
             }
             EngineCommand::RemoveNodes { ids, reheat } => {
                 let focus_ids = self.snapshot_focus_ids();
-                let old_graph = self.graph.clone();
                 let remove_set: HashSet<&str> =
                     ids.iter().map(String::as_str).collect();
                 let mut remap = vec![None; self.graph.nodes.len()];
+                let mut prev = Vec::with_capacity(self.graph.nodes.len());
                 let mut next_nodes = Vec::with_capacity(self.graph.nodes.len());
                 for (old_idx, node) in self.graph.nodes.drain(..).enumerate() {
-                    if !remove_set.contains(node.id.as_str()) {
-                        remap[old_idx] = Some(next_nodes.len());
+                    if remove_set.contains(node.id.as_str()) {
+                        self.graph.id_to_index.remove(&node.id);
+                    } else {
+                        let new_idx = next_nodes.len();
+                        remap[old_idx] = Some(new_idx);
+                        prev.push(Some(old_idx));
+                        // Shifted survivors update in place; no re-hashing
+                        // or ID cloning for the whole graph.
+                        if new_idx != old_idx
+                            && let Some(slot) =
+                                self.graph.id_to_index.get_mut(&node.id)
+                        {
+                            *slot = new_idx;
+                        }
                         next_nodes.push(node);
                     }
                 }
@@ -740,22 +768,22 @@ impl App {
                 }
                 self.graph.nodes = next_nodes;
                 self.graph.edges = next_edges;
-                self.graph.rebuild_topology(self.ui.hub_min_degree);
-                self.sim.reconcile(
-                    &old_graph,
+                self.graph.rebuild_kinds();
+                self.graph.rebuild_adjacency(self.ui.hub_min_degree);
+                self.sim.reconcile_mapped(
                     &self.graph,
+                    &prev,
                     &mut self.rng,
                     reheat.unwrap_or(default_reheat),
                 );
                 self.restore_focus_ids(focus_ids);
-                self.recompute_visibility();
             }
             EngineCommand::UpsertEdges { edges, reheat } => {
-                let mut edge_map: HashMap<(usize, usize), usize> =
-                    HashMap::with_capacity(self.graph.edges.len());
-                for (idx, edge) in self.graph.edges.iter().enumerate() {
-                    edge_map.insert((edge.a, edge.b), idx);
-                }
+                // Existing edges are sorted by `(a, b)` (every rebuild sorts),
+                // so look them up by binary search over that prefix; only
+                // edges appended in this batch need a hash map.
+                let sorted_len = self.graph.edges.len();
+                let mut added: HashMap<(usize, usize), usize> = HashMap::new();
                 let mut changed = false;
                 for raw in edges {
                     let (Some(&src), Some(&dst)) = (
@@ -775,7 +803,11 @@ impl App {
                         .clamp(0.1, 10.0);
                     let color = raw.color.as_deref().and_then(parse_hex_color);
                     let dir_from = raw.directed.then_some(src);
-                    if let Some(&idx) = edge_map.get(&key) {
+                    let found = self.graph.edges[..sorted_len]
+                        .binary_search_by_key(&key, |e| (e.a, e.b))
+                        .ok()
+                        .or_else(|| added.get(&key).copied());
+                    if let Some(idx) = found {
                         let existing = &mut self.graph.edges[idx];
                         existing.weight = weight;
                         if color.is_some() {
@@ -789,7 +821,7 @@ impl App {
                         existing.dir_from = dir_from;
                     } else {
                         let idx = self.graph.edges.len();
-                        edge_map.insert(key, idx);
+                        added.insert(key, idx);
                         self.graph.edges.push(Edge {
                             a: key.0,
                             b: key.1,
@@ -804,7 +836,7 @@ impl App {
                     changed = true;
                 }
                 if changed {
-                    self.graph.rebuild_topology(self.ui.hub_min_degree);
+                    self.graph.rebuild_adjacency(self.ui.hub_min_degree);
                     self.recompute_visibility();
                     self.sim.reheat(reheat.unwrap_or(default_reheat));
                 }
@@ -825,7 +857,7 @@ impl App {
                     .edges
                     .retain(|e| !remove_keys.contains(&(e.a, e.b)));
                 if self.graph.edges.len() != before {
-                    self.graph.rebuild_topology(self.ui.hub_min_degree);
+                    self.graph.rebuild_adjacency(self.ui.hub_min_degree);
                     self.recompute_visibility();
                     self.sim.reheat(reheat.unwrap_or(default_reheat));
                 }
@@ -838,7 +870,6 @@ impl App {
                 fit,
             } => {
                 let focus_ids = self.snapshot_focus_ids();
-                let old_graph = self.graph.clone();
                 let mut config = self.current_graph_config();
                 config.ui = self.ui.clone();
                 let (new_graph, _) = Graph::from_input(GraphInput {
@@ -848,7 +879,7 @@ impl App {
                     initial_focus,
                 });
                 self.sim.reconcile(
-                    &old_graph,
+                    &self.graph,
                     &new_graph,
                     &mut self.rng,
                     reheat.unwrap_or(default_reheat),
@@ -879,7 +910,7 @@ impl App {
                         self.filters = updated.filters;
                         self.groups = updated.groups;
                         self.provider_meta = updated.provider;
-                        self.graph.rebuild_topology(self.ui.hub_min_degree);
+                        self.graph.rebuild_adjacency(self.ui.hub_min_degree);
                         self.recompute_visibility();
                     }
                 }
@@ -944,12 +975,7 @@ impl App {
                 .copied()
                 .map(|idx| (idx, moved))
         });
-        if !self.query.is_empty() {
-            self.search_matches = search_nodes(&self.graph, &self.query);
-            self.search_cursor = self
-                .search_cursor
-                .min(self.search_matches.len().saturating_sub(1));
-        }
+        // Also refreshes search matches against the new graph.
         self.recompute_visibility();
     }
 
@@ -1159,6 +1185,87 @@ mod tests {
         assert!(!app.is_animating(), "c has no directed edges");
         app.selected = Some(0);
         assert!(app.is_animating());
+    }
+
+    /// Verifies incremental node/edge updates keep the ID index, adjacency,
+    /// and surviving positions consistent without full rebuilds.
+    #[test]
+    fn incremental_updates_keep_index_and_layout_consistent() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "x": 0.0, "y": 0.0 },
+                    { "id": "b", "x": 5.0, "y": 0.0 },
+                    { "id": "c", "x": 10.0, "y": 0.0 },
+                    { "id": "d", "x": 15.0, "y": 0.0 }
+                ],
+                "edges": [
+                    { "source": "a", "target": "b" },
+                    { "source": "c", "target": "d" }
+                ],
+                "config": { "physics": { "pre_settle_steps": 0 } }
+            }),
+            true,
+        );
+        let pos_of =
+            |app: &App, id: &str| app.sim.pos(app.graph.id_to_index[id]);
+        let (c_pos, d_pos) = (pos_of(&app, "c"), pos_of(&app, "d"));
+
+        app.apply_command(EngineCommand::RemoveNodes {
+            ids: vec!["b".to_string()],
+            reheat: None,
+        });
+        assert_eq!(app.graph.nodes.len(), 3);
+        for (idx, node) in app.graph.nodes.iter().enumerate() {
+            assert_eq!(app.graph.id_to_index[&node.id], idx);
+        }
+        assert!(!app.graph.id_to_index.contains_key("b"));
+        assert_eq!(pos_of(&app, "c"), c_pos, "shifted node keeps position");
+        assert_eq!(pos_of(&app, "d"), d_pos);
+        assert_eq!(app.graph.nodes[0].degree, 0, "a lost its only edge");
+
+        // Batch repeats a new edge and updates an existing one.
+        let edge = |s: &str, t: &str, w: f32| crate::data::EdgeInput {
+            source: s.to_string(),
+            target: t.to_string(),
+            weight: Some(w),
+            ..crate::data::EdgeInput::default()
+        };
+        app.apply_command(EngineCommand::UpsertEdges {
+            edges: vec![
+                edge("a", "c", 1.0),
+                edge("c", "a", 2.0),
+                edge("d", "c", 3.0),
+            ],
+            reheat: None,
+        });
+        assert_eq!(app.graph.edges.len(), 2, "no duplicate edges");
+        let a = app.graph.id_to_index["a"];
+        let c = app.graph.id_to_index["c"];
+        let d = app.graph.id_to_index["d"];
+        assert!(app.graph.are_neighbors(a, c) && app.graph.are_neighbors(c, d));
+        let w = |x: usize, y: usize| {
+            app.graph
+                .edges
+                .iter()
+                .find(|e| (e.a, e.b) == (x.min(y), x.max(y)))
+                .map(|e| e.weight)
+        };
+        assert_eq!(w(a, c), Some(2.0));
+        assert_eq!(w(c, d), Some(3.0));
+
+        app.apply_command(EngineCommand::UpsertNodes {
+            nodes: vec![
+                serde_json::from_value(json!({ "id": "a", "label": "A" }))
+                    .unwrap(),
+                serde_json::from_value(json!({ "id": "e" })).unwrap(),
+            ],
+            reheat: None,
+        });
+        assert_eq!(app.graph.nodes[a].label, "A");
+        assert_eq!(app.graph.id_to_index["e"], 3);
+        assert_eq!(app.graph.nodes[a].degree, 1, "degrees survive upsert");
+        assert_eq!(pos_of(&app, "c"), c_pos);
     }
 
     /// Verifies dragging spotlights a node only until release.

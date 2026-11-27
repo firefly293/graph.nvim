@@ -212,6 +212,9 @@ pub struct PhysicsConfig {
     pub steps_per_frame: usize,
     /// Number of warm-up steps run before presenting the initial frame.
     pub pre_settle_steps: usize,
+    /// Wall-clock cap in milliseconds on warm-up steps (`0` = unlimited);
+    /// large graphs show their first frame quickly and keep settling live.
+    pub pre_settle_budget_ms: u64,
     /// Temperature target when a node is actively dragged.
     pub reheat_on_drag: f32,
     /// Minimum temperature maintained while dragging a node.
@@ -249,6 +252,7 @@ impl Default for PhysicsConfig {
             settled_threshold: 0.02,
             steps_per_frame: 3,
             pre_settle_steps: 80,
+            pre_settle_budget_ms: 150,
             reheat_on_drag: 0.4,
             drag_min_temperature: 0.25,
             reheat_on_pin: 0.3,
@@ -859,17 +863,35 @@ impl Graph {
     pub fn rebuild_topology(&mut self, hub_min_degree: usize) {
         self.id_to_index.clear();
         self.id_to_index.reserve(self.nodes.len());
-        let mut kind_set = BTreeSet::new();
-        for (idx, node) in self.nodes.iter_mut().enumerate() {
-            node.degree = 0;
+        for (idx, node) in self.nodes.iter().enumerate() {
             self.id_to_index.insert(node.id.clone(), idx);
-            kind_set.insert(node.kind.clone());
         }
-        self.kinds = kind_set.into_iter().collect();
+        self.rebuild_kinds();
+        self.rebuild_adjacency(hub_min_degree);
+    }
 
-        self.edges.sort_unstable_by_key(|edge| (edge.a, edge.b));
-        self.neighbors = vec![Vec::new(); self.nodes.len()];
+    /// Recomputes the sorted distinct node kinds.
+    pub fn rebuild_kinds(&mut self) {
+        let kinds: BTreeSet<&str> =
+            self.nodes.iter().map(|n| n.kind.as_str()).collect();
+        self.kinds = kinds.into_iter().map(str::to_owned).collect();
+    }
+
+    /// Re-sorts edges by `(a, b)` and recomputes adjacency lists, degrees,
+    /// and the hub threshold, reusing existing allocations. Use when only
+    /// edges changed, or nodes were appended with [`Self::id_to_index`]
+    /// already updated.
+    pub fn rebuild_adjacency(&mut self, hub_min_degree: usize) {
         let len = self.nodes.len();
+        for node in &mut self.nodes {
+            node.degree = 0;
+        }
+        self.edges.sort_unstable_by_key(|edge| (edge.a, edge.b));
+        self.neighbors.truncate(len);
+        for list in &mut self.neighbors {
+            list.clear();
+        }
+        self.neighbors.resize_with(len, Vec::new);
         for edge in &self.edges {
             if edge.a < len && edge.b < len && edge.a != edge.b {
                 self.nodes[edge.a].degree += 1;
@@ -892,7 +914,18 @@ impl Graph {
 
     /// Returns `true` if nodes `a` and `b` share an edge.
     pub fn are_neighbors(&self, a: usize, b: usize) -> bool {
-        self.neighbors.get(a).is_some_and(|list| list.contains(&b))
+        let (Some(la), Some(lb)) =
+            (self.neighbors.get(a), self.neighbors.get(b))
+        else {
+            return false;
+        };
+        // Adjacency is symmetric: scan the shorter list so checks against a
+        // hub cost the other node's degree, not the hub's.
+        if la.len() <= lb.len() {
+            la.contains(&b)
+        } else {
+            lb.contains(&a)
+        }
     }
 }
 

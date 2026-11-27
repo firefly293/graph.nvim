@@ -1,7 +1,5 @@
 //! Force-directed physics simulation for 2D graph layout.
 
-use std::collections::HashMap;
-
 use crate::data::{Graph, PhysicsConfig};
 use crate::rng::Rng;
 
@@ -400,12 +398,8 @@ impl Simulation {
         self.temperature = 1.0;
     }
 
-    /// Reconciles simulation state smoothly from `old_graph` to `new_graph`.
-    ///
-    /// Surviving nodes keep their existing coordinates, velocities, and pin
-    /// states (unless `initial_pos` is explicitly provided). Newly added nodes
-    /// connected to surviving neighbors spawn near their neighbor centroid;
-    /// disconnected additions spawn on a ring around existing bounds.
+    /// Reconciles simulation state smoothly from `old_graph` to `new_graph`,
+    /// matching nodes by ID. See [`Self::reconcile_mapped`].
     pub fn reconcile(
         &mut self,
         old_graph: &Graph,
@@ -413,31 +407,31 @@ impl Simulation {
         rng: &mut Rng,
         reheat_temp: f32,
     ) {
-        /// Saved physics state for one node across a graph reconciliation.
-        #[derive(Clone, Copy)]
-        struct NodeSnapshot {
-            /// World-space `(x, y)` coordinates.
-            pos: (f32, f32),
-            /// World-space `(vx, vy)` velocity.
-            vel: (f32, f32),
-            /// Whether the node was pinned.
-            pinned: bool,
-        }
+        let prev: Vec<Option<usize>> = new_graph
+            .nodes
+            .iter()
+            .map(|node| old_graph.id_to_index.get(&node.id).copied())
+            .collect();
+        self.reconcile_mapped(new_graph, &prev, rng, reheat_temp);
+    }
 
-        let mut old_state: HashMap<&str, NodeSnapshot> =
-            HashMap::with_capacity(old_graph.nodes.len());
-        for (idx, node) in old_graph.nodes.iter().enumerate() {
-            if idx < self.pos.len() {
-                old_state.insert(
-                    node.id.as_str(),
-                    NodeSnapshot {
-                        pos: self.pos[idx],
-                        vel: self.vel[idx],
-                        pinned: self.pinned[idx],
-                    },
-                );
-            }
-        }
+    /// Reconciles simulation state to `new_graph`, where `prev[i]` is the
+    /// pre-change simulation index of new node `i` (`None` for additions).
+    ///
+    /// Surviving nodes keep their existing coordinates, velocities, and pin
+    /// states (unless `initial_pos` is explicitly provided). Newly added nodes
+    /// connected to surviving neighbors spawn near their neighbor centroid;
+    /// disconnected additions spawn on a ring around existing bounds.
+    pub fn reconcile_mapped(
+        &mut self,
+        new_graph: &Graph,
+        prev: &[Option<usize>],
+        rng: &mut Rng,
+        reheat_temp: f32,
+    ) {
+        let old_len = self.pos.len();
+        let prev_of =
+            |i: usize| prev.get(i).copied().flatten().filter(|&o| o < old_len);
 
         let old_bounds = self.bounds();
         let new_len = new_graph.nodes.len();
@@ -449,31 +443,29 @@ impl Simulation {
         let mut next_pinned = Vec::with_capacity(new_len);
 
         for (i, node) in new_graph.nodes.iter().enumerate() {
-            if let Some(&snap) = old_state.get(node.id.as_str()) {
+            if let Some(old) = prev_of(i) {
                 if let Some(explicit) = node.initial_pos {
                     next_pos.push(explicit);
                     next_vel.push((0.0, 0.0));
                 } else {
-                    next_pos.push(snap.pos);
-                    next_vel.push(snap.vel);
+                    next_pos.push(self.pos[old]);
+                    next_vel.push(self.vel[old]);
                 }
-                next_pinned.push(snap.pinned);
+                next_pinned.push(self.pinned[old]);
                 continue;
             }
 
             let spawn = if let Some(explicit) = node.initial_pos {
                 explicit
             } else {
-                // Check if any neighbor in `new_graph` already has a position.
+                // Average the previous positions of surviving neighbors.
                 let mut sum_x = 0.0_f32;
                 let mut sum_y = 0.0_f32;
                 let mut nb_count = 0usize;
                 for &nb_idx in &new_graph.neighbors[i] {
-                    if let Some(nb_node) = new_graph.nodes.get(nb_idx)
-                        && let Some(&snap) = old_state.get(nb_node.id.as_str())
-                    {
-                        sum_x += snap.pos.0;
-                        sum_y += snap.pos.1;
+                    if let Some(old) = prev_of(nb_idx) {
+                        sum_x += self.pos[old].0;
+                        sum_y += self.pos[old].1;
                         nb_count += 1;
                     }
                 }

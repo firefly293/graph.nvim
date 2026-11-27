@@ -116,8 +116,9 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `max_speed` | `number` | `4.0` | Maximum node speed per step in world units. |
 | `cooling` | `number` | `0.992` | Multiplicative temperature decay per step. |
 | `settled_threshold` | `number` | `0.02` | Temperature below which the simulation is settled. |
-| `steps_per_frame` | `integer` | `3` | Physics integration steps per rendered frame. |
+| `steps_per_frame` | `integer` | `3` | Maximum physics steps per rendered frame; stops early (after one) once half the frame time is spent. |
 | `pre_settle_steps` | `integer` | `80` | Warm-up steps executed before the first frame. |
+| `pre_settle_budget_ms` | `integer` | `150` | Wall-clock cap on warm-up steps (`0` = unlimited); large graphs appear immediately and finish settling live. |
 | `reheat_on_drag` | `number` | `0.4` | Temperature boost when dragging a node. |
 | `drag_min_temperature` | `number` | `0.25` | Minimum temperature maintained while dragging. |
 | `reheat_on_pin` | `number` | `0.3` | Temperature boost when toggling a node's pin state. |
