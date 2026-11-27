@@ -16,7 +16,10 @@ use crate::data::{
     ArrowPosition, EdgeFlow, EngineEvent, GroupRule, LabelPosition, NodeStyle,
     ProviderOptionKind,
 };
-use crate::theme::parse_hex_color;
+use crate::theme::{mix, parse_hex_color};
+
+/// Blend from the drawer background toward `fg` for the selected row.
+const SELECTION_MIX: f32 = 0.12;
 
 /// Built-in color swatches cycled when creating or adjusting group rules.
 pub const GROUP_SWATCHES: &[&str] = &[
@@ -761,15 +764,14 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
         let row_idx = offset + vis_idx;
         let y = inner.y + 2 + u16::try_from(vis_idx).unwrap_or(0);
         if let Some(line) = rows.get(row_idx) {
-            let is_sel = row_idx == app.drawer.selected;
             let row_rect = Rect::new(inner.x, y, inner.width, 1);
-            if is_sel {
-                buf.set_style(
-                    row_rect,
-                    Style::new().bg(app.theme.border).fg(app.theme.fg),
-                );
-            }
             line.clone().render(row_rect, buf);
+            // Patch only the background, after the spans render, so the
+            // selection spans the whole row and keeps each span's colors.
+            if row_idx == app.drawer.selected {
+                let sel_bg = mix(bg, app.theme.fg, SELECTION_MIX);
+                buf.set_style(row_rect, Style::new().bg(sel_bg));
+            }
         }
     }
 
