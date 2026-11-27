@@ -18,7 +18,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode};
-use crate::data::{BorderStyle, Edge, LabelMode, LabelPosition, NodeStyle};
+use crate::data::{
+    ArrowPosition, BorderStyle, Edge, EdgeFlow, LabelMode, LabelPosition,
+    NodeStyle,
+};
 use crate::drawer;
 use crate::query::resolve_group_color;
 use crate::search::search_nodes;
@@ -39,6 +42,39 @@ const DISC_EDGE_GAP_DOTS: f32 = 1.5;
 
 /// Distance in sub-cell points from a disc's rim to its selection ring.
 const DISC_RING_GAP_DOTS: f64 = 2.0;
+
+/// Gap in sub-cell points between an end arrowhead's tip and the target rim.
+const ARROW_CLEARANCE_DOTS: f32 = 2.0;
+
+/// Arrowhead length in sub-cell points at `ui.arrow_size = 1.0`.
+const ARROW_LEN_DOTS: f32 = 5.0;
+
+/// Arrowhead half-width as a fraction of its length.
+const ARROW_WIDTH_RATIO: f32 = 0.3;
+
+/// Arrowheads shorter than this many sub-cell points are skipped.
+const MIN_ARROW_DOTS: f32 = 2.0;
+
+/// Brightening toward `fg` applied to resting (unfocused) arrowheads.
+const ARROW_REST_BOOST: f32 = 0.3;
+
+/// Dimming toward `bg` at the source end of tapered edges.
+const TAPER_START_DIM: f32 = 0.7;
+
+/// Brightening toward `fg` at the target end of tapered edges.
+const TAPER_END_BOOST: f32 = 0.25;
+
+/// Approximate length in columns of each color step on tapered edges.
+const TAPER_PIECE_COLS: f32 = 1.5;
+
+/// Spacing in columns between flow particles along an edge.
+const FLOW_SPACING_COLS: f32 = 6.0;
+
+/// Flow particle radius in sub-cell points.
+const FLOW_RADIUS_DOTS: f32 = 1.0;
+
+/// Brightening toward `fg` applied to flow particles.
+const FLOW_BOOST: f32 = 0.45;
 
 /// Computed layout regions for borderless or framed rendering.
 enum FrameMode {
@@ -385,13 +421,14 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 ctx.layer();
             }
 
-            // Layer 1: Resting/dimmed edges and arrowheads.
-            //
-            // Braille cells carry a single foreground color, so edges incident
-            // to the focused node are deferred to their own layer above. Each
-            // shared cell then shows only the highlighted edge's dots instead
-            // of tinting crossing edges or being recolored by later edges.
-            let mut highlighted = Vec::new();
+            // Edges render in two tiers (resting, then focused on top), each
+            // split into a line layer and a marker layer (arrowheads + flow
+            // particles). Braille cells carry one foreground color and later
+            // layers replace whole cells, so focused edges and markers stay
+            // crisp instead of tinting, or being recolored by, crossing lines.
+            let flow_t = app.flow_seconds();
+            let mut resting = Vec::new();
+            let mut focused = Vec::new();
             for edge in &app.graph.edges {
                 if edge.a >= node_count
                     || edge.b >= node_count
@@ -400,30 +437,40 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 {
                     continue;
                 }
-                if focus == Some(edge.a) || focus == Some(edge.b) {
-                    highlighted.push(edge);
+                let Some(geom) = edge_geometry(app, edge) else {
+                    continue;
+                };
+                let incident = focus == Some(edge.a) || focus == Some(edge.b);
+                let item = EdgeDraw {
+                    geom,
+                    color: edge_color(app, edge, focus, incident),
+                    incident,
+                };
+                if incident {
+                    focused.push(item);
+                } else {
+                    resting.push(item);
+                }
+            }
+            for tier in [&resting, &focused] {
+                if tier.is_empty() {
                     continue;
                 }
-                let base = edge.color.unwrap_or(app.theme.edge);
-                let color = if focus.is_some() {
-                    mix(base, app.theme.bg, app.theme.edge_dim_factor)
-                } else {
-                    base
-                };
-                draw_edge(ctx, app, edge, color);
-            }
-
-            ctx.layer();
-
-            // Layer 2: Edges incident to the focused node.
-            if !highlighted.is_empty() {
-                for edge in highlighted {
-                    draw_edge(ctx, app, edge, app.theme.edge_active);
+                for item in tier {
+                    draw_edge_line(ctx, app, item);
                 }
                 ctx.layer();
+                let mut marked = false;
+                for item in tier {
+                    marked |=
+                        draw_edge_markers(ctx, app, item, flow_t, dot_res);
+                }
+                if marked {
+                    ctx.layer();
+                }
             }
 
-            // Layer 3: Halos, filled/ring nodes, and pinned markers.
+            // Halos, filled/ring nodes, and pinned markers.
             for (i, node) in app.graph.nodes.iter().enumerate() {
                 if !app.is_visible(i) {
                     continue;
@@ -522,95 +569,321 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
 
             ctx.layer();
 
-            // Layer 4: Labels (priority-ordered + optional de-collision).
+            // Labels (priority-ordered + optional de-collision).
             draw_labels_layer(ctx, app, canvas_area, x_bounds, y_bounds, focus);
         });
 
     canvas.render(canvas_area, buf);
 }
 
-/// Draws `edge` as a Braille segment plus an optional directed arrowhead.
-fn draw_edge(
-    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+/// Visible, trimmed portion of an edge oriented source -> target.
+struct EdgeGeom {
+    /// Visible segment start (source side).
+    start: (f32, f32),
+    /// Visible segment end (target side; the arrow tip for end arrows).
+    end: (f32, f32),
+    /// Unit direction from `start` to `end`.
+    dir: (f32, f32),
+    /// Visible segment length in world units.
+    len: f32,
+    /// Whether the edge has a resolved direction.
+    directed: bool,
+    /// Whether an arrowhead is drawn with its tip at `end`.
+    end_arrow: bool,
+}
+
+/// One edge queued for tiered line + marker rendering.
+struct EdgeDraw {
+    /// Trimmed edge geometry.
+    geom: EdgeGeom,
+    /// Resolved base line color.
+    color: Color,
+    /// Whether the edge touches the focused node.
+    incident: bool,
+}
+
+/// World units per sub-cell point (horizontal) at the current zoom.
+fn dot_size(app: &App) -> f32 {
+    let (sub_x, _) = app.ui.marker.sub_cells();
+    app.camera.scale / f32::from(sub_x)
+}
+
+/// Computes the visible segment of `edge`, oriented source -> target for
+/// directed edges, trimmed clear of disc nodes and of end arrowheads.
+fn edge_geometry(app: &App, edge: &Edge) -> Option<EdgeGeom> {
+    let directed = edge.directed && edge.dir_from.is_some();
+    let (src, dst) = match edge.dir_from {
+        Some(from) if directed => {
+            (from, if from == edge.a { edge.b } else { edge.a })
+        }
+        _ => (edge.a, edge.b),
+    };
+    let (x1, y1) = app.sim.pos(src);
+    let (x2, y2) = app.sim.pos(dst);
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    let full = dx.hypot(dy);
+    if full < 1e-4 {
+        return None;
+    }
+    let dir = (dx / full, dy / full);
+
+    let disc = app.ui.node_style == NodeStyle::Disc;
+    let node_trim = |idx: usize| {
+        if disc {
+            app.node_visual_radius(idx) + disc_edge_gap(app)
+        } else {
+            0.0
+        }
+    };
+    let trim_src = node_trim(src);
+    let mut trim_dst = node_trim(dst);
+    let mut end_arrow = directed
+        && app.ui.show_arrows
+        && app.ui.arrow_position != ArrowPosition::Middle;
+    if end_arrow {
+        let arrow_trim =
+            app.node_visual_radius(dst) + dot_size(app) * ARROW_CLEARANCE_DOTS;
+        if full - trim_src - arrow_trim >= dot_size(app) * MIN_ARROW_DOTS {
+            trim_dst = arrow_trim;
+        } else {
+            end_arrow = false;
+        }
+    }
+    let len = full - trim_src - trim_dst;
+    if len <= 0.0 {
+        return None;
+    }
+    Some(EdgeGeom {
+        start: (x1 + dir.0 * trim_src, y1 + dir.1 * trim_src),
+        end: (x2 - dir.0 * trim_dst, y2 - dir.1 * trim_dst),
+        dir,
+        len,
+        directed,
+        end_arrow,
+    })
+}
+
+/// Resolves an edge's base color: direction-aware accents when incident to
+/// the focused node, otherwise its own/theme color (dimmed while focusing).
+fn edge_color(
     app: &App,
     edge: &Edge,
-    color: Color,
-) {
-    let (mut x1, mut y1) = app.sim.pos(edge.a);
-    let (mut x2, mut y2) = app.sim.pos(edge.b);
-    let disc = app.ui.node_style == NodeStyle::Disc;
-    if disc {
-        // Stop short of both discs so nodes float on their links.
-        let gap = disc_edge_gap(app);
-        let trim_a = app.node_visual_radius(edge.a) + gap;
-        let trim_b = app.node_visual_radius(edge.b) + gap;
-        let (dx, dy) = (x2 - x1, y2 - y1);
-        let len = dx.hypot(dy);
-        if len <= trim_a + trim_b {
-            return;
+    focus: Option<usize>,
+    incident: bool,
+) -> Color {
+    if incident {
+        if edge.directed && app.ui.edge_direction_colors {
+            return match edge.dir_from {
+                Some(from) if Some(from) == focus => app.theme.edge_out,
+                Some(_) => app.theme.edge_in,
+                None => app.theme.edge_active,
+            };
         }
-        let (ux, uy) = (dx / len, dy / len);
-        x1 += ux * trim_a;
-        y1 += uy * trim_a;
-        x2 -= ux * trim_b;
-        y2 -= uy * trim_b;
+        return app.theme.edge_active;
     }
-    ctx.draw(&Segment {
+    let base = edge.color.unwrap_or(app.theme.edge);
+    if focus.is_some() {
+        mix(base, app.theme.bg, app.theme.edge_dim_factor)
+    } else {
+        base
+    }
+}
+
+/// Color along a tapered directed edge at `t` (`0.0` source, `1.0` target).
+fn taper_color(app: &App, color: Color, t: f32) -> Color {
+    let start = mix(color, app.theme.bg, TAPER_START_DIM);
+    let end = mix(color, app.theme.fg, TAPER_END_BOOST);
+    mix(start, end, t)
+}
+
+/// Draws an edge's line, split into color-graded pieces when tapered.
+fn draw_edge_line(
+    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+    app: &App,
+    item: &EdgeDraw,
+) {
+    let g = &item.geom;
+    let segment = |x1: f32, y1: f32, x2: f32, y2: f32, color: Color| Segment {
         x1: f64::from(x1),
         y1: f64::from(y1),
         x2: f64::from(x2),
         y2: f64::from(y2),
         color,
-    });
+    };
+    if !(g.directed && app.ui.edge_taper) {
+        ctx.draw(&segment(g.start.0, g.start.1, g.end.0, g.end.1, item.color));
+        return;
+    }
+    let cols = g.len / app.camera.scale.max(1e-4);
+    let pieces = ((cols / TAPER_PIECE_COLS).ceil() as usize).clamp(2, 48);
+    for i in 0..pieces {
+        let t0 = i as f32 / pieces as f32;
+        let t1 = (i + 1) as f32 / pieces as f32;
+        let mid = (t0 + t1) * 0.5;
+        ctx.draw(&segment(
+            g.start.0 + g.dir.0 * g.len * t0,
+            g.start.1 + g.dir.1 * g.len * t0,
+            g.start.0 + g.dir.0 * g.len * t1,
+            g.start.1 + g.dir.1 * g.len * t1,
+            taper_color(app, item.color, mid),
+        ));
+    }
+}
 
-    if !edge.directed || !app.ui.show_arrows {
-        return;
+/// Draws arrowheads and flow particles for a directed edge. Returns `true`
+/// if anything was painted.
+fn draw_edge_markers(
+    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+    app: &App,
+    item: &EdgeDraw,
+    flow_t: f64,
+    dot_res: (f64, f64),
+) -> bool {
+    let g = &item.geom;
+    if !g.directed {
+        return false;
     }
-    let Some(from_idx) = edge.dir_from else {
-        return;
-    };
-    let to_idx = if from_idx == edge.a { edge.b } else { edge.a };
-    let (fx, fy) = app.sim.pos(from_idx);
-    let (tx, ty) = app.sim.pos(to_idx);
-    let dx = tx - fx;
-    let dy = ty - fy;
-    let dist = dx.hypot(dy);
-    let (target_r, tip_pad) = if disc {
-        (app.node_visual_radius(to_idx), disc_edge_gap(app))
+    let mut painted = false;
+    let dot = dot_size(app);
+    let head_color = if item.incident {
+        item.color
+    } else if app.ui.edge_taper {
+        taper_color(app, item.color, 1.0)
     } else {
-        (app.node_radius(to_idx), app.camera.scale * 0.35)
+        mix(item.color, app.theme.fg, ARROW_REST_BOOST)
     };
-    let min_dist = target_r + app.camera.scale * 1.5;
-    if dist <= min_dist || dist <= 1e-4 {
-        return;
+
+    let flow_on = match app.ui.edge_flow {
+        EdgeFlow::Off => false,
+        EdgeFlow::Focus => item.incident,
+        EdgeFlow::All => true,
+    };
+    if flow_on {
+        let spacing = FLOW_SPACING_COLS * app.camera.scale;
+        let speed = f64::from(app.ui.flow_speed.clamp(0.5, 60.0))
+            * f64::from(app.camera.scale);
+        let offset = (flow_t * speed).rem_euclid(f64::from(spacing)) as f32;
+        let color = mix(item.color, app.theme.fg, FLOW_BOOST);
+        let mut s = offset;
+        while s <= g.len {
+            ctx.draw(&Disc {
+                x: f64::from(g.start.0 + g.dir.0 * s),
+                y: f64::from(g.start.1 + g.dir.1 * s),
+                outer: f64::from(dot * FLOW_RADIUS_DOTS),
+                inner: 0.0,
+                color,
+                res: dot_res,
+            });
+            painted = true;
+            s += spacing;
+        }
     }
-    let ux = dx / dist;
-    let uy = dy / dist;
-    let tip_off = target_r + tip_pad;
-    let tip_x = tx - ux * tip_off;
-    let tip_y = ty - uy * tip_off;
-    let wing = app.camera.scale * 1.35;
-    let cos_a = 0.883_f32;
-    let sin_a = 0.469_f32;
-    let lx = tip_x - (ux * cos_a - uy * sin_a) * wing;
-    let ly = tip_y - (ux * sin_a + uy * cos_a) * wing;
-    let rx = tip_x - (ux * cos_a + uy * sin_a) * wing;
-    let ry = tip_y - (-ux * sin_a + uy * cos_a) * wing;
-    for (wx, wy) in [(lx, ly), (rx, ry)] {
-        ctx.draw(&Segment {
-            x1: f64::from(tip_x),
-            y1: f64::from(tip_y),
-            x2: f64::from(wx),
-            y2: f64::from(wy),
-            color,
-        });
+
+    if app.ui.show_arrows {
+        let size = app.ui.arrow_size.clamp(0.5, 3.0);
+        let mut tips = Vec::with_capacity(2);
+        if g.end_arrow {
+            let len = (dot * ARROW_LEN_DOTS * size).min(g.len);
+            tips.push((g.end, len));
+        }
+        if app.ui.arrow_position != ArrowPosition::End {
+            let len = (dot * ARROW_LEN_DOTS * size).min(g.len * 0.5);
+            let half = g.len * 0.5 + len * 0.5;
+            let tip = (g.start.0 + g.dir.0 * half, g.start.1 + g.dir.1 * half);
+            tips.push((tip, len));
+        }
+        for (tip, len) in tips {
+            if len < dot * MIN_ARROW_DOTS {
+                continue;
+            }
+            let half_w = len * ARROW_WIDTH_RATIO;
+            let base = (tip.0 - g.dir.0 * len, tip.1 - g.dir.1 * len);
+            let (nx, ny) = (-g.dir.1 * half_w, g.dir.0 * half_w);
+            let to64 = |(x, y): (f32, f32)| (f64::from(x), f64::from(y));
+            ctx.draw(&Triangle {
+                pts: [
+                    to64(tip),
+                    to64((base.0 + nx, base.1 + ny)),
+                    to64((base.0 - nx, base.1 - ny)),
+                ],
+                color: head_color,
+                res: dot_res,
+            });
+            painted = true;
+        }
+    }
+    painted
+}
+
+/// Filled triangle rasterized at sub-cell resolution, with its outline
+/// stroked so even thin or tiny triangles render without gaps.
+struct Triangle {
+    /// World-space vertices.
+    pts: [(f64, f64); 3],
+    /// Point color.
+    color: Color,
+    /// Canvas grid resolution in sub-cell points `(width, height)`.
+    res: (f64, f64),
+}
+
+impl Shape for Triangle {
+    fn draw(&self, painter: &mut Painter<'_, '_>) {
+        let (&[left, right], &[bottom, top]) = painter.bounds();
+        let (res_x, res_y) = self.res;
+        if res_x < 2.0 || res_y < 2.0 || right <= left || top <= bottom {
+            return;
+        }
+        let step_x = (right - left) / (res_x - 1.0);
+        let step_y = (top - bottom) / (res_y - 1.0);
+        let [a, b, c] = self.pts;
+        let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+        if area.abs() > 1e-12 {
+            let sign = area.signum();
+            let tol = 0.3 * step_x.min(step_y);
+            let edges = [(a, b), (b, c), (c, a)];
+            let xs = [a.0, b.0, c.0];
+            let ys = [a.1, b.1, c.1];
+            let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let gx0 = ((min_x - left) / step_x).floor().max(0.0);
+            let gx1 = ((max_x - left) / step_x).ceil().min(res_x - 1.0);
+            let gy0 = ((top - max_y) / step_y).floor().max(0.0);
+            let gy1 = ((top - min_y) / step_y).ceil().min(res_y - 1.0);
+            if gx0 <= gx1 && gy0 <= gy1 {
+                for gy in gy0 as usize..=gy1 as usize {
+                    let wy = top - gy as f64 * step_y;
+                    for gx in gx0 as usize..=gx1 as usize {
+                        let wx = left + gx as f64 * step_x;
+                        let inside = edges.iter().all(|&(p, q)| {
+                            let (ex, ey) = (q.0 - p.0, q.1 - p.1);
+                            let cross = ex * (wy - p.1) - ey * (wx - p.0);
+                            sign * cross / ex.hypot(ey).max(1e-12) >= -tol
+                        });
+                        if inside {
+                            painter.paint(gx, gy, self.color);
+                        }
+                    }
+                }
+            }
+        }
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            Segment {
+                x1: p.0,
+                y1: p.1,
+                x2: q.0,
+                y2: q.1,
+                color: self.color,
+            }
+            .draw(painter);
+        }
     }
 }
 
 /// World-space gap left between a [`NodeStyle::Disc`] node and its edges.
 fn disc_edge_gap(app: &App) -> f32 {
-    let (sub_x, _) = app.ui.marker.sub_cells();
-    app.camera.scale / f32::from(sub_x) * DISC_EDGE_GAP_DOTS
+    dot_size(app) * DISC_EDGE_GAP_DOTS
 }
 
 /// Draws node `idx` in [`NodeStyle::Disc`]: a filled disc (hollow ring for
@@ -1393,6 +1666,102 @@ mod tests {
 
         // Sub-point radii still leave a single visible dot.
         assert_eq!(draw(0.2, 0.0).len(), 1);
+    }
+
+    /// Builds a pinned directed graph `a -> b`, `c -> a` laid out on a line.
+    fn directed_line_app(ui: serde_json::Value) -> App {
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                { "id": "a", "x": 0.0, "y": 0.3, "pinned": true },
+                { "id": "b", "x": 30.0, "y": 0.3, "pinned": true },
+                { "id": "c", "x": -30.0, "y": 0.3, "pinned": true }
+            ],
+            "edges": [
+                { "source": "a", "target": "b", "directed": true },
+                { "source": "c", "target": "a", "directed": true }
+            ],
+            "config": {
+                "camera": {
+                    "initial_x": 0.0,
+                    "initial_y": 0.0,
+                    "initial_scale": 1.0
+                },
+                "theme": {
+                    "edge": "#555555",
+                    "edge_out": "#00aaff",
+                    "edge_in": "#ff8800"
+                },
+                "ui": ui
+            }
+        }))
+        .unwrap();
+        App::new(input, false)
+    }
+
+    /// Distinct foreground colors among Braille cells in `buf`.
+    fn braille_colors(buf: &Buffer) -> std::collections::HashSet<Color> {
+        buf.area
+            .positions()
+            .filter(|&p| {
+                buf[p]
+                    .symbol()
+                    .chars()
+                    .all(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+            })
+            .map(|p| buf[p].fg)
+            .collect()
+    }
+
+    /// Verifies focused directed edges split into outgoing/incoming colors,
+    /// and fall back to `edge_active` when direction colors are disabled.
+    #[test]
+    fn focused_directed_edges_use_in_out_colors() {
+        let ui = serde_json::json!({ "show_grid": false });
+        let mut app = directed_line_app(ui);
+        app.apply_command(crate::data::EngineCommand::FocusNode {
+            id: "a".to_string(),
+            center: false,
+        });
+        let out = Color::Rgb(0x00, 0xaa, 0xff);
+        let inc = Color::Rgb(0xff, 0x88, 0x00);
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(colors.contains(&out) && colors.contains(&inc));
+
+        app.ui.edge_direction_colors = false;
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(!colors.contains(&out) && !colors.contains(&inc));
+        assert!(colors.contains(&app.theme.edge_active));
+    }
+
+    /// Verifies mid-edge arrowheads widen a straight edge, and taper grades
+    /// its color from source to target.
+    #[test]
+    fn directed_edges_draw_mid_arrows_and_taper() {
+        let dot_rows = |app: &mut App| {
+            let dots = braille_dots(&render_to_buffer(app, 100, 20));
+            // Columns 56..72 hold only the middle of the a->b edge.
+            dots.iter()
+                .filter(|&&(x, _)| (112..144).contains(&x))
+                .map(|&(_, y)| y)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let ui = serde_json::json!({
+            "show_grid": false,
+            "label_mode": "focus",
+            "show_arrows": false
+        });
+        let mut app = directed_line_app(ui);
+        assert_eq!(dot_rows(&mut app).len(), 1, "plain edge is one dot row");
+        app.ui.show_arrows = true;
+        app.ui.arrow_position = ArrowPosition::Middle;
+        assert!(dot_rows(&mut app).len() >= 3, "mid arrowhead missing");
+
+        app.ui.show_arrows = false;
+        let flat = braille_colors(&render_to_buffer(&mut app, 100, 20)).len();
+        app.ui.edge_taper = true;
+        let tapered =
+            braille_colors(&render_to_buffer(&mut app, 100, 20)).len();
+        assert!(tapered >= flat + 3, "taper should grade edge colors");
     }
 
     #[test]

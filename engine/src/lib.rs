@@ -20,11 +20,11 @@ pub mod theme;
 pub use app::{App, InputMode};
 pub use camera::Camera;
 pub use data::{
-    BorderStyle, CameraConfig, CanvasMarker, Edge, EdgeInput, EdgeRemoval,
-    EngineCommand, EngineEvent, FilterConfig, Graph, GraphConfig, GraphInput,
-    GroupRule, LabelMode, LabelPosition, Node, NodeAction, NodeInput,
-    NodeStyle, PhysicsConfig, ProviderMeta, ProviderOption, ProviderOptionKind,
-    UiConfig, demo_graph, merge_json,
+    ArrowPosition, BorderStyle, CameraConfig, CanvasMarker, Edge, EdgeFlow,
+    EdgeInput, EdgeRemoval, EngineCommand, EngineEvent, FilterConfig, Graph,
+    GraphConfig, GraphInput, GroupRule, LabelMode, LabelPosition, Node,
+    NodeAction, NodeInput, NodeStyle, PhysicsConfig, ProviderMeta,
+    ProviderOption, ProviderOptionKind, UiConfig, demo_graph, merge_json,
 };
 pub use physics::Simulation;
 pub use rng::Rng;

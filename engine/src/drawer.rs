@@ -13,7 +13,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::data::{
-    EngineEvent, GroupRule, LabelPosition, NodeStyle, ProviderOptionKind,
+    ArrowPosition, EdgeFlow, EngineEvent, GroupRule, LabelPosition, NodeStyle,
+    ProviderOptionKind,
 };
 use crate::theme::parse_hex_color;
 
@@ -115,7 +116,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 7,
+        DrawerTab::Display => 13,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -557,19 +558,23 @@ fn toggle_hidden_kind(app: &mut App, kind: &str) {
     app.recompute_visibility();
 }
 
-/// Applies Display tab changes (`NodeStyle`, `LabelMode`, grid, sizing).
+/// Returns the value after (or before, when `dir < 0`) `cur` in `values`,
+/// wrapping around.
+fn cycle_value<T: Copy + PartialEq>(values: &[T], cur: T, dir: i32) -> T {
+    let len = values.len() as i32;
+    let pos = values.iter().position(|&v| v == cur).unwrap_or(0) as i32;
+    let step = if dir < 0 { -1 } else { 1 };
+    values[(pos + step).rem_euclid(len) as usize]
+}
+
+/// Applies Display tab changes (node style, labels, grid, edges, sizing).
 fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
     let d = dir as f32;
     match row {
         0 => {
             const STYLES: [NodeStyle; 3] =
                 [NodeStyle::Disc, NodeStyle::Solid, NodeStyle::Ring];
-            let cur = STYLES
-                .iter()
-                .position(|&s| s == app.ui.node_style)
-                .unwrap_or(0);
-            let next = (cur as i32 + dir.signum().max(-1)).rem_euclid(3);
-            app.ui.node_style = STYLES[next as usize];
+            app.ui.node_style = cycle_value(&STYLES, app.ui.node_style, dir);
         }
         1 => {
             app.label_mode = if dir >= 0 {
@@ -587,10 +592,32 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
         3 => app.ui.show_grid = !app.ui.show_grid,
         4 => app.ui.show_arrows = !app.ui.show_arrows,
         5 => {
+            const POSITIONS: [ArrowPosition; 3] = [
+                ArrowPosition::End,
+                ArrowPosition::Middle,
+                ArrowPosition::Both,
+            ];
+            app.ui.arrow_position =
+                cycle_value(&POSITIONS, app.ui.arrow_position, dir);
+        }
+        6 => {
+            app.ui.arrow_size = (app.ui.arrow_size + 0.25 * d).clamp(0.5, 3.0);
+        }
+        7 => app.ui.edge_direction_colors = !app.ui.edge_direction_colors,
+        8 => app.ui.edge_taper = !app.ui.edge_taper,
+        9 => {
+            const FLOWS: [EdgeFlow; 3] =
+                [EdgeFlow::Off, EdgeFlow::Focus, EdgeFlow::All];
+            app.ui.edge_flow = cycle_value(&FLOWS, app.ui.edge_flow, dir);
+        }
+        10 => {
+            app.ui.flow_speed = (app.ui.flow_speed + 1.0 * d).clamp(1.0, 40.0);
+        }
+        11 => {
             app.ui.node_base_radius =
                 (app.ui.node_base_radius + 0.1 * d).clamp(0.2, 2.5);
         }
-        6 => {
+        12 => {
             app.ui.label_zoom_threshold =
                 (app.ui.label_zoom_threshold + 0.05 * d).clamp(0.05, 3.0);
         }
@@ -913,6 +940,38 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 check(app.ui.show_arrows),
                 Span::styled("Directed arrows", fg),
             ]));
+            out.push(kv_line(
+                "Arrow pos",
+                app.ui.arrow_position.as_str(),
+                dim,
+                accent,
+            ));
+            out.push(kv_line(
+                "Arrow size",
+                &format!("{:.2}", app.ui.arrow_size),
+                dim,
+                fg,
+            ));
+            out.push(Line::from(vec![
+                check(app.ui.edge_direction_colors),
+                Span::styled("In/out colors", fg),
+            ]));
+            out.push(Line::from(vec![
+                check(app.ui.edge_taper),
+                Span::styled("Tapered edges", fg),
+            ]));
+            out.push(kv_line(
+                "Edge flow",
+                app.ui.edge_flow.as_str(),
+                dim,
+                accent,
+            ));
+            out.push(kv_line(
+                "Flow speed",
+                &format!("{:.0}", app.ui.flow_speed),
+                dim,
+                fg,
+            ));
             out.push(kv_line(
                 "Node radius",
                 &format!("{:.1}", app.ui.node_base_radius),

@@ -1,7 +1,7 @@
 //! Application state, input handling, and simulation/camera orchestration.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
@@ -11,9 +11,9 @@ use ratatui::layout::Rect;
 
 use crate::camera::Camera;
 use crate::data::{
-    Edge, EngineCommand, EngineEvent, FilterConfig, Graph, GraphConfig,
-    GraphInput, GroupRule, LabelMode, NodeAction, NodeStyle, ProviderMeta,
-    UiConfig, merge_json,
+    Edge, EdgeFlow, EngineCommand, EngineEvent, FilterConfig, Graph,
+    GraphConfig, GraphInput, GroupRule, LabelMode, NodeAction, NodeStyle,
+    ProviderMeta, UiConfig, merge_json,
 };
 use crate::drawer::{self, DrawerState};
 use crate::physics::Simulation;
@@ -21,6 +21,9 @@ use crate::query::compute_visibility;
 use crate::rng::Rng;
 use crate::search::search_nodes;
 use crate::theme::{Theme, ThemeConfig, parse_hex_color};
+
+/// Frame-rate cap while only edge flow particles (not physics) animate.
+const FLOW_MAX_FPS: u32 = 30;
 
 /// Fraction of [`App::node_radius`] used when drawing [`NodeStyle::Disc`].
 const DISC_RADIUS_SCALE: f32 = 0.75;
@@ -95,6 +98,8 @@ pub struct App {
     rng: Rng,
     /// Outbound events queued for emission to the host editor.
     pending_events: Vec<EngineEvent>,
+    /// Reference instant driving edge flow particle animation.
+    flow_epoch: Instant,
 }
 
 /// Returns `true` if `(column, row)` lies strictly within `area`.
@@ -161,6 +166,7 @@ impl App {
             theme_config,
             rng,
             pending_events: Vec::new(),
+            flow_epoch: Instant::now(),
         }
     }
 
@@ -284,10 +290,10 @@ impl App {
     }
 
     /// Advances the physics simulation for up to `steps_per_frame` iterations
-    /// while animating.
+    /// while settling or dragging.
     pub fn tick(&mut self) {
         for _ in 0..self.sim.config().steps_per_frame {
-            if !self.is_animating() {
+            if !self.physics_active() {
                 break;
             }
             let dragged = self.dragging.map(|(idx, _)| idx);
@@ -296,15 +302,48 @@ impl App {
     }
 
     /// Returns `true` when physics is still settling or a node is dragged.
-    pub fn is_animating(&self) -> bool {
+    pub fn physics_active(&self) -> bool {
         !self.sim.is_settled() || self.dragging.is_some()
+    }
+
+    /// Returns `true` while frames must keep redrawing: physics is active or
+    /// edge flow particles are animating.
+    pub fn is_animating(&self) -> bool {
+        self.physics_active() || self.flow_active()
+    }
+
+    /// Returns `true` when `ui.edge_flow` has at least one visible directed
+    /// edge to animate.
+    pub fn flow_active(&self) -> bool {
+        let focus = match self.ui.edge_flow {
+            EdgeFlow::Off => return false,
+            EdgeFlow::Focus => match self.focus_node() {
+                Some(f) => Some(f),
+                None => return false,
+            },
+            EdgeFlow::All => None,
+        };
+        self.graph.edges.iter().any(|e| {
+            e.directed
+                && self.is_visible(e.a)
+                && self.is_visible(e.b)
+                && focus.is_none_or(|f| e.a == f || e.b == f)
+        })
+    }
+
+    /// Seconds elapsed on the edge flow animation clock.
+    pub fn flow_seconds(&self) -> f64 {
+        self.flow_epoch.elapsed().as_secs_f64()
     }
 
     /// Returns the target poll/render interval based on animation activity.
     pub fn frame_interval(&self) -> Duration {
         if self.is_animating() {
-            let fps = u64::from(self.ui.active_fps.clamp(1, 240));
-            Duration::from_millis((1000 / fps).max(1))
+            let mut fps = self.ui.active_fps.clamp(1, 240);
+            if !self.physics_active() {
+                fps = fps.min(FLOW_MAX_FPS);
+            }
+            Duration::from_millis((1000 / u64::from(fps)).max(1))
         } else {
             let idle_ms = if self.live_connected {
                 self.ui.idle_poll_ms.min(self.ui.command_poll_ms)
@@ -1046,6 +1085,49 @@ mod tests {
                 f32::from(area.y + area.height.saturating_sub(1)),
             ) as u16;
         (col, row)
+    }
+
+    /// Verifies edge flow keeps frames animating only for its configured scope
+    /// without driving physics steps.
+    #[test]
+    fn edge_flow_animates_without_stepping_physics() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "x": 0.0, "y": 0.0, "pinned": true },
+                    { "id": "b", "x": 10.0, "y": 0.0, "pinned": true },
+                    { "id": "c", "x": 0.0, "y": 10.0, "pinned": true }
+                ],
+                "edges": [
+                    { "source": "a", "target": "b", "directed": true },
+                    { "source": "a", "target": "c" }
+                ]
+            }),
+            false,
+        );
+        for _ in 0..2000 {
+            if app.sim.is_settled() {
+                break;
+            }
+            app.tick();
+        }
+        assert!(!app.physics_active());
+        assert!(!app.is_animating());
+
+        app.ui.edge_flow = EdgeFlow::All;
+        assert!(app.is_animating());
+        let idle_ms = app.frame_interval().as_millis();
+        assert!(idle_ms >= u128::from(1000 / FLOW_MAX_FPS));
+        let temp = app.sim.temperature();
+        app.tick();
+        assert_eq!(app.sim.temperature(), temp, "flow must not step physics");
+
+        app.ui.edge_flow = EdgeFlow::Focus;
+        assert!(!app.is_animating(), "no focus means nothing to animate");
+        app.selected = Some(2);
+        assert!(!app.is_animating(), "c has no directed edges");
+        app.selected = Some(0);
+        assert!(app.is_animating());
     }
 
     /// Verifies left-click activates a node while left-drag moves and reheats

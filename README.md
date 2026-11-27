@@ -181,6 +181,11 @@ require("graph").setup({
             node_style = "disc", -- "disc" | "solid" (classic orbs) | "ring"
             label_position = "below", -- "below" | "right"
             label_decollide = true,
+            arrow_position = "end", -- "end" | "middle" | "both"
+            arrow_size = 1.0,
+            edge_direction_colors = true, -- focused out/in edge colors
+            edge_taper = false, -- dim source -> bright target
+            edge_flow = "off", -- "off" | "focus" | "all" (animated)
             show_grid = true,
         },
         theme = {

@@ -108,6 +108,58 @@ pub enum NodeStyle {
     Ring,
 }
 
+/// Where directed-edge arrowheads are drawn along each edge.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrowPosition {
+    /// At the target end, clear of the target node.
+    #[default]
+    End,
+    /// At the midpoint, never occluded by nodes.
+    Middle,
+    /// At both the midpoint and the target end.
+    Both,
+}
+
+impl ArrowPosition {
+    /// Returns the `snake_case` config name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::End => "end",
+            Self::Middle => "middle",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Which directed edges show animated flow particles.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeFlow {
+    /// No flow animation.
+    #[default]
+    Off,
+    /// Only directed edges incident to the focused node.
+    Focus,
+    /// Every visible directed edge.
+    All,
+}
+
+impl EdgeFlow {
+    /// Returns the `snake_case` config name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Focus => "focus",
+            Self::All => "all",
+        }
+    }
+}
+
 /// Placement of node labels relative to the node circle.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
@@ -335,6 +387,19 @@ pub struct UiConfig {
     pub drawer_width: u16,
     /// Whether to skip overlapping screen-space node labels by priority.
     pub label_decollide: bool,
+    /// Where arrowheads are drawn along directed edges.
+    pub arrow_position: ArrowPosition,
+    /// Arrowhead size multiplier (`0.5..=3.0`).
+    pub arrow_size: f32,
+    /// Color the focused node's outgoing and incoming directed edges with
+    /// `theme.edge_out` / `theme.edge_in`.
+    pub edge_direction_colors: bool,
+    /// Fade directed edges from dim at the source to bright at the target.
+    pub edge_taper: bool,
+    /// Which directed edges show animated flow particles.
+    pub edge_flow: EdgeFlow,
+    /// Flow particle speed in terminal columns per second.
+    pub flow_speed: f32,
 }
 
 impl Default for UiConfig {
@@ -375,6 +440,12 @@ impl Default for UiConfig {
             show_arrows: true,
             drawer_width: 34,
             label_decollide: true,
+            arrow_position: ArrowPosition::End,
+            arrow_size: 1.0,
+            edge_direction_colors: true,
+            edge_taper: false,
+            edge_flow: EdgeFlow::Off,
+            flow_speed: 8.0,
         }
     }
 }

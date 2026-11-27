@@ -174,6 +174,15 @@
                 "label_decollide": { "type": "boolean" },
                 "show_grid": { "type": "boolean" },
                 "show_arrows": { "type": "boolean" },
+                "arrow_position": {
+                    "type": "string",
+                    "enum": ["end", "middle", "both"]
+                },
+                "arrow_size": { "type": "number", "minimum": 0.5, "maximum": 3 },
+                "edge_direction_colors": { "type": "boolean" },
+                "edge_taper": { "type": "boolean" },
+                "edge_flow": { "type": "string", "enum": ["off", "focus", "all"] },
+                "flow_speed": { "type": "number", "minimum": 1, "maximum": 40 },
                 "drawer_width": { "type": "integer", "minimum": 20 }
             }
         },
@@ -186,6 +195,8 @@
                 "accent2": { "type": "string" },
                 "edge": { "type": "string" },
                 "edge_active": { "type": "string" },
+                "edge_out": { "type": "string" },
+                "edge_in": { "type": "string" },
                 "group_colors": {
                     "type": "object",
                     "additionalProperties": { "type": "string" }
