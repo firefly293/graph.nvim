@@ -118,6 +118,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `settled_threshold` | `number` | `0.02` | Temperature below which the simulation is settled. |
 | `steps_per_frame` | `integer` | `3` | Maximum physics steps per rendered frame; stops early (after one) once half the frame time is spent. |
 | `pre_settle_steps` | `integer` | `80` | Warm-up steps executed before the first frame. |
+| `threads` | `integer` | `0` | Worker threads for Barnes-Hut repulsion on graphs of 4096+ nodes (`0` = all cores, `1` = single-threaded). Results are identical for any thread count. |
 | `pre_settle_budget_ms` | `integer` | `150` | Wall-clock cap on warm-up steps (`0` = unlimited); large graphs appear immediately and finish settling live. |
 | `reheat_on_drag` | `number` | `0.4` | Temperature boost when dragging a node. |
 | `drag_min_temperature` | `number` | `0.25` | Minimum temperature maintained while dragging. |
@@ -193,6 +194,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `edge_taper` | `boolean` | `false` | Fade directed edges from dim at the source to bright at the target. |
 | `edge_flow` | `string` | `"off"` | Animated particles flowing source -> target: `"off"`, `"focus"` (focused node's directed edges), or `"all"`. Redraws at up to 30 FPS while active. |
 | `flow_speed` | `number` | `8.0` | Flow particle speed in terminal columns per second. |
+| `lod` | `boolean` | `true` | Zoom level of detail: as rest-length edges shrink below ~5 columns on screen, `disc` nodes shrink toward dots (hubs stay larger), resting edges fade, and hub labels are capped so dense graphs stay legible. |
 
 ### 3.6 `config.theme` (`ThemeConfig`)
 

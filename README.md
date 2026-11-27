@@ -187,6 +187,7 @@ require("graph").setup({
             edge_direction_colors = false, -- focused out/in edge colors
             edge_taper = false, -- dim source -> bright target
             edge_flow = "off", -- "off" | "focus" | "all" (animated)
+            lod = true, -- zoomed out: dot nodes, faded edges, fewer labels
             show_grid = true,
             show_border = true, -- outer frame (toggle: drawer Display tab)
         },

@@ -191,6 +191,7 @@
                 "edge_taper": { "type": "boolean" },
                 "edge_flow": { "type": "string", "enum": ["off", "focus", "all"] },
                 "flow_speed": { "type": "number", "minimum": 1, "maximum": 40 },
+                "lod": { "type": "boolean" },
                 "drawer_width": { "type": "integer", "minimum": 20 }
             }
         },

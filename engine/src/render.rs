@@ -38,6 +38,12 @@ const MAX_GRID_POINTS: i64 = 1200;
 /// Maximum concentric rings drawn when filling a solid Braille node orb.
 const MAX_FILL_RINGS: usize = 8;
 
+/// Canvas cells per hub label allowed at minimum level of detail.
+const LOD_CELLS_PER_LABEL: f32 = 240.0;
+
+/// Maximum fade of resting edges toward `bg` at minimum level of detail.
+const LOD_EDGE_FADE: f32 = 0.5;
+
 /// Gap in sub-cell points between a [`NodeStyle::Disc`] node and its edges.
 const DISC_EDGE_GAP_DOTS: f32 = 1.5;
 
@@ -432,6 +438,9 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
             // layers replace whole cells, so focused edges and markers stay
             // crisp instead of tinting, or being recolored by, crossing lines.
             let flow_t = app.flow_seconds();
+            // Zoomed-out LOD: fade resting edges so dense regions read as
+            // structure rather than a solid hairball.
+            let edge_fade = (1.0 - app.zoom_detail()) * LOD_EDGE_FADE;
             let mut resting = Vec::new();
             let mut focused = Vec::new();
             for edge in &app.graph.edges {
@@ -446,9 +455,14 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                     continue;
                 };
                 let incident = focus == Some(edge.a) || focus == Some(edge.b);
+                let mut color =
+                    edge_color(app, edge, focus, incident, dim_others);
+                if !incident && edge_fade > 0.0 {
+                    color = mix(color, app.theme.bg, edge_fade);
+                }
                 let item = EdgeDraw {
                     geom,
-                    color: edge_color(app, edge, focus, incident, dim_others),
+                    color,
                     incident,
                 };
                 if incident {
@@ -637,7 +651,9 @@ fn edge_geometry(app: &App, edge: &Edge) -> Option<EdgeGeom> {
     let (x2, y2) = app.sim.pos(dst);
     let (dx, dy) = (x2 - x1, y2 - y1);
     let full = dx.hypot(dy);
-    if full < 1e-4 {
+    // Sub-dot edges paint nothing meaningful; with LOD on, skip them.
+    let min_len = if app.ui.lod { dot_size(app) } else { 1e-4 };
+    if full < min_len {
         return None;
     }
     let dir = (dx / full, dy / full);
@@ -977,6 +993,13 @@ impl Shape for Disc {
         // World units per grid point, matching `Painter::get_point`.
         let step_x = (right - left) / (res_x - 1.0);
         let step_y = (top - bottom) / (res_y - 1.0);
+        // Sub-point discs (common when zoomed out) are a single dot.
+        if self.inner <= 0.0 && self.outer < 0.5 * step_x.min(step_y) {
+            if let Some((gx, gy)) = painter.get_point(self.x, self.y) {
+                painter.paint(gx, gy, self.color);
+            }
+            return;
+        }
         let gx0 = ((self.x - self.outer - left) / step_x).floor().max(0.0);
         let gx1 = ((self.x + self.outer - left) / step_x)
             .ceil()
@@ -1036,15 +1059,6 @@ struct LabelBox {
     col_end: i32,
 }
 
-impl LabelBox {
-    /// Returns `true` when `self` and `other` overlap on the same terminal row.
-    fn overlaps(self, other: Self) -> bool {
-        self.row == other.row
-            && self.col_start < other.col_end
-            && self.col_end > other.col_start
-    }
-}
-
 /// Projected node label candidate awaiting de-collision and canvas output.
 struct LabelCandidate<'a> {
     /// Priority key determining draw order and occlusion survival.
@@ -1074,8 +1088,10 @@ fn draw_labels_layer(
     let aspect = app.camera.aspect_ratio();
     let x_span = (x_bounds[1] - x_bounds[0]).max(1e-6);
     let y_span = (y_bounds[1] - y_bounds[0]).max(1e-6);
-    let view_w = f64::from(canvas_area.width.max(1));
-    let view_h = f64::from(canvas_area.height.max(1));
+    // Same projection ratatui uses when printing canvas labels, so the
+    // collision boxes land exactly where the text does.
+    let view_w = f64::from(canvas_area.width.saturating_sub(1));
+    let view_h = f64::from(canvas_area.height.saturating_sub(1));
     let mut candidates = Vec::new();
 
     for (i, node) in app.graph.nodes.iter().enumerate() {
@@ -1183,11 +1199,40 @@ fn draw_labels_layer(
 
     if app.ui.label_decollide {
         candidates.sort_by_key(|a| Reverse(a.prio));
-        let mut placed: Vec<LabelBox> = Vec::with_capacity(candidates.len());
+        // Per-row cell occupancy: checking a label costs its width, not the
+        // number of labels already placed.
+        let width = i32::from(canvas_area.width);
+        // Zoomed out, cap hub/plain labels (best first) so names don't bury
+        // the graph; focus, active, and neighbor labels are never capped.
+        let detail = app.zoom_detail();
+        let cells =
+            f32::from(canvas_area.width) * f32::from(canvas_area.height);
+        let minor_cap = if detail >= 1.0 {
+            usize::MAX
+        } else {
+            ((cells / LOD_CELLS_PER_LABEL) * (1.0 + 4.0 * detail)).max(3.0)
+                as usize
+        };
+        let mut minor_placed = 0usize;
+        let mut occupied = vec![
+            false;
+            usize::from(canvas_area.width)
+                * usize::from(canvas_area.height)
+        ];
         let mut accepted = Vec::with_capacity(candidates.len());
         for cand in candidates {
-            if !placed.iter().any(|p| p.overlaps(cand.screen)) {
-                placed.push(cand.screen);
+            let b = cand.screen;
+            let cols = b.col_start.max(0)..b.col_end.min(width);
+            let row_start = (b.row * width) as usize;
+            let span =
+                row_start + cols.start as usize..row_start + cols.end as usize;
+            let minor = cand.prio.tier <= 1;
+            if minor && minor_placed >= minor_cap {
+                continue;
+            }
+            if !occupied[span.clone()].iter().any(|&o| o) {
+                occupied[span].fill(true);
+                minor_placed += usize::from(minor);
                 accepted.push(cand);
             }
         }
@@ -1521,6 +1566,43 @@ mod tests {
         let mut app = App::new(input, false);
         let buf = render_to_buffer(&mut app, 70, 22);
         assert!(row_text(&buf, 0).contains(&app.ui.title));
+    }
+
+    /// Verifies zoomed-out LOD shrinks disc nodes and fades resting edges,
+    /// and that `ui.lod = false` restores full detail.
+    #[test]
+    fn zoomed_out_lod_shrinks_nodes_and_fades_edges() {
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                { "id": "a", "x": -200.0, "y": 3.0, "pinned": true },
+                { "id": "b", "x": 200.0, "y": 3.0, "pinned": true }
+            ],
+            "edges": [{ "source": "a", "target": "b" }],
+            "config": {
+                "camera": {
+                    "initial_x": 0.0,
+                    "initial_y": 0.0,
+                    "initial_scale": 9.0
+                },
+                "theme": { "edge": "#555555", "bg": "#000000" },
+                "ui": { "show_grid": false, "label_mode": "focus" }
+            }
+        }))
+        .unwrap();
+        let mut app = App::new(input, true);
+        let resting = Color::Rgb(0x55, 0x55, 0x55);
+
+        // Rest edge is 9 / 9 = 1 column on screen: minimum detail.
+        assert_eq!(app.zoom_detail(), 0.0);
+        let small = app.node_visual_radius(0);
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(!colors.contains(&resting), "resting edges fade when far");
+
+        app.ui.lod = false;
+        assert_eq!(app.zoom_detail(), 1.0);
+        assert!((small / app.node_visual_radius(0) - 0.3).abs() < 1e-4);
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(colors.contains(&resting), "LOD off keeps full edge color");
     }
 
     /// Verifies following the host's active buffer highlights its links
