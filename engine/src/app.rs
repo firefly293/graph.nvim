@@ -25,6 +25,15 @@ use crate::theme::{Theme, ThemeConfig, parse_hex_color};
 /// Frame-rate cap while only edge flow particles (not physics) animate.
 const FLOW_MAX_FPS: u32 = 30;
 
+/// On-screen rest edge length (columns) at and above which LOD is full.
+const LOD_FULL_COLS: f32 = 5.0;
+
+/// On-screen rest edge length (columns) at and below which LOD is minimal.
+const LOD_MIN_COLS: f32 = 1.0;
+
+/// Disc node size multiplier at minimum level of detail.
+const LOD_MIN_NODE_SCALE: f32 = 0.3;
+
 /// Fraction of [`App::node_radius`] used when drawing [`NodeStyle::Disc`].
 const DISC_RADIUS_SCALE: f32 = 0.75;
 
@@ -250,13 +259,30 @@ impl App {
     }
 
     /// Computes the world-space radius node `idx` is actually drawn at, which
-    /// is tighter than [`Self::node_radius`] for [`NodeStyle::Disc`].
+    /// is tighter than [`Self::node_radius`] for [`NodeStyle::Disc`] and
+    /// shrinks further with [`Self::zoom_detail`] when `ui.lod` is enabled.
     pub fn node_visual_radius(&self, idx: usize) -> f32 {
         let factor = match self.ui.node_style {
-            NodeStyle::Disc => DISC_RADIUS_SCALE,
+            NodeStyle::Disc => {
+                let lod = LOD_MIN_NODE_SCALE
+                    + (1.0 - LOD_MIN_NODE_SCALE) * self.zoom_detail();
+                DISC_RADIUS_SCALE * lod
+            }
             NodeStyle::Solid | NodeStyle::Ring => 1.0,
         };
         self.node_radius(idx) * factor
+    }
+
+    /// Level of detail in `0.0..=1.0` from how long a rest-length edge is on
+    /// screen: `1.0` at [`LOD_FULL_COLS`] columns or more (or with `ui.lod`
+    /// off), `0.0` at [`LOD_MIN_COLS`] or less.
+    pub fn zoom_detail(&self) -> f32 {
+        if !self.ui.lod {
+            return 1.0;
+        }
+        let link = self.sim.config().link_length.max(0.1);
+        let cols = link / self.camera.scale.max(1e-4);
+        ((cols - LOD_MIN_COLS) / (LOD_FULL_COLS - LOD_MIN_COLS)).clamp(0.0, 1.0)
     }
 
     /// Finds the nearest node within pointer hit-test reach at terminal cell

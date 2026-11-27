@@ -119,7 +119,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 14,
+        DrawerTab::Display => 15,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -625,6 +625,7 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
             app.ui.label_zoom_threshold =
                 (app.ui.label_zoom_threshold + 0.05 * d).clamp(0.05, 3.0);
         }
+        14 => app.ui.lod = !app.ui.lod,
         _ => {}
     }
 }
@@ -991,6 +992,10 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 dim,
                 fg,
             ));
+            out.push(Line::from(vec![
+                check(app.ui.lod),
+                Span::styled("Zoom LOD", fg),
+            ]));
         }
         DrawerTab::Forces => {
             let p = app.sim.config();
