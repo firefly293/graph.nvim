@@ -6,6 +6,7 @@
 //! centered help overlay.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -23,7 +24,7 @@ use crate::data::{
     NodeStyle,
 };
 use crate::drawer;
-use crate::query::resolve_group_color;
+use crate::query::{CompiledGroups, resolve_group_color};
 use crate::search::search_nodes;
 use crate::theme::mix;
 
@@ -475,14 +476,23 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
             }
 
             // Halos, filled/ring nodes, and pinned markers.
+            let groups = CompiledGroups::new(&app.groups);
+            let mut group_cache: HashMap<Option<&str>, Color> = HashMap::new();
             for (i, node) in app.graph.nodes.iter().enumerate() {
                 if !app.is_visible(i) {
                     continue;
                 }
                 let (x, y) = app.sim.pos(i);
-                let base = resolve_group_color(node, &app.groups)
-                    .unwrap_or_else(|| {
-                        app.theme.node_color(node.color, node.group.as_deref())
+                // Theme colors depend only on the group name, so resolve each
+                // distinct group once per frame.
+                let base =
+                    groups.resolve(node).or(node.color).unwrap_or_else(|| {
+                        *group_cache
+                            .entry(node.group.as_deref())
+                            .or_insert_with(|| {
+                                app.theme
+                                    .node_color(None, node.group.as_deref())
+                            })
                     });
                 let color = if Some(i) == focus {
                     app.theme.accent2

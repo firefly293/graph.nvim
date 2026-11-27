@@ -16,22 +16,57 @@ fn update_best(best: &mut Option<i32>, candidate: i32) {
     *best = Some(best.map_or(candidate, |cur| cur.max(candidate)));
 }
 
-/// Computes a case-insensitive subsequence match score for `query` within
-/// `haystack`.
-///
-/// Returns `Some(0)` when `query` is empty and `None` when `query` is not a
-/// subsequence of `haystack`. Higher scores reward consecutive character runs,
-/// matches at index `0`, and matches after separator characters,
-/// with a mild penalty for longer target strings.
-pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
-    let q_chars: Vec<char> =
-        query.chars().flat_map(char::to_lowercase).collect();
-    if q_chars.is_empty() {
-        return Some(0);
+/// Reusable fuzzy scorer holding a lowercased query and a scratch buffer, so
+/// scoring many targets allocates nothing per target.
+struct FuzzyMatcher {
+    /// Lowercased query characters.
+    query: Vec<char>,
+    /// Scratch buffer for the lowercased target.
+    target: Vec<char>,
+}
+
+impl FuzzyMatcher {
+    /// Prepares a matcher for `query`.
+    fn new(query: &str) -> Self {
+        Self {
+            query: query.chars().flat_map(char::to_lowercase).collect(),
+            target: Vec::new(),
+        }
     }
 
-    let t_chars: Vec<char> =
-        haystack.chars().flat_map(char::to_lowercase).collect();
+    /// Returns `true` when the query is a lowercase subsequence of `haystack`.
+    fn is_subsequence(&self, haystack: &str) -> bool {
+        let mut q = self.query.iter().peekable();
+        for ch in haystack.chars().flat_map(char::to_lowercase) {
+            if q.peek() == Some(&&ch) {
+                q.next();
+                if q.peek().is_none() {
+                    return true;
+                }
+            }
+        }
+        q.peek().is_none()
+    }
+
+    /// Scores `haystack`; see [`fuzzy_score`].
+    fn score(&mut self, haystack: &str) -> Option<i32> {
+        if self.query.is_empty() {
+            return Some(0);
+        }
+        // Most targets don't match: reject them before lowercasing into the
+        // buffer and running the multi-start scoring pass.
+        if !self.is_subsequence(haystack) {
+            return None;
+        }
+        self.target.clear();
+        self.target
+            .extend(haystack.chars().flat_map(char::to_lowercase));
+        score_chars(&self.query, &self.target)
+    }
+}
+
+/// Scores lowercased `q_chars` against lowercased `t_chars`.
+fn score_chars(q_chars: &[char], t_chars: &[char]) -> Option<i32> {
     if q_chars.len() > t_chars.len() {
         return None;
     }
@@ -91,6 +126,17 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     best
 }
 
+/// Computes a case-insensitive subsequence match score for `query` within
+/// `haystack`.
+///
+/// Returns `Some(0)` when `query` is empty and `None` when `query` is not a
+/// subsequence of `haystack`. Higher scores reward consecutive character runs,
+/// matches at index `0`, and matches after separator characters,
+/// with a mild penalty for longer target strings.
+pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    FuzzyMatcher::new(query).score(haystack)
+}
+
 /// Searches all nodes in `graph` and returns matching node indices sorted by
 /// descending `(best_score, node.degree)`, then ascending node index.
 ///
@@ -101,24 +147,28 @@ pub fn search_nodes(graph: &Graph, query: &str) -> Vec<usize> {
         return Vec::new();
     }
 
+    let mut matcher = FuzzyMatcher::new(trimmed);
     let mut scored: Vec<(i32, usize, usize)> = Vec::new();
 
     for (idx, node) in graph.nodes.iter().enumerate() {
         let mut best: Option<i32> = None;
 
-        if let Some(score) = fuzzy_score(trimmed, &node.label) {
+        if let Some(score) = matcher.score(&node.label) {
             update_best(&mut best, score + LABEL_MATCH_BONUS);
         }
+        // The subtitle defaults to the ID; scoring it twice can't change
+        // the best score.
         if !node.subtitle.is_empty()
-            && let Some(score) = fuzzy_score(trimmed, &node.subtitle)
+            && node.subtitle != node.id
+            && let Some(score) = matcher.score(&node.subtitle)
         {
             update_best(&mut best, score);
         }
-        if let Some(score) = fuzzy_score(trimmed, &node.id) {
+        if let Some(score) = matcher.score(&node.id) {
             update_best(&mut best, score);
         }
         for tag in &node.tags {
-            if let Some(score) = fuzzy_score(trimmed, tag) {
+            if let Some(score) = matcher.score(tag) {
                 update_best(&mut best, score);
             }
         }
