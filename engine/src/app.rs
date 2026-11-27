@@ -212,10 +212,12 @@ impl App {
     }
 
     /// Returns the node whose neighborhood is emphasized (everything else
-    /// dims): the hovered node, else a user-chosen selection. Following the
-    /// host's active buffer marks a node active without dimming the graph.
+    /// dims): the hovered or dragged node, else a keyboard/search/host
+    /// `focus_node` selection. Following the host's active buffer, or having
+    /// clicked/dragged a node, does not keep the graph dimmed.
     pub fn spotlight_node(&self) -> Option<usize> {
         self.hovered
+            .or(self.dragging.map(|(idx, _)| idx))
             .or(self.selected.filter(|_| self.selection_spotlit))
     }
 
@@ -435,7 +437,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(idx) = self.node_at(event.column, event.row) {
                     self.dragging = Some((idx, false));
-                    self.select_spotlit(idx);
+                    // Selected for the footer/keys, but only spotlit while the
+                    // drag lasts (see `spotlight_node`).
+                    self.selected = Some(idx);
+                    self.selection_spotlit = false;
                 } else if rect_contains(
                     self.canvas_area,
                     event.column,
@@ -467,6 +472,9 @@ impl App {
                 }
                 self.dragging = None;
                 self.panning = None;
+                // Drag events don't refresh hover; resync from the release
+                // position so the spotlight ends once the pointer leaves.
+                self.hovered = self.node_at(event.column, event.row);
             }
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some(idx) = self.node_at(event.column, event.row) {
@@ -1151,6 +1159,44 @@ mod tests {
         assert!(!app.is_animating(), "c has no directed edges");
         app.selected = Some(0);
         assert!(app.is_animating());
+    }
+
+    /// Verifies dragging spotlights a node only until release.
+    #[test]
+    fn drag_spotlight_ends_on_release() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "x": 0.0, "y": 0.0, "pinned": true },
+                    { "id": "b", "x": 10.0, "y": 0.0, "pinned": true }
+                ],
+                "edges": [{ "source": "a", "target": "b" }]
+            }),
+            true,
+        );
+        let (nx, ny) = app.sim.pos(0);
+        let (col, row) = world_to_cell(&app, nx, ny);
+        let (far_col, far_row) = (col.saturating_sub(15), row);
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            col,
+            row,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            far_col,
+            far_row,
+        ));
+        assert_eq!(app.spotlight_node(), Some(0), "spotlit while dragging");
+
+        // Release away from where the node now sits, then move elsewhere.
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            far_col,
+            far_row.saturating_add(8),
+        ));
+        assert_eq!(app.spotlight_node(), None, "no spotlight after release");
+        assert_eq!(app.selected, Some(0), "drag still selects the node");
     }
 
     /// Verifies left-click activates a node while left-drag moves and reheats
