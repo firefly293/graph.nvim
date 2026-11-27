@@ -69,15 +69,15 @@ full Neovim manual via `:help graph`.
 
 ## Commands
 
-| Command | Description |
-| --- | --- |
-| `:Graph [provider]` | Open the graph in a floating modal (closes when opening a file). |
-| `:GraphSidebar [provider]` | Open a persistent, live-updating vertical split sidebar. |
-| `:GraphToggle [provider]` | Toggle the graph window open or closed. |
-| `:GraphRefresh` | Re-scan the workspace and update the active live graph. |
-| `:GraphPreset <name>` | Launch the graph using a named preset from `.graph.nvim.json` or global config. |
-| `:GraphDemo` | Launch the built-in multi-cluster demo graph (4 components + orphans). |
-| `:GraphBuild` | Build `graph-engine` in release mode via Cargo. |
+| Command                    | Description                                                                     |
+| -------------------------- | ------------------------------------------------------------------------------- |
+| `:Graph [provider]`        | Open the graph in a floating modal (closes when opening a file).                |
+| `:GraphSidebar [provider]` | Open a persistent, live-updating vertical split sidebar.                        |
+| `:GraphToggle [provider]`  | Toggle the graph window open or closed.                                         |
+| `:GraphRefresh`            | Re-scan the workspace and update the active live graph.                         |
+| `:GraphPreset <name>`      | Launch the graph using a named preset from `.graph.nvim.json` or global config. |
+| `:GraphDemo`               | Launch the built-in multi-cluster demo graph (4 components + orphans).          |
+| `:GraphBuild`              | Build `graph-engine` in release mode via Cargo.                                 |
 
 ---
 
@@ -101,32 +101,32 @@ full Neovim manual via `:help graph`.
 
 ### Mouse
 
-| Input | Action |
-| --- | --- |
-| Left click (no drag) | Open clicked node |
-| Left drag (on node) | Move node and reheat local layout |
-| Left drag (on background) | Pan viewport |
-| Right click (on node) | Pin / unpin node |
-| Scroll wheel | Zoom anchored at cursor |
+| Input                     | Action                            |
+| ------------------------- | --------------------------------- |
+| Left click (no drag)      | Open clicked node                 |
+| Left drag (on node)       | Move node and reheat local layout |
+| Left drag (on background) | Pan viewport                      |
+| Right click (on node)     | Pin / unpin node                  |
+| Scroll wheel              | Zoom anchored at cursor           |
 
 ### Keyboard
 
-| Key | Action |
-| --- | --- |
-| `h j k l` / Arrows | Pan viewport |
-| `+` / `=` / `-` | Zoom in / out |
-| `f` / `0` | Fit graph to viewport |
-| `Tab` / `Shift-Tab` | Cycle focus by degree (or search matches) |
-| `Enter` / `v` / `s` / `t` | Open / vsplit / split / tab |
-| `/` | Fuzzy search (`Enter` open, `Esc` cancel) |
-| `c` | Toggle right-side control drawer (`1`-`5`, `[`/`]` switch tabs) |
-| `S` / `W` | Save drawer settings to `.graph.nvim.json` / global config |
-| `p` | Pin / unpin focused node |
-| `L` | Cycle label mode (`auto` -> `all` -> `focus`) |
-| `g` | Toggle background dot grid |
-| `r` / `R` | Reheat physics / re-scatter unpinned nodes |
-| `?` | Toggle help overlay |
-| `q` / `Esc` | Clear search, close help, or quit |
+| Key                       | Action                                                          |
+| ------------------------- | --------------------------------------------------------------- |
+| `h j k l` / Arrows        | Pan viewport                                                    |
+| `+` / `=` / `-`           | Zoom in / out                                                   |
+| `f` / `0`                 | Fit graph to viewport                                           |
+| `Tab` / `Shift-Tab`       | Cycle focus by degree (or search matches)                       |
+| `Enter` / `v` / `s` / `t` | Open / vsplit / split / tab                                     |
+| `/`                       | Fuzzy search (`Enter` open, `Esc` cancel)                       |
+| `c`                       | Toggle right-side control drawer (`1`-`5`, `[`/`]` switch tabs) |
+| `S` / `W`                 | Save drawer settings to `.graph.nvim.json` / global config      |
+| `p`                       | Pin / unpin focused node                                        |
+| `L`                       | Cycle label mode (`auto` -> `all` -> `focus`)                   |
+| `g`                       | Toggle background dot grid                                      |
+| `r` / `R`                 | Reheat physics / re-scatter unpinned nodes                      |
+| `?`                       | Toggle help overlay                                             |
+| `q` / `Esc`               | Clear search, close help, or quit                               |
 
 ---
 
@@ -218,7 +218,11 @@ opened directly via `:GraphPreset <name>`:
         "query": "-kind:test"
     },
     "groups": [
-        { "query": "kind:struct OR kind:class", "color": "#7aa2f7", "enabled": true }
+        {
+            "query": "kind:struct OR kind:class",
+            "color": "#7aa2f7",
+            "enabled": true
+        }
     ],
     "presets": {
         "focus": {
@@ -264,6 +268,21 @@ nvim --headless -u NONE -l tests/run.lua
 cargo test --manifest-path engine/Cargo.toml --locked
 cargo clippy --manifest-path engine/Cargo.toml --all-targets --locked -- -D warnings
 ```
+
+### Benchmarks
+
+Engine scalability benchmarks (`engine/benches/engine.rs`) cover physics,
+layout settling, rendering, live updates, search, and filtering on synthetic
+1k–50k node graphs (sparse, clustered, hub, and chain topologies). They run in
+CI via the [Bench workflow](.github/workflows/bench.yml): weekly, on PRs that
+touch the engine (base vs. head on the same runner, regressions over 20% flagged
+as warnings), or on demand:
+
+```bash
+gh workflow run bench.yml -f filter='physics_step|render_frame' -f compare_ref=v0.2.1
+```
+
+Results appear in the run summary; raw Criterion data is uploaded as an artifact.
 
 ---
 

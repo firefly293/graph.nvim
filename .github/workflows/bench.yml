@@ -1,0 +1,110 @@
+name: Bench
+
+# Engine scalability benchmarks (1k-50k node synthetic graphs). Runs only in
+# CI: on demand, weekly, and on PRs touching the engine. PRs benchmark the base
+# and head commits back to back on the same runner and report the change.
+# Results never fail the run; regressions surface as warnings.
+
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Criterion filter regex, e.g. physics_step|render (empty = all)"
+        required: false
+        default: ""
+        type: string
+      compare_ref:
+        description: "Branch, tag, or SHA to compare against (empty = none)"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    - cron: "0 9 * * 1"
+  pull_request:
+    paths:
+      - "engine/src/**"
+      - "engine/benches/**"
+      - "engine/Cargo.toml"
+      - "engine/Cargo.lock"
+      - ".github/workflows/bench.yml"
+      - ".github/scripts/bench_summary.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Engine benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FILTER: ${{ inputs.filter }}
+      BASE_REF: >-
+        ${{ github.event_name == 'pull_request'
+        && github.event.pull_request.base.sha
+        || inputs.compare_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "engine -> target"
+
+      - name: Configure shared Criterion output
+        run: |
+          echo "CRITERION_HOME=${RUNNER_TEMP}/criterion" >> "${GITHUB_ENV}"
+          lscpu | grep -E "Model name|^CPU\(s\)" || true
+
+      - name: Benchmark base (${{ env.BASE_REF }})
+        id: base
+        if: env.BASE_REF != ''
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --verify -q "${BASE_REF}^{commit}" \
+            || git rev-parse --verify "origin/${BASE_REF}^{commit}")"
+          echo "Comparing against ${BASE_REF} (${sha})"
+          git worktree add --detach "${RUNNER_TEMP}/base" "${sha}"
+          if [[ ! -f "${RUNNER_TEMP}/base/engine/benches/engine.rs" ]]; then
+            echo "Base has no engine benchmarks; skipping comparison."
+            echo "compare=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          # Share the cached target dir so only graph-engine recompiles.
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/engine/target" \
+            cargo bench --locked \
+            --manifest-path "${RUNNER_TEMP}/base/engine/Cargo.toml" \
+            --bench engine -- --noplot --save-baseline base ${FILTER:+"$FILTER"}
+          echo "compare=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Benchmark head
+        run: |
+          set -euo pipefail
+          args=(--noplot)
+          if [[ "${{ steps.base.outputs.compare }}" == "true" ]]; then
+            args+=(--baseline-lenient base)
+          fi
+          cargo bench --locked --manifest-path engine/Cargo.toml \
+            --bench engine -- "${args[@]}" ${FILTER:+"$FILTER"}
+
+      - name: Summarize results
+        if: always()
+        run: >
+          python3 .github/scripts/bench_summary.py
+          --title "Engine benchmarks (${{ github.sha }})"
+
+      - name: Upload raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-${{ github.run_id }}
+          path: ${{ runner.temp }}/criterion
+          if-no-files-found: ignore
+          retention-days: 30
