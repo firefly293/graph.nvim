@@ -15,7 +15,9 @@ use graph_engine::data::{EdgeInput, EngineCommand, NodeInput};
 use graph_engine::query::compute_visibility;
 use graph_engine::render::render;
 use graph_engine::search::search_nodes;
-use graph_engine::{App, FilterConfig, GraphConfig, GraphInput, Rng};
+use graph_engine::{
+    App, FilterConfig, GraphConfig, GraphInput, GroupRule, Rng,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -253,14 +255,31 @@ fn layout_settle(c: &mut Criterion) {
     group.finish();
 }
 
+/// Color-group rules like the example project configs (evaluated per node).
+fn color_groups() -> Vec<GroupRule> {
+    [
+        ("kind:test", "#9ece6a"),
+        ("tag:core", "#7aa2f7"),
+        ("group:md -tag:draft", "#bb9af7"),
+    ]
+    .into_iter()
+    .map(|(query, color)| GroupRule {
+        query: query.to_string(),
+        color: color.to_string(),
+        label: None,
+        enabled: true,
+    })
+    .collect()
+}
+
 /// Renders one frame of `app` into a reset `buf`.
 fn frame(app: &mut App, buf: &mut Buffer) {
     buf.reset();
     render(app, TERM, buf);
 }
 
-/// Full frame render: zoomed to fit, zoomed in, and with a focused hub
-/// dimming everything else.
+/// Full frame render: zoomed to fit, zoomed in, fit with color-group rules,
+/// and with a focused hub dimming everything else.
 fn render_frame(c: &mut Criterion) {
     let mut group = c.benchmark_group("render_frame");
     tune(&mut group);
@@ -273,11 +292,21 @@ fn render_frame(c: &mut Criterion) {
             b.iter(|| frame(&mut app, &mut buf));
         });
 
+        let (before_zoom, before_x, before_y) =
+            (app.camera.scale, app.camera.x, app.camera.y);
         let (x, y) = app.sim.pos(0);
         app.camera.scale = app.camera.config.fit_min_scale;
         app.camera.x = x;
         app.camera.y = y;
         group.bench_function(format!("zoomed/{n}"), |b| {
+            b.iter(|| frame(&mut app, &mut buf));
+        });
+
+        app.camera.scale = before_zoom;
+        app.camera.x = before_x;
+        app.camera.y = before_y;
+        app.groups = color_groups();
+        group.bench_function(format!("groups/{n}"), |b| {
             b.iter(|| frame(&mut app, &mut buf));
         });
 
