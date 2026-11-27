@@ -98,7 +98,8 @@ local function to_rel_id(session, abs_path)
 end
 
 --- Builds the engine config payload for `--config`, preventing double borders
---- when Neovim draws its own floating window border.
+--- when Neovim draws its own floating window border and applying per-layout
+--- `window.<mode>.show_border` overrides (splits default to borderless).
 ---@param cfg GraphConfig
 ---@param provider GraphProvider|nil
 ---@param win_handle GraphWindowHandle
@@ -109,6 +110,10 @@ local function build_engine_config(cfg, provider, win_handle)
     engine_cfg.ui = engine_cfg.ui or {}
     if win_handle.has_nvim_border and engine_cfg.ui.show_border == nil then
         engine_cfg.ui.show_border = false
+    end
+    local layout = win_handle.mode ~= "float" and cfg.window[win_handle.mode]
+    if type(layout) == "table" and layout.show_border ~= nil then
+        engine_cfg.ui.show_border = layout.show_border
     end
     local opts = provider and provider.get_options and provider.get_options(cfg)
         or {}

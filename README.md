@@ -148,6 +148,7 @@ require("graph").setup({
         vsplit = {
             width = 0.38,
             side = "right",
+            show_border = false, -- engine frame in the sidebar
         },
     },
     live = {

@@ -23,7 +23,15 @@
                     "type": "string",
                     "enum": ["float", "vsplit", "split", "tab"]
                 },
-                "enable_mouse_hover": { "type": "boolean" }
+                "enable_mouse_hover": { "type": "boolean" },
+                "vsplit": {
+                    "type": "object",
+                    "properties": { "show_border": { "type": "boolean" } }
+                },
+                "split": {
+                    "type": "object",
+                    "properties": { "show_border": { "type": "boolean" } }
+                }
             }
         },
         "live": {

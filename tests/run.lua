@@ -351,6 +351,35 @@ test("session.restore_orphans revives restored engine terminals", function()
     vim.cmd("only")
 end)
 
+test("splits hide the engine frame unless configured", function()
+    local session = require("graph.session")
+    local function engine_ui(opts)
+        local s = assert(session.start(opts))
+        local fd = assert(io.open(s.paths.config))
+        local ui = vim.json.decode(fd:read("*a")).ui or {}
+        fd:close()
+        session.stop()
+        return ui
+    end
+
+    assert(engine_ui({ demo = true }).show_border == nil, "float keeps frame")
+    assert(engine_ui({ demo = true, mode = "vsplit" }).show_border == false)
+    assert(engine_ui({ demo = true, mode = "split" }).show_border == false)
+
+    -- A saved `engine.ui.show_border` does not resurrect the sidebar frame,
+    -- but the per-layout option does.
+    local saved = { engine = { ui = { show_border = true } } }
+    local ui = engine_ui({ demo = true, mode = "vsplit", config = saved })
+    assert(ui.show_border == false)
+    ui = engine_ui({
+        demo = true,
+        mode = "vsplit",
+        config = { window = { vsplit = { show_border = true } } },
+    })
+    assert(ui.show_border == true)
+    vim.cmd("only")
+end)
+
 test("project_config loads, saves, and applies presets cleanly", function()
     local pc = require("graph.project_config")
     local dir = vim.fn.tempname()

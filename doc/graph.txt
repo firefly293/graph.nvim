@@ -159,8 +159,10 @@ Defaults passed to `require("graph").setup(opts)`: >lua
             mode = "float",
             enable_mouse_hover = true,
             float = { width = 0.85, height = 0.85, border = "none" },
-            vsplit = { width = 0.38, side = "right" },
-            split = { height = 0.40, side = "bottom" },
+            -- `show_border`: engine frame in splits (overrides
+            -- `engine.ui.show_border`; floats keep their frame).
+            vsplit = { width = 0.38, side = "right", show_border = false },
+            split = { height = 0.40, side = "bottom", show_border = false },
         },
         live = {
             enabled = true,

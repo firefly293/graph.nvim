@@ -11,6 +11,8 @@ local M = {}
 ---@field width? number Fractional (<1) or column width for vertical splits.
 ---@field height? number Fractional (<1) or row height for horizontal splits.
 ---@field side string Placement side ("left"|"right" or "top"|"bottom").
+---@field show_border? boolean Engine frame border in this layout (overrides
+---`engine.ui.show_border`; default `false` so splits sit flush).
 
 ---@class GraphWindowConfig
 ---@field mode string Default window mode ("float"|"vsplit"|"split"|"tab").
@@ -59,10 +61,12 @@ M.defaults = {
         vsplit = {
             width = 0.38,
             side = "right",
+            show_border = false,
         },
         split = {
             height = 0.40,
             side = "bottom",
+            show_border = false,
         },
     },
     live = {
