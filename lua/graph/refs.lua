@@ -27,6 +27,14 @@ local MAX_LINES = 20000
 ---@field reverse boolean Checking the edge backwards (mutual links); finders
 ---should then return only exact matches, never loose text fallbacks.
 
+--- Resolves `path` to a comparable form, following symlinks (e.g. macOS
+--- `/var` -> `/private/var`) so buffer names match the files they edit.
+---@param path string
+---@return string
+local function canonical(path)
+    return (vim.uv or vim.loop).fs_realpath(path) or vim.fs.normalize(path)
+end
+
 --- Returns the lines of `path`, preferring a loaded buffer so unsaved edits
 --- are searched too.
 ---@param path string
@@ -35,12 +43,12 @@ function M.read_lines(path)
     if type(path) ~= "string" or path == "" then
         return {}
     end
-    local want = vim.fs.normalize(path)
+    local want = canonical(path)
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do
         if
             vim.api.nvim_buf_is_loaded(buf)
             and vim.bo[buf].buftype == ""
-            and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == want
+            and canonical(vim.api.nvim_buf_get_name(buf)) == want
         then
             return vim.api.nvim_buf_get_lines(buf, 0, MAX_LINES, false)
         end
