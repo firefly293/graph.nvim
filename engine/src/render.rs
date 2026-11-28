@@ -344,7 +344,9 @@ fn build_bottom_left_line(
     app: &App,
     bg: ratatui::style::Color,
 ) -> Line<'static> {
-    if let Some(idx) = app.focus_node() {
+    if let Some(line) = hovered_edge_line(app, bg) {
+        line
+    } else if let Some(idx) = app.focus_node() {
         let node = &app.graph.nodes[idx];
         let dot_color = if app.hover_or_selected_is_active(idx) {
             app.theme.accent2
@@ -410,14 +412,60 @@ fn build_bottom_right_line(
     Line::from(spans)
 }
 
+/// Describes the hovered edge (`source → target · kind`) for the footer, or
+/// `None` when no edge is hovered.
+fn hovered_edge_line(app: &App, bg: Color) -> Option<Line<'static>> {
+    let (a, b) = app.hovered_edge?;
+    let pos = app
+        .graph
+        .edges
+        .binary_search_by_key(&(a, b), |e| (e.a, e.b))
+        .ok()?;
+    let edge = &app.graph.edges[pos];
+    let (src, dst, arrow) = match edge.dir_from {
+        Some(from) if edge.directed => {
+            (from, if from == a { b } else { a }, "→")
+        }
+        _ => (a, b, "—"),
+    };
+    let label = |i: usize| app.graph.nodes[i].label.clone();
+    let mut spans = vec![
+        Span::styled(" ⟋ ", Style::new().fg(app.theme.edge_active).bg(bg)),
+        Span::styled(
+            format!("{} {arrow} {} ", label(src), label(dst)),
+            Style::new().fg(app.theme.fg).bg(bg),
+        ),
+    ];
+    if let Some(kind) = &edge.kind {
+        spans.push(Span::styled(
+            format!("· {kind} "),
+            Style::new().fg(app.theme.dim).bg(bg),
+        ));
+    }
+    spans.push(Span::styled(
+        "· ⏎ jump ",
+        Style::new().fg(app.theme.dim).bg(bg),
+    ));
+    Some(Line::from(spans))
+}
+
 /// Renders the layered graph [`Canvas`] (dot grid, resting edges, focused
 /// edges, nodes, labels).
 fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
     let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
-    let focus = app.focus_node();
-    // Only a hovered or user-picked node dims the rest of the graph; the
-    // host's active buffer is highlighted without greying everything out.
-    let dim_others = app.spotlight_node().is_some();
+    // A hovered edge takes over emphasis: just it and its two endpoints.
+    let edge_hover = app.hovered_edge;
+    let is_edge_end =
+        |i: usize| edge_hover.is_some_and(|(a, b)| i == a || i == b);
+    let focus = if edge_hover.is_some() {
+        None
+    } else {
+        app.focus_node()
+    };
+    // Only a hovered or user-picked node (or a hovered edge) dims the rest
+    // of the graph; the host's active buffer is highlighted without greying
+    // everything out.
+    let dim_others = app.spotlight_node().is_some() || edge_hover.is_some();
     let node_count = app.graph.nodes.len();
     let grid_points = compute_grid_points(app, x_bounds, y_bounds);
     let (sub_x, sub_y) = app.ui.marker.sub_cells();
@@ -463,7 +511,9 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 let Some(geom) = edge_geometry(app, edge) else {
                     continue;
                 };
-                let incident = focus == Some(edge.a) || focus == Some(edge.b);
+                let incident = focus == Some(edge.a)
+                    || focus == Some(edge.b)
+                    || edge_hover == Some((edge.a, edge.b));
                 let mut color =
                     edge_color(app, edge, focus, incident, dim_others);
                 if !incident && edge_fade > 0.0 {
@@ -522,7 +572,8 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                 } else if node.active {
                     app.theme.accent
                 } else if dim_others
-                    && focus.is_some_and(|f| !app.graph.are_neighbors(f, i))
+                    && !is_edge_end(i)
+                    && focus.is_none_or(|f| !app.graph.are_neighbors(f, i))
                 {
                     mix(base, app.theme.bg, app.theme.node_dim_factor)
                 } else {
@@ -608,7 +659,14 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
             ctx.layer();
 
             // Labels (priority-ordered + optional de-collision).
-            draw_labels_layer(ctx, app, canvas_area, x_bounds, y_bounds, focus);
+            draw_labels_layer(
+                ctx,
+                app,
+                canvas_area,
+                (x_bounds, y_bounds),
+                focus,
+                edge_hover,
+            );
         });
 
     canvas.render(canvas_area, buf);
@@ -1183,9 +1241,9 @@ fn draw_labels_layer(
     ctx: &mut ratatui::widgets::canvas::Context<'_>,
     app: &App,
     canvas_area: Rect,
-    x_bounds: [f64; 2],
-    y_bounds: [f64; 2],
+    (x_bounds, y_bounds): ([f64; 2], [f64; 2]),
     focus: Option<usize>,
+    edge_hover: Option<(usize, usize)>,
 ) {
     let label_dim = mix(app.theme.fg, app.theme.bg, app.theme.label_dim_factor);
     let aspect = app.camera.aspect_ratio();
@@ -1202,13 +1260,15 @@ fn draw_labels_layer(
             continue;
         }
         let is_focus = Some(i) == focus;
+        let is_edge_end = edge_hover.is_some_and(|(a, b)| i == a || i == b);
         let is_neighbor = focus.is_some_and(|f| app.graph.are_neighbors(f, i));
         let is_hub = node.degree >= app.graph.hub_threshold;
         let visible = match app.label_mode {
             LabelMode::All => true,
-            LabelMode::FocusOnly => is_focus || node.active,
+            LabelMode::FocusOnly => is_focus || is_edge_end || node.active,
             LabelMode::Auto => {
                 is_focus
+                    || is_edge_end
                     || is_neighbor
                     || node.active
                     || is_hub
@@ -1225,6 +1285,8 @@ fn draw_labels_layer(
             Style::new()
                 .fg(app.theme.accent2)
                 .add_modifier(Modifier::BOLD)
+        } else if is_edge_end {
+            Style::new().fg(app.theme.fg).add_modifier(Modifier::BOLD)
         } else if node.active {
             Style::new()
                 .fg(app.theme.accent)
@@ -1269,7 +1331,7 @@ fn draw_labels_layer(
             continue;
         }
 
-        let tier = if is_focus {
+        let tier = if is_focus || is_edge_end {
             4
         } else if node.active {
             3
@@ -1493,6 +1555,7 @@ fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
         Line::from(Span::styled(" Mouse", section_style)),
         entry("Left drag", "Move node or pan viewport"),
         entry("Left click", "Open clicked node"),
+        entry("Click edge", "Jump to where it links"),
         entry("Right click", "Toggle pin on node"),
         entry("Scroll wheel", "Zoom centered on cursor"),
         Line::from(""),
@@ -1966,6 +2029,24 @@ mod tests {
         let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
         assert!(!colors.contains(&out) && !colors.contains(&inc));
         assert!(colors.contains(&app.theme.edge_active));
+    }
+
+    /// Verifies a hovered edge is highlighted, everything else dims, and the
+    /// footer describes it.
+    #[test]
+    fn hovered_edge_highlights_and_describes_link() {
+        let ui = serde_json::json!({ "show_grid": false });
+        let mut app = directed_line_app(ui);
+        let (a, b) = (app.graph.id_to_index["a"], app.graph.id_to_index["b"]);
+        app.hovered_edge = Some((a.min(b), a.max(b)));
+        let buf = render_to_buffer(&mut app, 100, 20);
+        let colors = braille_colors(&buf);
+        assert!(colors.contains(&app.theme.edge_active));
+        assert!(
+            !colors.contains(&Color::Rgb(0x55, 0x55, 0x55)),
+            "the other edge is dimmed"
+        );
+        assert!(all_text(&buf).contains("a → b"));
     }
 
     /// Verifies mid-edge arrowheads widen a straight edge, and taper grades

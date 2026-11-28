@@ -1008,6 +1008,24 @@ pub enum EngineEvent {
         /// Metadata attached to the node.
         metadata: Value,
     },
+    /// Emitted when the user activates a hovered edge, so the host can jump
+    /// to where `source` references `target`.
+    EdgeAction {
+        /// Action requested (`open`, `vsplit`, `split`, or `tab`).
+        action: NodeAction,
+        /// Referencing node ID (the edge's origin when directed).
+        source: String,
+        /// Referenced node ID.
+        target: String,
+        /// Semantic edge kind, if any (e.g. `"import"`, `"wikilink"`).
+        kind: Option<String>,
+        /// Whether `source -> target` is a known direction.
+        directed: bool,
+        /// Metadata of the source node.
+        source_metadata: Value,
+        /// Metadata of the target node.
+        target_metadata: Value,
+    },
     /// Emitted when the user requests persisting config changes.
     SaveConfig {
         /// Persistence scope (`"project"` or `"global"`).

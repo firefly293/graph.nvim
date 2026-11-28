@@ -22,6 +22,12 @@ use crate::rng::Rng;
 use crate::search::search_nodes;
 use crate::theme::{Theme, ThemeConfig, parse_hex_color};
 
+/// Maximum distance in cells from the cursor to an edge for hovering it.
+const EDGE_HIT_CELLS: f32 = 0.75;
+
+/// Minimum [`App::zoom_detail`] at which edges can be hovered.
+const EDGE_HOVER_MIN_DETAIL: f32 = 0.25;
+
 /// Frame-rate cap while only edge flow particles (not physics) animate.
 const FLOW_MAX_FPS: u32 = 30;
 
@@ -73,6 +79,11 @@ pub struct App {
     pub hovered: Option<usize>,
     /// Currently selected node index.
     pub selected: Option<usize>,
+    /// Edge `(a, b)` under the mouse cursor when no node is hovered.
+    pub hovered_edge: Option<(usize, usize)>,
+    /// Edge pressed with the left button, activated on release unless the
+    /// press turns into a pan.
+    press_edge: Option<(usize, usize)>,
     /// Whether [`Self::selected`] was chosen by the user (click, keys, search,
     /// or an explicit `focus_node`) rather than following the host's active
     /// buffer. Only user selections spotlight the graph.
@@ -177,6 +188,8 @@ impl App {
             hovered: None,
             selected,
             selection_spotlit: false,
+            hovered_edge: None,
+            press_edge: None,
             dragging: None,
             panning: None,
             mode: InputMode::Normal,
@@ -374,6 +387,44 @@ impl App {
         }
     }
 
+    /// Finds the visible edge nearest terminal cell `(column, row)` within
+    /// [`EDGE_HIT_CELLS`], measured in cell units so rows and columns count
+    /// alike. Disabled when zoomed far out (`ui.lod`), where edges overlap
+    /// too densely to target.
+    pub fn edge_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+        if !rect_contains(self.canvas_area, column, row)
+            || self.zoom_detail() < EDGE_HOVER_MIN_DETAIL
+        {
+            return None;
+        }
+        let (px, py) = self.camera.to_world(self.canvas_area, column, row);
+        let sx = self.camera.scale.max(1e-6);
+        let sy = sx * self.camera.aspect_ratio().max(0.01);
+        let mut best: Option<((usize, usize), f32)> = None;
+        for edge in &self.graph.edges {
+            if !self.is_visible(edge.a) || !self.is_visible(edge.b) {
+                continue;
+            }
+            let (ax, ay) = self.sim.pos(edge.a);
+            let (bx, by) = self.sim.pos(edge.b);
+            // Cell-space vectors relative to the cursor.
+            let (ax, ay) = ((ax - px) / sx, (ay - py) / sy);
+            let (bx, by) = ((bx - px) / sx, (by - py) / sy);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 1e-9 {
+                (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dist = (ax + dx * t).hypot(ay + dy * t);
+            if dist <= EDGE_HIT_CELLS && best.is_none_or(|(_, d)| dist < d) {
+                best = Some(((edge.a, edge.b), dist));
+            }
+        }
+        best.map(|(key, _)| key)
+    }
+
     /// Fraction of the remaining distance to cover this frame for
     /// `ui.drag_smoothing`, scaled to the time since the last tick.
     fn ease_factor(&mut self) -> f32 {
@@ -533,6 +584,11 @@ impl App {
         match event.kind {
             MouseEventKind::Moved => {
                 self.hovered = self.node_at(event.column, event.row);
+                self.hovered_edge = if self.hovered.is_none() {
+                    self.edge_at(event.column, event.row)
+                } else {
+                    None
+                };
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(idx) = self.node_at(event.column, event.row) {
@@ -556,6 +612,9 @@ impl App {
                     event.column,
                     event.row,
                 ) {
+                    // An edge press opens it on release unless it turns into
+                    // a background pan.
+                    self.press_edge = self.edge_at(event.column, event.row);
                     self.panning = Some((event.column, event.row));
                 }
             }
@@ -576,6 +635,8 @@ impl App {
                     self.dragging = Some((idx, true));
                     self.sim.reheat(self.sim.config().reheat_on_drag);
                 } else if let Some((pc, pr)) = self.panning {
+                    self.press_edge = None;
+                    self.hovered_edge = None;
                     let dx = f32::from(event.column) - f32::from(pc);
                     let dy = f32::from(event.row) - f32::from(pr);
                     if self.ui.drag_smoothing > 0.0 {
@@ -595,6 +656,8 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some((idx, false)) = self.dragging {
                     self.activate_node(idx, NodeAction::Open);
+                } else if let Some(edge) = self.press_edge.take() {
+                    self.activate_edge(edge, NodeAction::Open);
                 }
                 // Land the node where the cursor left it; a pending pan keeps
                 // easing to a smooth stop.
@@ -686,26 +749,10 @@ impl App {
             KeyCode::Char('?') => {
                 self.show_help = !self.show_help;
             }
-            KeyCode::Enter => {
-                if let Some(idx) = self.focus_node() {
-                    self.activate_node(idx, NodeAction::Open);
-                }
-            }
-            KeyCode::Char('v') => {
-                if let Some(idx) = self.focus_node() {
-                    self.activate_node(idx, NodeAction::Vsplit);
-                }
-            }
-            KeyCode::Char('s') => {
-                if let Some(idx) = self.focus_node() {
-                    self.activate_node(idx, NodeAction::Split);
-                }
-            }
-            KeyCode::Char('t') => {
-                if let Some(idx) = self.focus_node() {
-                    self.activate_node(idx, NodeAction::Tab);
-                }
-            }
+            KeyCode::Enter => self.activate_focused(NodeAction::Open),
+            KeyCode::Char('v') => self.activate_focused(NodeAction::Vsplit),
+            KeyCode::Char('s') => self.activate_focused(NodeAction::Split),
+            KeyCode::Char('t') => self.activate_focused(NodeAction::Tab),
             KeyCode::Tab => self.cycle_by_degree(true),
             KeyCode::BackTab => self.cycle_by_degree(false),
             KeyCode::Left | KeyCode::Char('h') => {
@@ -1081,6 +1128,9 @@ impl App {
         ids: (Option<String>, Option<String>, Option<(String, bool)>),
     ) {
         let (hovered_id, selected_id, dragging_id) = ids;
+        // Edge keys are node indices, which a rebuild may shift.
+        self.hovered_edge = None;
+        self.press_edge = None;
         self.hovered = hovered_id
             .as_deref()
             .and_then(|id| self.graph.id_to_index.get(id).copied());
@@ -1120,6 +1170,55 @@ impl App {
             id: node.id.clone(),
             label: node.label.clone(),
             metadata: node.metadata.clone(),
+        });
+        if !self.keep_open {
+            self.should_quit = true;
+        }
+    }
+
+    /// Activates the hovered edge when no node is hovered, otherwise the
+    /// focused node.
+    fn activate_focused(&mut self, action: NodeAction) {
+        if self.hovered.is_none()
+            && let Some(edge) = self.hovered_edge
+        {
+            self.activate_edge(edge, action);
+        } else if let Some(idx) = self.focus_node() {
+            self.activate_node(idx, action);
+        }
+    }
+
+    /// Emits [`EngineEvent::EdgeAction`] for edge `(a, b)`, oriented
+    /// source -> target when the edge is directed, and closes unless
+    /// [`Self::keep_open`] is set.
+    fn activate_edge(&mut self, (a, b): (usize, usize), action: NodeAction) {
+        let key = (a.min(b), a.max(b));
+        let Ok(pos) =
+            self.graph.edges.binary_search_by_key(&key, |e| (e.a, e.b))
+        else {
+            return;
+        };
+        let edge = &self.graph.edges[pos];
+        let directed = edge.directed && edge.dir_from.is_some();
+        let (src, dst) = match edge.dir_from {
+            Some(from) if directed => {
+                (from, if from == edge.a { edge.b } else { edge.a })
+            }
+            _ => (edge.a, edge.b),
+        };
+        let (Some(s), Some(t)) =
+            (self.graph.nodes.get(src), self.graph.nodes.get(dst))
+        else {
+            return;
+        };
+        self.pending_events.push(EngineEvent::EdgeAction {
+            action,
+            source: s.id.clone(),
+            target: t.id.clone(),
+            kind: edge.kind.clone(),
+            directed,
+            source_metadata: s.metadata.clone(),
+            target_metadata: t.metadata.clone(),
         });
         if !self.keep_open {
             self.should_quit = true;
@@ -1474,6 +1573,100 @@ mod tests {
         }
         assert!((app.camera.x + 5.0).abs() < 1e-4, "pan lands 5 cells over");
         assert!(app.pan_target.is_none(), "pan easing finished");
+    }
+
+    /// Verifies edges can be hovered between nodes (nodes win), clicking one
+    /// emits a directed `EdgeAction`, and dragging from it pans instead.
+    #[test]
+    fn hovering_and_clicking_edges() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "x": -20.0, "y": 0.0, "pinned": true,
+                      "metadata": { "path": "/a" } },
+                    { "id": "b", "x": 20.0, "y": 0.0, "pinned": true,
+                      "metadata": { "path": "/b" } }
+                ],
+                "edges": [
+                    { "source": "b", "target": "a", "kind": "import",
+                      "directed": true }
+                ],
+                "config": {
+                    "camera": {
+                        "initial_x": 0.0,
+                        "initial_y": 0.0,
+                        "initial_scale": 1.0
+                    }
+                }
+            }),
+            true,
+        );
+        let (mid_col, mid_row) = world_to_cell(&app, 0.0, 0.0);
+        let key = (0, 1);
+        assert_eq!(app.edge_at(mid_col, mid_row), Some(key));
+        assert_eq!(app.edge_at(mid_col, mid_row + 3), None, "too far away");
+
+        app.handle_mouse(mouse_ev(MouseEventKind::Moved, mid_col, mid_row));
+        assert_eq!(app.hovered_edge, Some(key));
+        let (a_col, a_row) = world_to_cell(&app, -20.0, 0.0);
+        app.handle_mouse(mouse_ev(MouseEventKind::Moved, a_col, a_row));
+        assert_eq!(app.hovered, Some(0));
+        assert_eq!(app.hovered_edge, None, "nodes take priority");
+
+        // Click: directed edge reports b -> a with both nodes' metadata.
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            mid_col,
+            mid_row,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            mid_col,
+            mid_row,
+        ));
+        let events = app.take_events();
+        assert!(matches!(
+            events.as_slice(),
+            [EngineEvent::EdgeAction { action: NodeAction::Open, source,
+                target, kind: Some(kind), directed: true, source_metadata, .. }]
+                if source == "b" && target == "a" && kind == "import"
+                    && source_metadata["path"] == "/b"
+        ));
+
+        // Press on the edge then drag: pan, no activation.
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            mid_col,
+            mid_row,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            mid_col + 3,
+            mid_row,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            mid_col + 3,
+            mid_row,
+        ));
+        assert!(app.take_events().is_empty());
+
+        // Keyboard activates the hovered edge in a split.
+        app.settle_pan();
+        let (mid_col, mid_row) = world_to_cell(&app, 0.0, 0.0);
+        app.handle_mouse(mouse_ev(MouseEventKind::Moved, mid_col, mid_row));
+        app.handle_key(key_press(KeyCode::Char('v')));
+        assert!(matches!(
+            app.take_events().as_slice(),
+            [EngineEvent::EdgeAction {
+                action: NodeAction::Vsplit,
+                ..
+            }]
+        ));
+
+        // Zoomed far out, edges are too dense to target.
+        app.camera.scale = 40.0;
+        assert_eq!(app.edge_at(mid_col, mid_row), None);
     }
 
     /// Verifies dragging spotlights a node only until release.

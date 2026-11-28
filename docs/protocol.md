@@ -323,6 +323,26 @@ Emitted when the user activates a node (`Enter`, `v`, `s`, `t`, or left-click).
 Valid `action` values: `"open"`, `"vsplit"`, `"split"`, `"tab"`, `"select"`.
 Unless `--keep-open` is set, activating a node also exits the engine cleanly.
 
+### 5.1b `edge_action`
+
+Emitted when the user activates a hovered edge (left click, or `Enter`/`v`/
+`s`/`t` while hovering). `source`/`target` follow the edge direction when
+known; hosts typically search `source` for references to `target` (and the
+reverse, since mutual links merge into one edge).
+
+```json
+{
+    "event": "edge_action",
+    "action": "open",
+    "source": "lua/graph/init.lua",
+    "target": "lua/graph/session.lua",
+    "kind": "import",
+    "directed": true,
+    "source_metadata": { "path": "/repo/lua/graph/init.lua" },
+    "target_metadata": { "path": "/repo/lua/graph/session.lua" }
+}
+```
+
 ### 5.2 `save_config`
 
 Emitted from the control drawer (`S` project scope, `W` global scope) so the
@@ -385,7 +405,8 @@ via `{"cmd":"quit"}`.
 
 | Input | Action |
 | --- | --- |
-| Left click (no drag) | Emit `"open"` `node_action` for node under cursor |
+| Left click (no drag) | Emit `"open"` `node_action` for node under cursor, or `edge_action` for a hovered edge |
+| Hover (on edge) | Highlight the edge and its endpoints; footer shows `source → target · kind` (nodes take priority; off when zoomed far out with `lod`) |
 | Left drag (on node) | Move node interactively and reheat local layout |
 | Left drag (on canvas) | Pan viewport |
 | Right click (on node) | Toggle pin on node |
