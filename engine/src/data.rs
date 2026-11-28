@@ -401,6 +401,11 @@ pub struct UiConfig {
     /// Maximum fraction of the canvas labels may cover, also enforced per
     /// region so no area is buried in text (`>= 1.0` = unlimited).
     pub label_density: f32,
+    /// Smoothing for mouse drags and pans (`0.0..=0.95`): the fraction of the
+    /// remaining distance left after each 60 Hz frame. Terminals report the
+    /// mouse in whole cells, so easing lets nodes and the view glide through
+    /// sub-cell positions. `0` moves instantly (cell-by-cell).
+    pub drag_smoothing: f32,
     /// Where arrowheads are drawn along directed edges.
     pub arrow_position: ArrowPosition,
     /// Arrowhead size multiplier (`0.5..=3.0`).
@@ -459,6 +464,7 @@ impl Default for UiConfig {
             label_decollide: true,
             label_spacing: 1,
             label_density: 0.08,
+            drag_smoothing: 0.55,
             arrow_position: ArrowPosition::End,
             arrow_size: 1.0,
             edge_direction_colors: false,

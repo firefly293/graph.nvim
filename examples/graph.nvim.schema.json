@@ -182,6 +182,11 @@
                 "label_decollide": { "type": "boolean" },
                 "label_spacing": { "type": "integer", "minimum": 0, "maximum": 4 },
                 "label_density": { "type": "number", "minimum": 0, "maximum": 1 },
+                "drag_smoothing": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 0.95
+                },
                 "show_grid": { "type": "boolean" },
                 "show_arrows": { "type": "boolean" },
                 "arrow_position": {

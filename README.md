@@ -184,6 +184,7 @@ require("graph").setup({
             label_decollide = true,
             label_spacing = 1, -- blank rows around labels (0-4)
             label_density = 0.08, -- max canvas fraction covered by labels
+            drag_smoothing = 0.55, -- 0 = instant cell-by-cell drag/pan
             arrow_position = "end", -- "end" | "middle" | "both"
             arrow_size = 1.0,
             edge_direction_colors = false, -- focused out/in edge colors

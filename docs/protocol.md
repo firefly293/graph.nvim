@@ -188,6 +188,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `show_arrows` | `boolean` | `false` | Draw directional arrowheads on `directed` edges (toggle in the drawer's Display tab). |
 | `drawer_width` | `integer` | `34` | Column width of the collapsible right-side control drawer (`c`). |
 | `label_decollide` | `boolean` | `true` | Hide lower-priority screen-space overlapping labels when crowded. |
+| `drag_smoothing` | `number` | `0.55` | Mouse drag/pan easing (`0.0..=0.95`): fraction of the remaining distance left after each 60 Hz frame. Terminals report the mouse in whole cells, so easing lets nodes and the view glide through sub-cell positions; grabbed nodes also keep their offset from the cursor. `0` = instant, cell-by-cell. |
 | `label_spacing` | `integer` | `1` | Blank rows kept above/below each label, and twice as many columns beside it (`0..=4`), so labels never stack into blocks. Focus/active labels are exempt. |
 | `label_density` | `number` | `0.08` | Maximum fraction of the canvas labels may cover, enforced globally and per 24×8-cell region (up to 2× locally) so no area is buried in text; each region always admits one label. Scales down to 40% when zoomed out with `lod`. `>= 1.0` = unlimited. Focus/active labels are exempt; neighbor labels skip only the global cap. |
 | `arrow_position` | `string` | `"end"` | Arrowhead placement on directed edges: `"end"` (tip clear of the target node), `"middle"` (never occluded), or `"both"`. |

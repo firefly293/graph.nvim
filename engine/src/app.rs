@@ -113,6 +113,15 @@ pub struct App {
     pending_events: Vec<EngineEvent>,
     /// Reference instant driving edge flow particle animation.
     flow_epoch: Instant,
+    /// World offset from the cursor to the dragged node at grab time.
+    drag_offset: (f32, f32),
+    /// World position the dragged node eases toward.
+    drag_target: Option<(f32, f32)>,
+    /// Camera center the view eases toward after background drags.
+    pan_target: Option<(f32, f32)>,
+    /// Instant of the previous [`Self::tick`], for frame-rate independent
+    /// easing.
+    last_tick: Instant,
 }
 
 /// Returns `true` if `(column, row)` lies strictly within `area`.
@@ -186,6 +195,10 @@ impl App {
             rng,
             pending_events: Vec::new(),
             flow_epoch: Instant::now(),
+            drag_offset: (0.0, 0.0),
+            drag_target: None,
+            pan_target: None,
+            last_tick: Instant::now(),
         }
     }
 
@@ -324,6 +337,7 @@ impl App {
 
     /// Fits the camera viewport to the bounding box of currently visible nodes.
     pub fn fit(&mut self) {
+        self.pan_target = None;
         let mut bounds: Option<(f32, f32, f32, f32)> = None;
         for idx in 0..self.graph.nodes.len() {
             if !self.is_visible(idx) {
@@ -345,6 +359,7 @@ impl App {
     /// while settling or dragging, stopping early (after at least one step)
     /// once half the frame budget is spent so large graphs stay responsive.
     pub fn tick(&mut self) {
+        self.ease_pointer();
         let fps = u64::from(self.ui.active_fps.clamp(1, 240));
         let budget = Duration::from_micros(500_000 / fps);
         let started = Instant::now();
@@ -359,6 +374,53 @@ impl App {
         }
     }
 
+    /// Fraction of the remaining distance to cover this frame for
+    /// `ui.drag_smoothing`, scaled to the time since the last tick.
+    fn ease_factor(&mut self) -> f32 {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
+        self.last_tick = now;
+        let keep = self.ui.drag_smoothing.clamp(0.0, 0.95);
+        1.0 - keep.powf(dt * 60.0)
+    }
+
+    /// Moves the dragged node and the camera part of the way toward their
+    /// pointer targets, snapping once within a fraction of a dot.
+    fn ease_pointer(&mut self) {
+        let k = self.ease_factor();
+        let snap = self.camera.scale * 0.05;
+        let approach = |cur: (f32, f32), target: (f32, f32)| {
+            let (dx, dy) = (target.0 - cur.0, target.1 - cur.1);
+            if dx.hypot(dy) <= snap {
+                (target, true)
+            } else {
+                ((cur.0 + dx * k, cur.1 + dy * k), false)
+            }
+        };
+        if let (Some((idx, _)), Some(target)) =
+            (self.dragging, self.drag_target)
+        {
+            let (next, _) = approach(self.sim.pos(idx), target);
+            self.sim.set_pos(idx, next);
+        }
+        if let Some(target) = self.pan_target {
+            let (next, done) = approach((self.camera.x, self.camera.y), target);
+            (self.camera.x, self.camera.y) = next;
+            if done {
+                self.pan_target = None;
+            }
+        }
+    }
+
+    /// Jumps a pending eased pan to its target so other camera moves (keys,
+    /// zoom, fit, centering) start from where the user was heading.
+    fn settle_pan(&mut self) {
+        if let Some((x, y)) = self.pan_target.take() {
+            self.camera.x = x;
+            self.camera.y = y;
+        }
+    }
+
     /// Returns `true` when physics is still settling or a node is dragged.
     pub fn physics_active(&self) -> bool {
         !self.sim.is_settled() || self.dragging.is_some()
@@ -367,7 +429,7 @@ impl App {
     /// Returns `true` while frames must keep redrawing: physics is active or
     /// edge flow particles are animating.
     pub fn is_animating(&self) -> bool {
-        self.physics_active() || self.flow_active()
+        self.physics_active() || self.flow_active() || self.pan_target.is_some()
     }
 
     /// Returns `true` when `ui.edge_flow` has at least one visible directed
@@ -398,7 +460,7 @@ impl App {
     pub fn frame_interval(&self) -> Duration {
         if self.is_animating() {
             let mut fps = self.ui.active_fps.clamp(1, 240);
-            if !self.physics_active() {
+            if !self.physics_active() && self.pan_target.is_none() {
                 fps = fps.min(FLOW_MAX_FPS);
             }
             Duration::from_millis((1000 / u64::from(fps)).max(1))
@@ -431,6 +493,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        self.settle_pan();
 
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -474,6 +537,16 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(idx) = self.node_at(event.column, event.row) {
                     self.dragging = Some((idx, false));
+                    // Keep the grab point under the cursor instead of snapping
+                    // the node to the cell center.
+                    let (cx, cy) = self.camera.to_world(
+                        self.canvas_area,
+                        event.column,
+                        event.row,
+                    );
+                    let (nx, ny) = self.sim.pos(idx);
+                    self.drag_offset = (nx - cx, ny - cy);
+                    self.drag_target = None;
                     // Selected for the footer/keys, but only spotlit while the
                     // drag lasts (see `spotlight_node`).
                     self.selected = Some(idx);
@@ -488,24 +561,47 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some((idx, _)) = self.dragging {
-                    let world = self.camera.to_world(
+                    let (cx, cy) = self.camera.to_world(
                         self.canvas_area,
                         event.column,
                         event.row,
                     );
-                    self.sim.set_pos(idx, world);
+                    let target =
+                        (cx + self.drag_offset.0, cy + self.drag_offset.1);
+                    if self.ui.drag_smoothing > 0.0 {
+                        self.drag_target = Some(target);
+                    } else {
+                        self.sim.set_pos(idx, target);
+                    }
                     self.dragging = Some((idx, true));
                     self.sim.reheat(self.sim.config().reheat_on_drag);
                 } else if let Some((pc, pr)) = self.panning {
                     let dx = f32::from(event.column) - f32::from(pc);
                     let dy = f32::from(event.row) - f32::from(pr);
-                    self.camera.pan_cells(dx, dy);
+                    if self.ui.drag_smoothing > 0.0 {
+                        // Pan a target copy; the view eases toward it.
+                        let mut target = self.camera;
+                        if let Some((x, y)) = self.pan_target {
+                            (target.x, target.y) = (x, y);
+                        }
+                        target.pan_cells(dx, dy);
+                        self.pan_target = Some((target.x, target.y));
+                    } else {
+                        self.camera.pan_cells(dx, dy);
+                    }
                     self.panning = Some((event.column, event.row));
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some((idx, false)) = self.dragging {
                     self.activate_node(idx, NodeAction::Open);
+                }
+                // Land the node where the cursor left it; a pending pan keeps
+                // easing to a smooth stop.
+                if let (Some((idx, _)), Some(target)) =
+                    (self.dragging, self.drag_target.take())
+                {
+                    self.sim.set_pos(idx, target);
                 }
                 self.dragging = None;
                 self.panning = None;
@@ -521,6 +617,7 @@ impl App {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 if rect_contains(self.canvas_area, event.column, event.row) =>
             {
+                self.settle_pan();
                 let zoom_step = self.camera.config.zoom_step.max(1.01);
                 let factor = if event.kind == MouseEventKind::ScrollUp {
                     1.0 / zoom_step
@@ -1111,6 +1208,7 @@ impl App {
 
     /// Centers the camera on node `idx`'s current simulation coordinates.
     fn center_on(&mut self, idx: usize) {
+        self.pan_target = None;
         let (wx, wy) = self.sim.pos(idx);
         self.camera.x = wx;
         self.camera.y = wy;
@@ -1294,6 +1392,90 @@ mod tests {
         assert_eq!(pos_of(&app, "c"), c_pos);
     }
 
+    /// Advances `app` one simulated 60 Hz frame of pointer easing.
+    fn ease_frame(app: &mut App) {
+        app.last_tick = Instant::now() - Duration::from_millis(16);
+        app.tick();
+    }
+
+    /// Verifies smoothed drags and pans glide toward the cursor over frames
+    /// instead of jumping whole cells, and land exactly on release.
+    #[test]
+    fn smoothed_drag_and_pan_ease_toward_cursor() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "x": 0.0, "y": 0.0, "pinned": true },
+                    { "id": "b", "x": 40.0, "y": 0.0, "pinned": true }
+                ],
+                "edges": [],
+                "config": {
+                    "camera": {
+                        "initial_x": 0.0,
+                        "initial_y": 0.0,
+                        "initial_scale": 1.0
+                    }
+                }
+            }),
+            true,
+        );
+        assert!(app.ui.drag_smoothing > 0.0);
+        let start = app.sim.pos(0);
+        let (col, row) = world_to_cell(&app, start.0, start.1);
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            col,
+            row,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            col + 6,
+            row,
+        ));
+        assert_eq!(app.sim.pos(0), start, "no jump on the drag event itself");
+        let target = app.drag_target.expect("drag target set");
+        let dist = |p: (f32, f32)| (target.0 - p.0).hypot(target.1 - p.1);
+
+        ease_frame(&mut app);
+        let first = dist(app.sim.pos(0));
+        assert!(first > 0.0 && first < dist(start), "partial first step");
+        for _ in 0..60 {
+            ease_frame(&mut app);
+        }
+        assert!(dist(app.sim.pos(0)) < 1e-3, "converges to the cursor");
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            col + 6,
+            row,
+        ));
+        assert_eq!(app.sim.pos(0), target);
+
+        // Background pan eases the camera and keeps animating after release.
+        let (bx, by) = world_to_cell(&app, 20.0, 10.0);
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            bx,
+            by,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            bx + 5,
+            by,
+        ));
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            bx + 5,
+            by,
+        ));
+        assert_eq!(app.camera.x, 0.0, "camera waits for frames");
+        assert!(app.is_animating());
+        for _ in 0..60 {
+            ease_frame(&mut app);
+        }
+        assert!((app.camera.x + 5.0).abs() < 1e-4, "pan lands 5 cells over");
+        assert!(app.pan_target.is_none(), "pan easing finished");
+    }
+
     /// Verifies dragging spotlights a node only until release.
     #[test]
     fn drag_spotlight_ends_on_release() {
@@ -1378,12 +1560,12 @@ mod tests {
         ));
 
         // Reset quit state and verify drag moves position & reheats without
-        // activating on release.
+        // activating on release (instant, unsmoothed drag).
         app.should_quit = false;
-        let (col, row) = {
-            let (nx, ny) = app.sim.pos(0);
-            world_to_cell(&app, nx, ny)
-        };
+        app.ui.drag_smoothing = 0.0;
+        let start = app.sim.pos(0);
+        let (col, row) = world_to_cell(&app, start.0, start.1);
+        let grab = app.camera.to_world(app.canvas_area, col, row);
         app.handle_mouse(mouse_ev(
             MouseEventKind::Down(MouseButton::Left),
             col,
@@ -1400,8 +1582,10 @@ mod tests {
         assert!(
             app.sim.temperature() >= app.sim.config().reheat_on_drag - 1e-4
         );
+        // The grab offset is preserved: no snap to the cell center.
+        let cursor = app.camera.to_world(app.canvas_area, drag_col, drag_row);
         let expected_pos =
-            app.camera.to_world(app.canvas_area, drag_col, drag_row);
+            (cursor.0 + start.0 - grab.0, cursor.1 + start.1 - grab.1);
         let actual_pos = app.sim.pos(0);
         assert!((actual_pos.0 - expected_pos.0).abs() < 1e-4);
         assert!((actual_pos.1 - expected_pos.1).abs() < 1e-4);
@@ -1438,7 +1622,8 @@ mod tests {
             false,
         );
 
-        // Background mouse pan.
+        // Background mouse pan (instant, unsmoothed).
+        app.ui.drag_smoothing = 0.0;
         app.handle_mouse(mouse_ev(
             MouseEventKind::Down(MouseButton::Left),
             10,
