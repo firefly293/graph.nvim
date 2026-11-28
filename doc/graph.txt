@@ -191,7 +191,7 @@ Defaults passed to `require("graph").setup(opts)`: >lua
             groups = {},
             physics = { barnes_hut_theta = 0.7, barnes_hut_threshold = 128 },
             camera = {},
-            ui = { show_arrows = true, label_decollide = true },
+            ui = { show_arrows = false, label_decollide = true },
             theme = {},
         },
     }

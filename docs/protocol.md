@@ -185,7 +185,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `active_fps` | `integer` | `60` | Frame rate target while physics is active. |
 | `idle_poll_ms` | `integer` | `100` | Event poll timeout in milliseconds when settled. |
 | `command_poll_ms` | `integer` | `25` | Poll interval in milliseconds for live `--commands` updates. |
-| `show_arrows` | `boolean` | `true` | Draw directional arrowheads on `directed` edges. |
+| `show_arrows` | `boolean` | `false` | Draw directional arrowheads on `directed` edges (toggle in the drawer's Display tab). |
 | `drawer_width` | `integer` | `34` | Column width of the collapsible right-side control drawer (`c`). |
 | `label_decollide` | `boolean` | `true` | Hide lower-priority screen-space overlapping labels when crowded. |
 | `label_spacing` | `integer` | `1` | Blank rows kept above/below each label, and twice as many columns beside it (`0..=4`), so labels never stack into blocks. Focus/active labels are exempt. |

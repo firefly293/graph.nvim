@@ -454,7 +454,7 @@ impl Default for UiConfig {
             focus_halo_ratio: 1.38,
             orphan_size_scale: 0.78,
             command_poll_ms: 25,
-            show_arrows: true,
+            show_arrows: false,
             drawer_width: 34,
             label_decollide: true,
             label_spacing: 1,
