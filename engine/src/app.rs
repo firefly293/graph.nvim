@@ -37,11 +37,14 @@ const LOD_FULL_COLS: f32 = 5.0;
 /// On-screen rest edge length (columns) at and below which LOD is minimal.
 const LOD_MIN_COLS: f32 = 1.0;
 
+/// Level of detail below which `solid`/`ring` nodes use the disc geometry.
+const CLASSIC_LOD_START: f32 = 0.75;
+
 /// Disc node size multiplier at minimum level of detail.
 const LOD_MIN_NODE_SCALE: f32 = 0.3;
 
 /// Fraction of [`App::node_radius`] used when drawing [`NodeStyle::Disc`].
-const DISC_RADIUS_SCALE: f32 = 0.75;
+pub(crate) const DISC_RADIUS_SCALE: f32 = 0.75;
 
 /// Active keyboard input mode for the interactive graph viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,6 +136,9 @@ pub struct App {
     /// Instant of the previous [`Self::tick`], for frame-rate independent
     /// easing.
     last_tick: Instant,
+    /// Mean world length of visible edges, refreshed after physics steps and
+    /// graph changes; drives [`Self::zoom_detail`].
+    pub(crate) edge_len: f32,
 }
 
 /// Returns `true` if `(column, row)` lies strictly within `area`.
@@ -175,7 +181,7 @@ impl App {
         let selected = graph.active_node();
         let visible = compute_visibility(&graph, &config.filters, selected);
 
-        Self {
+        let mut app = Self {
             graph,
             sim,
             camera,
@@ -212,7 +218,10 @@ impl App {
             drag_target: None,
             pan_target: None,
             last_tick: Instant::now(),
-        }
+            edge_len: 0.0,
+        };
+        app.refresh_edge_len();
+        app
     }
 
     /// Returns `true` when node `idx` passes current view filters.
@@ -225,6 +234,7 @@ impl App {
     pub fn recompute_visibility(&mut self) {
         let anchor = self.selected.or_else(|| self.graph.active_node());
         self.visible = compute_visibility(&self.graph, &self.filters, anchor);
+        self.refresh_edge_len();
         if let Some(h) = self.hovered
             && !self.is_visible(h)
         {
@@ -284,30 +294,62 @@ impl App {
             * visual_scale
     }
 
-    /// Computes the world-space radius node `idx` is actually drawn at, which
-    /// is tighter than [`Self::node_radius`] for [`NodeStyle::Disc`] and
-    /// shrinks further with [`Self::zoom_detail`] when `ui.lod` is enabled.
+    /// Computes the world-space radius node `idx` is actually drawn at:
+    /// tighter than [`Self::node_radius`] for [`NodeStyle::Disc`], and for
+    /// every style shrunk with [`Self::zoom_detail`] when `ui.lod` is on.
     pub fn node_visual_radius(&self, idx: usize) -> f32 {
+        let detail = self.zoom_detail();
+        let disc = DISC_RADIUS_SCALE
+            * (LOD_MIN_NODE_SCALE + (1.0 - LOD_MIN_NODE_SCALE) * detail);
         let factor = match self.ui.node_style {
-            NodeStyle::Disc => {
-                let lod = LOD_MIN_NODE_SCALE
-                    + (1.0 - LOD_MIN_NODE_SCALE) * self.zoom_detail();
-                DISC_RADIUS_SCALE * lod
+            NodeStyle::Disc => disc,
+            // Classic styles use the disc geometry once zoomed out, easing
+            // back to their full size over the last stretch of detail.
+            NodeStyle::Solid | NodeStyle::Ring => {
+                disc + (1.0 - disc) * self.classic_blend()
             }
-            NodeStyle::Solid | NodeStyle::Ring => 1.0,
         };
         self.node_radius(idx) * factor
     }
 
-    /// Level of detail in `0.0..=1.0` from how long a rest-length edge is on
+    /// How far classic (`solid`/`ring`) geometry is from the disc's: `0.0`
+    /// at or below [`CLASSIC_LOD_START`] detail (identical sizes and edge
+    /// gaps), `1.0` at full detail.
+    pub fn classic_blend(&self) -> f32 {
+        ((self.zoom_detail() - CLASSIC_LOD_START) / (1.0 - CLASSIC_LOD_START))
+            .clamp(0.0, 1.0)
+    }
+
+    /// Recomputes the mean world length of visible edges (falling back to
+    /// the physics rest length when there are none). Settled dense graphs
+    /// compress edges far below the rest length, so detail must come from
+    /// the actual layout.
+    pub fn refresh_edge_len(&mut self) {
+        let mut total = 0.0_f64;
+        let mut count = 0usize;
+        for edge in &self.graph.edges {
+            if self.is_visible(edge.a) && self.is_visible(edge.b) {
+                let (ax, ay) = self.sim.pos(edge.a);
+                let (bx, by) = self.sim.pos(edge.b);
+                total += f64::from((bx - ax).hypot(by - ay));
+                count += 1;
+            }
+        }
+        self.edge_len = if count > 0 {
+            (total / count as f64) as f32
+        } else {
+            self.sim.config().link_length.max(0.1)
+        };
+    }
+
+    /// Level of detail in `0.0..=1.0` from how long a typical edge is on
     /// screen: `1.0` at [`LOD_FULL_COLS`] columns or more (or with `ui.lod`
     /// off), `0.0` at [`LOD_MIN_COLS`] or less.
     pub fn zoom_detail(&self) -> f32 {
         if !self.ui.lod {
             return 1.0;
         }
-        let link = self.sim.config().link_length.max(0.1);
-        let cols = link / self.camera.scale.max(1e-4);
+        let cols = self.edge_len.max(1e-3) / self.camera.scale.max(1e-4);
         ((cols - LOD_MIN_COLS) / (LOD_FULL_COLS - LOD_MIN_COLS)).clamp(0.0, 1.0)
     }
 
@@ -376,6 +418,7 @@ impl App {
         let fps = u64::from(self.ui.active_fps.clamp(1, 240));
         let budget = Duration::from_micros(500_000 / fps);
         let started = Instant::now();
+        let mut stepped = false;
         for step in 0..self.sim.config().steps_per_frame {
             if !self.physics_active()
                 || (step > 0 && started.elapsed() >= budget)
@@ -384,6 +427,10 @@ impl App {
             }
             let dragged = self.dragging.map(|(idx, _)| idx);
             self.sim.step(&self.graph, dragged);
+            stepped = true;
+        }
+        if stepped {
+            self.refresh_edge_len();
         }
     }
 
@@ -836,6 +883,12 @@ impl App {
     /// Applies an inbound live [`EngineCommand`] while preserving layout
     /// positions, velocities, and pin states for surviving nodes.
     pub fn apply_command(&mut self, cmd: EngineCommand) {
+        self.apply_command_inner(cmd);
+        self.refresh_edge_len();
+    }
+
+    /// Applies `cmd` (see [`Self::apply_command`]).
+    fn apply_command_inner(&mut self, cmd: EngineCommand) {
         let default_reheat = self.sim.config().reheat_on_update;
         match cmd {
             EngineCommand::SetActive { id, center } => {
@@ -1673,6 +1726,39 @@ mod tests {
         // Zoomed far out, edges are too dense to target.
         app.camera.scale = 40.0;
         assert_eq!(app.edge_at(mid_col, mid_row), None);
+    }
+
+    /// Verifies zoom detail follows the measured layout, not the physics
+    /// rest length: a compressed graph reads as zoomed out.
+    #[test]
+    fn zoom_detail_uses_actual_edge_lengths() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a", "x": 0.0, "y": 0.0, "pinned": true },
+                    { "id": "b", "x": 1.0, "y": 0.0, "pinned": true },
+                    { "id": "c", "x": 2.0, "y": 0.0, "pinned": true }
+                ],
+                "edges": [
+                    { "source": "a", "target": "b" },
+                    { "source": "b", "target": "c" }
+                ],
+                "config": {
+                    "physics": { "link_length": 9.0 },
+                    "camera": {
+                        "initial_x": 1.0,
+                        "initial_y": 0.0,
+                        "initial_scale": 1.0
+                    }
+                }
+            }),
+            true,
+        );
+        assert!((app.edge_len - 1.0).abs() < 1e-4, "measured, not rest");
+        // 1-unit edges at 1 world unit per column: minimum detail.
+        assert_eq!(app.zoom_detail(), 0.0);
+        app.camera.scale = 0.2;
+        assert_eq!(app.zoom_detail(), 1.0, "5 columns per edge");
     }
 
     /// Verifies dragging spotlights a node only until release.

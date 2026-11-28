@@ -611,10 +611,33 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                     continue;
                 }
 
-                let radius = app.node_radius(i);
+                let radius = app.node_visual_radius(i);
                 let xf = f64::from(x);
                 let yf = f64::from(y);
                 let rf = f64::from(radius);
+
+                // Zoomed out (LOD), classic nodes use the disc geometry and
+                // its dot-exact rasterizer: ratatui circles inflate small
+                // radii into 3x3 blocks, which is what made them blobby.
+                if app.classic_blend() < 1.0 {
+                    let dot = f64::from(dot_size(app));
+                    let ring = app.ui.node_style == NodeStyle::Ring
+                        || node.degree == 0;
+                    let inner = if ring && rf > dot * 1.5 {
+                        rf - dot * 0.6
+                    } else {
+                        0.0
+                    };
+                    ctx.draw(&Disc {
+                        x: xf,
+                        y: yf,
+                        outer: rf,
+                        inner,
+                        color,
+                        res: dot_res,
+                    });
+                    continue;
+                }
 
                 if node.active {
                     let halo_r =
@@ -699,12 +722,7 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
                         app.theme.warn
                     };
                     let (x, y) = app.sim.pos(i);
-                    let r = match app.ui.node_style {
-                        NodeStyle::Disc => app.node_visual_radius(i),
-                        NodeStyle::Solid | NodeStyle::Ring => {
-                            app.node_radius(i)
-                        }
-                    };
+                    let r = app.node_visual_radius(i);
                     let dot = dot_size(app);
                     let off = r + dot * DIAG_BADGE_GAP_DOTS;
                     ctx.draw(&Disc {
@@ -789,10 +807,16 @@ fn edge_geometry(app: &App, edge: &Edge) -> Option<EdgeGeom> {
     }
     let dir = (dx / full, dy / full);
 
+    // Disc edges stop short of their nodes. Classic styles do too once LOD
+    // kicks in (the trim starts hidden under the node and reaches the disc
+    // gap as detail drops), so dense zoomed-out graphs thin out the same.
     let disc = app.ui.node_style == NodeStyle::Disc;
+    let lod_gap = 1.0 - app.classic_blend();
     let node_trim = |idx: usize| {
         if disc {
             app.node_visual_radius(idx) + disc_edge_gap(app)
+        } else if lod_gap > 0.0 {
+            app.node_visual_radius(idx) + disc_edge_gap(app) * lod_gap
         } else {
             0.0
         }
@@ -1802,15 +1826,35 @@ mod tests {
         let mut app = App::new(input, true);
         let resting = Color::Rgb(0x55, 0x55, 0x55);
 
-        // Rest edge is 9 / 9 = 1 column on screen: minimum detail.
+        // Detail follows the measured edge length: this lone edge spans 44
+        // columns (full detail); a compressed layout with 9-unit edges at
+        // scale 9 is one column per edge (minimum detail).
+        assert_eq!(app.zoom_detail(), 1.0);
+        app.edge_len = 9.0;
         assert_eq!(app.zoom_detail(), 0.0);
         let small = app.node_visual_radius(0);
         let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
         assert!(!colors.contains(&resting), "resting edges fade when far");
 
+        // Every node style shrinks when zoomed out, not just `disc`.
+        for style in [NodeStyle::Solid, NodeStyle::Ring] {
+            app.ui.node_style = style;
+            let ratio = app.node_visual_radius(0) / app.node_radius(0);
+            let expected = crate::app::DISC_RADIUS_SCALE * 0.3;
+            assert!((ratio - expected).abs() < 1e-4, "{style:?} shrinks");
+            assert!(
+                (app.node_visual_radius(0) - small).abs() < 1e-4,
+                "same size as disc at minimum detail"
+            );
+        }
+        app.ui.node_style = NodeStyle::Disc;
+
         app.ui.lod = false;
         assert_eq!(app.zoom_detail(), 1.0);
         assert!((small / app.node_visual_radius(0) - 0.3).abs() < 1e-4);
+        app.ui.node_style = NodeStyle::Solid;
+        assert_eq!(app.node_visual_radius(0), app.node_radius(0));
+        app.ui.node_style = NodeStyle::Disc;
         let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
         assert!(colors.contains(&resting), "LOD off keeps full edge color");
     }

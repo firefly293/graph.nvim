@@ -198,7 +198,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `edge_flow` | `string` | `"off"` | Animated particles flowing source -> target: `"off"`, `"focus"` (focused node's directed edges), or `"all"`. Redraws at up to 30 FPS while active. |
 | `flow_speed` | `number` | `8.0` | Flow particle speed in terminal columns per second. |
 | `show_diagnostics` | `boolean` | `true` | Draw error (red) / warning (yellow) badges beside nodes with `set_diagnostics` counts, and list counts in the footer. |
-| `lod` | `boolean` | `true` | Zoom level of detail: as rest-length edges shrink below ~5 columns on screen, `disc` nodes shrink toward dots (hubs stay larger), resting edges fade, and hub labels are capped so dense graphs stay legible. |
+| `lod` | `boolean` | `true` | Zoom level of detail, driven by the measured on-screen edge length (full at ~5+ columns, minimal at ~1): nodes shrink toward dots (hubs stay larger), edges stop short of nodes and fade, sub-dot edges are skipped, and hub labels are capped. Applies to every `node_style`; `solid`/`ring` keep their classic look at full detail and adopt the `disc` geometry once zoomed out. |
 
 ### 3.6 `config.theme` (`ThemeConfig`)
 
