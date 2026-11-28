@@ -229,7 +229,9 @@ run — no extra setup:
   server for open buffers (Treesitter/regex elsewhere); `lsp_refs` answers
   `calls` edge clicks with the server's references inside the caller.
 - **Diagnostics**: nodes with errors/warnings get a red/yellow badge and the
-  footer shows counts, updating live on `DiagnosticChanged`. Toggle with the
+  footer shows counts, updating live on `DiagnosticChanged`. Filter or color
+  by them with `has:error`, `has:warning`, or `has:diagnostics` (e.g. query
+  `has:error` to see only broken files). Toggle badges with the
   drawer's Display → Diagnostics (`engine.ui.show_diagnostics`) or turn off
   collection with `live.diagnostics = false`.
 

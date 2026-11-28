@@ -225,6 +225,8 @@ Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
   is plain text.
 - Prefixes (case-insensitive substring): `path:`, `file:`, `tag:`, `group:`,
   `kind:`. Bare text searches id, label, subtitle, kind, group, and tags.
+- `has:error`, `has:warning`, `has:diagnostics` match nodes by their live
+  LSP diagnostics (e.g. `has:error OR has:warning`).
 - Quotes preserve spaces: `path:"my notes/"`.
 
 ==============================================================================

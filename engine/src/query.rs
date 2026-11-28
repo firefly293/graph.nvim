@@ -82,6 +82,8 @@ enum Field {
     Group,
     /// `kind:` — semantic kind.
     Kind,
+    /// `has:` — node state (`error`, `warning`, `diagnostics`).
+    Has,
     /// Bare token — any searchable field.
     Any,
 }
@@ -106,6 +108,7 @@ impl Term {
             "tag" => Some(Field::Tag),
             "group" => Some(Field::Group),
             "kind" => Some(Field::Kind),
+            "has" => Some(Field::Has),
             _ => None,
         };
         let (field, raw) = token
@@ -141,6 +144,17 @@ impl Term {
             Field::Tag => node.tags.iter().any(|t| contains_ci(t, n)),
             Field::Group => group(),
             Field::Kind => contains_ci(&node.kind, n),
+            Field::Has => {
+                let d = node.diagnostics;
+                match n {
+                    "error" | "errors" => d.errors > 0,
+                    "warning" | "warnings" | "warn" => d.warnings > 0,
+                    "diagnostic" | "diagnostics" | "problem" | "problems" => {
+                        d.errors + d.warnings > 0
+                    }
+                    _ => false,
+                }
+            }
             Field::Any => {
                 let tag_needle = n.trim_start_matches('#');
                 contains_ci(&node.id, n)
@@ -156,7 +170,8 @@ impl Term {
 
 /// A query parsed once and evaluated against many nodes.
 ///
-/// Supports `path:`, `file:`, `tag:`, `group:`, `kind:`, bare substring
+/// Supports `path:`, `file:`, `tag:`, `group:`, `kind:`, `has:` (`error`,
+/// `warning`, `diagnostics`), bare substring
 /// tokens, double-quoted values, and `-` negation prefixes. Space-separated
 /// tokens must all match (negated tokens must not); a standalone, unquoted,
 /// uppercase `OR` separates alternatives, binding looser than AND, so
@@ -422,6 +437,28 @@ mod tests {
         assert!(matches_query(orphan, "\"OR\""));
         assert!(!matches_query(png, "\"OR\""));
         assert!(!matches_query(png, "kind:attachment or tag:archive"));
+    }
+
+    /// Verifies `has:` matches nodes by their diagnostics.
+    #[test]
+    fn matches_has_diagnostics() {
+        let mut g = sample_graph();
+        g.nodes[0].diagnostics.errors = 2;
+        g.nodes[2].diagnostics.warnings = 1;
+        let (own, png, life) = (&g.nodes[0], &g.nodes[1], &g.nodes[2]);
+
+        assert!(matches_query(own, "has:error"));
+        assert!(!matches_query(life, "has:errors"));
+        assert!(
+            matches_query(life, "has:warning")
+                && !matches_query(own, "has:warn")
+        );
+        assert!(matches_query(own, "has:diagnostics"));
+        assert!(matches_query(life, "has:problems"));
+        assert!(!matches_query(png, "has:diagnostics"));
+        assert!(matches_query(png, "-has:diagnostics"));
+        assert!(matches_query(life, "has:error OR has:warning"));
+        assert!(!matches_query(own, "has:nonsense"));
     }
 
     /// Verifies ordered `GroupRule` evaluation and disabled rule skipping.

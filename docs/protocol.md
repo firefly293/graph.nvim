@@ -250,6 +250,9 @@ is matched as plain text. All matching is case-insensitive substring matching:
 - `tag:<substr>` — any tag (leading `#` ignored; `tag:project` matches `project/ui`)
 - `group:<substr>` — node `group`
 - `kind:<substr>` — node `kind`
+- `has:error` / `has:warning` / `has:diagnostics` — nodes whose diagnostics
+  (from `set_diagnostics`) include errors, warnings, or either; e.g.
+  `kind:test has:error`, `-has:diagnostics`
 - bare text — `id`, `label`, `subtitle`, `kind`, `group`, or tags
 
 ### 3.8 `config.groups` (`GroupRule[]`) & `config.provider` (`ProviderMeta`)

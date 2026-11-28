@@ -1144,6 +1144,8 @@ impl App {
                     node.diagnostics =
                         counts.get(&node.id).copied().unwrap_or_default();
                 }
+                // `has:` filters depend on diagnostics.
+                self.recompute_visibility();
             }
             EngineCommand::Quit => self.quit(),
         }
@@ -1726,6 +1728,33 @@ mod tests {
         // Zoomed far out, edges are too dense to target.
         app.camera.scale = 40.0;
         assert_eq!(app.edge_at(mid_col, mid_row), None);
+    }
+
+    /// Verifies a `has:error` filter re-applies when diagnostics change.
+    #[test]
+    fn has_error_filter_tracks_diagnostics() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [{ "id": "a" }, { "id": "b" }],
+                "edges": [{ "source": "a", "target": "b" }],
+                "config": { "filters": { "query": "has:error" } }
+            }),
+            true,
+        );
+        assert_eq!(app.visible_count(), 0);
+        let counts = |e: u32| crate::data::DiagnosticCounts {
+            errors: e,
+            warnings: 0,
+        };
+        app.apply_command(EngineCommand::SetDiagnostics {
+            counts: [("b".to_string(), counts(1))].into_iter().collect(),
+        });
+        assert_eq!(app.visible_count(), 1);
+        assert!(app.is_visible(app.graph.id_to_index["b"]));
+        app.apply_command(EngineCommand::SetDiagnostics {
+            counts: HashMap::new(),
+        });
+        assert_eq!(app.visible_count(), 0);
     }
 
     /// Verifies zoom detail follows the measured layout, not the physics
