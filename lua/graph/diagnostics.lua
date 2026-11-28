@@ -48,10 +48,26 @@ function M.counts(graph)
     if next(diags) == nil then
         return counts
     end
+    -- Resolve symlinked directories (e.g. macOS /var -> /private/var) once
+    -- per directory rather than once per node.
+    local real_dirs = {}
+    local function lookup(path)
+        local norm = vim.fs.normalize(path)
+        if diags[norm] then
+            return diags[norm]
+        end
+        local dir, base = norm:match("^(.*)/([^/]+)$")
+        if not dir then
+            return nil
+        end
+        if real_dirs[dir] == nil then
+            real_dirs[dir] = uv.fs_realpath(dir) or false
+        end
+        return real_dirs[dir] and diags[real_dirs[dir] .. "/" .. base]
+    end
     for _, node in ipairs(graph.nodes) do
         local meta = type(node.metadata) == "table" and node.metadata or {}
-        local list = type(meta.path) == "string"
-            and diags[vim.fs.normalize(meta.path)]
+        local list = type(meta.path) == "string" and lookup(meta.path)
         if list then
             local first, last = meta.line, meta.end_line
             local ranged = type(first) == "number" and type(last) == "number"
