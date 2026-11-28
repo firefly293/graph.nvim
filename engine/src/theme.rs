@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_EDGE_MIX: f32 = 0.30;
 
 /// Default blend factor for subtle background dot grid between `bg` and `fg`.
-const DEFAULT_GRID_MIX: f32 = 0.08;
+const DEFAULT_GRID_MIX: f32 = 0.15;
 
 /// Default blend factor for active node halo between `accent` and `bg`.
 const DEFAULT_HALO_MIX: f32 = 0.45;
@@ -72,6 +72,8 @@ pub struct ThemeConfig {
     pub border: Option<String>,
     /// Background dot-grid hex color.
     pub grid: Option<String>,
+    /// Blend ratio between `bg` and `fg` when computing default `grid`.
+    pub grid_mix: Option<f32>,
     /// Active node outer halo hex color.
     pub halo: Option<String>,
     /// Blend ratio between `bg` and `fg` when computing default `edge`.
@@ -229,8 +231,9 @@ impl Theme {
             parse_opt(config.help_border.as_deref()).unwrap_or(accent);
         let border =
             parse_opt(config.border.as_deref()).unwrap_or(defaults.border);
+        let grid_mix = clamp_unit(config.grid_mix, DEFAULT_GRID_MIX);
         let grid = parse_opt(config.grid.as_deref())
-            .unwrap_or_else(|| mix(bg, fg, DEFAULT_GRID_MIX));
+            .unwrap_or_else(|| mix(bg, fg, grid_mix));
         let halo = parse_opt(config.halo.as_deref())
             .unwrap_or_else(|| mix(accent, bg, DEFAULT_HALO_MIX));
 
@@ -602,5 +605,14 @@ mod tests {
         assert_eq!(theme.border, Color::Rgb(0x10, 0x20, 0x30));
         assert_eq!(theme.grid, Color::Rgb(0x20, 0x30, 0x40));
         assert_eq!(theme.halo, Color::Rgb(0x30, 0x40, 0x50));
+
+        // Without an explicit color, `grid_mix` controls grid visibility.
+        let cfg = ThemeConfig {
+            bg: Some("#000000".into()),
+            fg: Some("#ffffff".into()),
+            grid_mix: Some(0.5),
+            ..ThemeConfig::default()
+        };
+        assert_eq!(Theme::from_config(&cfg).grid, Color::Rgb(128, 128, 128));
     }
 }
