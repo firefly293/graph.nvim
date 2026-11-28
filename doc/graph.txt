@@ -228,6 +228,10 @@ Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
 - `has:error`, `has:warning`, `has:diagnostics` match nodes by their live
   LSP diagnostics (e.g. `has:error OR has:warning`).
 - Quotes preserve spaces: `path:"my notes/"`.
+- `/pattern/` values are regexes (case-insensitive; `/pattern/c` is
+  case-sensitive): `path:/^engine\/src\/.*\.rs$/`, `/_test\.lua$/`.
+  Quote a value to keep it literal. Invalid patterns match nothing and are
+  flagged in the drawer.
 
 ==============================================================================
 7. LUA API                                                         *graph-api*

@@ -16,6 +16,7 @@ use crate::data::{
     ArrowPosition, EdgeFlow, EngineEvent, GroupRule, LabelPosition, NodeStyle,
     ProviderOptionKind,
 };
+use crate::query::Query;
 use crate::theme::{mix, parse_hex_color};
 
 /// Blend from the drawer background toward `fg` for the selected row.
@@ -869,6 +870,7 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
     let dim = Style::new().fg(app.theme.dim).bg(bg);
     let accent = Style::new().fg(app.theme.accent).bg(bg);
     let accent2 = Style::new().fg(app.theme.accent2).bg(bg);
+    let error = Style::new().fg(app.theme.error).bg(bg);
 
     let check = |on: bool| -> Span<'static> {
         if on {
@@ -886,10 +888,12 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
             } else {
                 app.filters.query.clone()
             };
-            out.push(Line::from(vec![
-                Span::styled("Query: ", dim),
-                Span::styled(q, accent2),
-            ]));
+            let mut spans =
+                vec![Span::styled("Query: ", dim), Span::styled(q, accent2)];
+            if Query::parse(&app.filters.query).error().is_some() {
+                spans.push(Span::styled(" ⚠ invalid regex", error));
+            }
+            out.push(Line::from(spans));
             out.push(Line::from(vec![
                 check(app.filters.show_orphans),
                 Span::styled("Show orphans", fg),
@@ -924,11 +928,15 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 } else {
                     rule.query.clone()
                 };
-                out.push(Line::from(vec![
+                let mut spans = vec![
                     check(rule.enabled),
                     Span::styled("● ", Style::new().fg(swatch_color).bg(bg)),
                     Span::styled(label, fg),
-                ]));
+                ];
+                if Query::parse(&rule.query).error().is_some() {
+                    spans.push(Span::styled(" ⚠ invalid regex", error));
+                }
+                out.push(Line::from(spans));
             }
         }
         DrawerTab::Display => {
@@ -1157,6 +1165,25 @@ mod tests {
         app.drawer.selected = 4;
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.visible_count(), 2);
+    }
+
+    /// Verifies an invalid regex in the filter query is flagged in the
+    /// Filters tab instead of silently hiding everything.
+    #[test]
+    fn drawer_flags_invalid_regex_queries() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        app.filters.query = "/([/".to_string();
+        let text = |app: &App| -> String {
+            build_tab_rows(app)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect::<Vec<String>>()
+                .join("\n")
+        };
+        assert!(text(&app).contains("invalid regex"));
+        app.filters.query = r"/\.md$/".to_string();
+        assert!(!text(&app).contains("invalid regex"));
     }
 
     /// Verifies the Display tab toggles the outer frame border, and that the

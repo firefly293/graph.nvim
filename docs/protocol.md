@@ -255,6 +255,13 @@ is matched as plain text. All matching is case-insensitive substring matching:
   `kind:test has:error`, `-has:diagnostics`
 - bare text — `id`, `label`, `subtitle`, `kind`, `group`, or tags
 
+Any value written as `/pattern/` is a regular expression instead of a
+substring (case-insensitive; `/pattern/c` is case-sensitive), using
+[`regex-lite`](https://docs.rs/regex-lite) syntax: `path:/^engine\/src\/.*\.rs$/`,
+`file:/^(init|main)\./`, `/_test\.lua$/` (any field), `-/\.md$/`. Wrap a value in
+double quotes to keep it literal (`path:"/usr/lib/"`). An invalid pattern makes
+the whole query match nothing, and the drawer marks it `⚠ invalid regex`.
+
 ### 3.8 `config.groups` (`GroupRule[]`) & `config.provider` (`ProviderMeta`)
 
 Ordered color rules evaluated first-match-wins ahead of `theme.group_colors`:

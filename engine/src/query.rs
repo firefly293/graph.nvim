@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use ratatui::style::Color;
+use regex_lite::{Regex, RegexBuilder};
 
 use crate::data::{FilterConfig, Graph, GroupRule, Node};
 use crate::theme::parse_hex_color;
@@ -97,11 +98,25 @@ struct Term {
     field: Field,
     /// ASCII-lowercased value (leading `#` stripped for tag matches).
     needle: String,
+    /// Compiled pattern for `/regex/` values (matched instead of `needle`).
+    regex: Option<Regex>,
+}
+
+/// Splits an unquoted `/pattern/` or `/pattern/c` value into its pattern
+/// and whether it is case-sensitive.
+fn regex_literal(raw: &str) -> Option<(&str, bool)> {
+    let body = raw.strip_prefix('/')?;
+    if let Some(pat) = body.strip_suffix("/c") {
+        return Some((pat, true));
+    }
+    body.strip_suffix('/').map(|pat| (pat, false))
 }
 
 impl Term {
-    /// Parses one raw token (with any `-` prefix already removed).
-    fn parse(token: &str, negated: bool) -> Self {
+    /// Parses one raw token (with any `-` prefix already removed). Unquoted
+    /// `/pattern/` values become regexes; an invalid pattern is reported
+    /// through `Err` with a short message.
+    fn parse(token: &str, negated: bool, quoted: bool) -> Result<Self, String> {
         let field_of = |prefix: &str| match prefix {
             "path" => Some(Field::Path),
             "file" => Some(Field::File),
@@ -117,33 +132,47 @@ impl Term {
                 field_of(&prefix.to_ascii_lowercase()).map(|f| (f, val))
             })
             .unwrap_or((Field::Any, token));
+        let regex = match regex_literal(raw).filter(|_| !quoted) {
+            Some((pattern, case_sensitive)) => Some(
+                RegexBuilder::new(pattern)
+                    .case_insensitive(!case_sensitive)
+                    .build()
+                    .map_err(|_| format!("invalid regex {raw}"))?,
+            ),
+            None => None,
+        };
         let mut needle = raw.to_ascii_lowercase();
         if field == Field::Tag {
             needle = needle.trim_start_matches('#').to_string();
         }
-        Self {
+        Ok(Self {
             negated,
             field,
             needle,
-        }
+            regex,
+        })
     }
 
     /// Returns `true` when the (non-negated) term matches `node`.
     fn matches(&self, node: &Node) -> bool {
         let n = self.needle.as_str();
-        let group = || node.group.as_deref().is_some_and(|g| contains_ci(g, n));
+        let tag_needle = n.trim_start_matches('#');
+        let hit = |text: &str, needle: &str| match &self.regex {
+            Some(re) => re.is_match(text),
+            None => contains_ci(text, needle),
+        };
+        let group = || node.group.as_deref().is_some_and(|g| hit(g, n));
         match self.field {
             Field::Path => {
-                contains_ci(&node.id, n)
-                    || contains_ci(&node.subtitle, n)
-                    || node.parent.as_deref().is_some_and(|p| contains_ci(p, n))
+                hit(&node.id, n)
+                    || hit(&node.subtitle, n)
+                    || node.parent.as_deref().is_some_and(|p| hit(p, n))
             }
-            Field::File => {
-                contains_ci(&node.label, n) || contains_ci(&node.id, n)
-            }
-            Field::Tag => node.tags.iter().any(|t| contains_ci(t, n)),
+            Field::File => hit(&node.label, n) || hit(&node.id, n),
+            Field::Tag => node.tags.iter().any(|t| hit(t, n)),
             Field::Group => group(),
-            Field::Kind => contains_ci(&node.kind, n),
+            Field::Kind => hit(&node.kind, n),
+            Field::Has if self.regex.is_some() => false,
             Field::Has => {
                 let d = node.diagnostics;
                 match n {
@@ -156,13 +185,12 @@ impl Term {
                 }
             }
             Field::Any => {
-                let tag_needle = n.trim_start_matches('#');
-                contains_ci(&node.id, n)
-                    || contains_ci(&node.label, n)
-                    || contains_ci(&node.subtitle, n)
-                    || contains_ci(&node.kind, n)
+                hit(&node.id, n)
+                    || hit(&node.label, n)
+                    || hit(&node.subtitle, n)
+                    || hit(&node.kind, n)
                     || group()
-                    || node.tags.iter().any(|t| contains_ci(t, tag_needle))
+                    || node.tags.iter().any(|t| hit(t, tag_needle))
             }
         }
     }
@@ -171,7 +199,8 @@ impl Term {
 /// A query parsed once and evaluated against many nodes.
 ///
 /// Supports `path:`, `file:`, `tag:`, `group:`, `kind:`, `has:` (`error`,
-/// `warning`, `diagnostics`), bare substring
+/// `warning`, `diagnostics`), unquoted `/regex/` (case-insensitive) or
+/// `/regex/c` (case-sensitive) values for any field, bare substring
 /// tokens, double-quoted values, and `-` negation prefixes. Space-separated
 /// tokens must all match (negated tokens must not); a standalone, unquoted,
 /// uppercase `OR` separates alternatives, binding looser than AND, so
@@ -180,6 +209,9 @@ impl Term {
 pub struct Query {
     /// `OR`-separated alternatives, each a list of AND-ed terms.
     alternatives: Vec<Vec<Term>>,
+    /// First parse error (an invalid `/regex/`); the query then matches
+    /// nothing.
+    error: Option<String>,
 }
 
 impl Query {
@@ -188,6 +220,7 @@ impl Query {
     pub fn parse(query: &str) -> Self {
         let mut alternatives = Vec::new();
         let mut current = Vec::new();
+        let mut error = None;
         for token in tokenize_query(query.trim()) {
             if token.text == "OR" && !token.quoted {
                 if !current.is_empty() {
@@ -195,26 +228,45 @@ impl Query {
                 }
                 continue;
             }
-            current.push(match token.text.strip_prefix('-') {
-                Some(rest) if !rest.is_empty() => Term::parse(rest, true),
-                _ => Term::parse(&token.text, false),
-            });
+            let term = match token.text.strip_prefix('-') {
+                Some(rest) if !rest.is_empty() => {
+                    Term::parse(rest, true, token.quoted)
+                }
+                _ => Term::parse(&token.text, false, token.quoted),
+            };
+            match term {
+                Ok(term) => current.push(term),
+                Err(msg) => {
+                    error.get_or_insert(msg);
+                }
+            }
         }
         if !current.is_empty() {
             alternatives.push(current);
         }
-        Self { alternatives }
+        Self {
+            alternatives,
+            error,
+        }
+    }
+
+    /// Returns the first parse error (an invalid `/regex/`), if any.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// Returns `true` when the query has no terms (matches everything).
     pub fn is_empty(&self) -> bool {
-        self.alternatives.is_empty()
+        self.alternatives.is_empty() && self.error.is_none()
     }
 
     /// Returns `true` when `node` satisfies every term of any alternative
     /// (or the query is empty).
     pub fn matches(&self, node: &Node) -> bool {
-        self.is_empty()
+        if self.error.is_some() {
+            return false;
+        }
+        self.alternatives.is_empty()
             || self
                 .alternatives
                 .iter()
@@ -437,6 +489,45 @@ mod tests {
         assert!(matches_query(orphan, "\"OR\""));
         assert!(!matches_query(png, "\"OR\""));
         assert!(!matches_query(png, "kind:attachment or tag:archive"));
+    }
+
+    /// Verifies `/regex/` terms per field, case handling, negation, OR,
+    /// quoted literals, and that invalid patterns match nothing.
+    #[test]
+    fn matches_regex_terms() {
+        let g = sample_graph();
+        let (own, png, life, orphan) =
+            (&g.nodes[0], &g.nodes[1], &g.nodes[2], &g.nodes[3]);
+
+        // Anchored per-field patterns.
+        assert!(matches_query(own, r"path:/^notes\/rust\/.*\.md$/"));
+        assert!(!matches_query(png, r"path:/^notes\//"));
+        assert!(matches_query(png, r"file:/\.(png|jpe?g)$/"));
+        assert!(matches_query(life, "/^life/"), "bare regex hits the label");
+        assert!(
+            matches_query(own, "tag:/^mem/")
+                && !matches_query(life, "tag:/^mem/")
+        );
+
+        // Case-insensitive by default; `/.../c` is case-sensitive.
+        assert!(matches_query(own, "file:/^OWNER/"));
+        assert!(!matches_query(own, "file:/^OWNER/c"));
+        assert!(matches_query(own, "file:/^owner/c"));
+
+        // Combines with negation and OR.
+        assert!(matches_query(png, r"-/\.md$/"));
+        assert!(!matches_query(own, r"-/\.md$/"));
+        assert!(matches_query(orphan, r"/^orph/ OR kind:attachment"));
+
+        // Quoted values stay literal substrings (a slash-wrapped path).
+        assert!(!matches_query(own, "path:\"/notes/rust/\""));
+        assert!(matches_query(own, "path:/notes\\/rust/"));
+
+        // Invalid patterns: the whole query matches nothing and reports it.
+        let bad = Query::parse("kind:note /([/");
+        assert_eq!(bad.error(), Some("invalid regex /([/"));
+        assert!(!bad.matches(own) && !bad.matches(png));
+        assert!(Query::parse(r"/^ok$/").error().is_none());
     }
 
     /// Verifies `has:` matches nodes by their diagnostics.
