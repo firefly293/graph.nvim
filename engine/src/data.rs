@@ -419,6 +419,8 @@ pub struct UiConfig {
     pub edge_flow: EdgeFlow,
     /// Flow particle speed in terminal columns per second.
     pub flow_speed: f32,
+    /// Show host diagnostics as error/warning rings and footer counts.
+    pub show_diagnostics: bool,
     /// Zoom level of detail: when zoomed out, shrink `disc` nodes toward dots
     /// and fade resting edges so dense graphs stay legible.
     pub lod: bool,
@@ -472,6 +474,7 @@ impl Default for UiConfig {
             edge_flow: EdgeFlow::Off,
             flow_speed: 8.0,
             lod: true,
+            show_diagnostics: true,
         }
     }
 }
@@ -695,6 +698,20 @@ pub struct Node {
     pub metadata: Value,
     /// Number of incident deduplicated edges.
     pub degree: usize,
+    /// Host-reported diagnostics for this node (see `set_diagnostics`).
+    pub diagnostics: DiagnosticCounts,
+}
+
+/// Error and warning counts attached to a node by the host.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(default)]
+pub struct DiagnosticCounts {
+    /// Number of error diagnostics.
+    pub errors: u32,
+    /// Number of warning diagnostics.
+    pub warnings: u32,
 }
 
 /// Runtime edge referencing node indices in [`Graph::nodes`].
@@ -877,6 +894,7 @@ impl Graph {
             tags: raw.tags,
             metadata: raw.metadata,
             degree: 0,
+            diagnostics: DiagnosticCounts::default(),
         }
     }
 
@@ -1141,6 +1159,11 @@ pub enum EngineCommand {
     },
     /// Fits the camera viewport to the current graph bounds.
     Fit,
+    /// Replaces every node's diagnostic counts; nodes not listed are cleared.
+    SetDiagnostics {
+        /// Counts keyed by node ID.
+        counts: HashMap<String, DiagnosticCounts>,
+    },
     /// Requests a clean engine shutdown.
     Quit,
 }

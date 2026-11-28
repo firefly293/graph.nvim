@@ -119,7 +119,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 18,
+        DrawerTab::Display => 19,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -638,6 +638,7 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
             app.ui.drag_smoothing =
                 (app.ui.drag_smoothing + 0.05 * d).clamp(0.0, 0.95);
         }
+        18 => app.ui.show_diagnostics = !app.ui.show_diagnostics,
         _ => {}
     }
 }
@@ -1026,6 +1027,10 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 dim,
                 fg,
             ));
+            out.push(Line::from(vec![
+                check(app.ui.show_diagnostics),
+                Span::styled("Diagnostics", fg),
+            ]));
         }
         DrawerTab::Forces => {
             let p = app.sim.config();

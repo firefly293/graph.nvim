@@ -53,6 +53,12 @@ const LABEL_TILE_SLACK: f32 = 2.0;
 /// Maximum fade of resting edges toward `bg` at minimum level of detail.
 const LOD_EDGE_FADE: f32 = 0.5;
 
+/// Distance in sub-cell points from a node's rim to its diagnostic badge.
+const DIAG_BADGE_GAP_DOTS: f32 = 2.5;
+
+/// Diagnostic badge radius in sub-cell points.
+const DIAG_BADGE_RADIUS_DOTS: f32 = 1.0;
+
 /// Gap in sub-cell points between a [`NodeStyle::Disc`] node and its edges.
 const DISC_EDGE_GAP_DOTS: f32 = 1.5;
 
@@ -376,6 +382,26 @@ fn build_bottom_left_line(
                 Style::new().fg(app.theme.accent).bg(bg),
             ));
         }
+        let diag = node.diagnostics;
+        if app.ui.show_diagnostics {
+            let plural = |n: u32| if n == 1 { "" } else { "s" };
+            if diag.errors > 0 {
+                spans.push(Span::styled(
+                    format!("● {} error{} ", diag.errors, plural(diag.errors)),
+                    Style::new().fg(app.theme.error).bg(bg),
+                ));
+            }
+            if diag.warnings > 0 {
+                spans.push(Span::styled(
+                    format!(
+                        "● {} warning{} ",
+                        diag.warnings,
+                        plural(diag.warnings)
+                    ),
+                    Style::new().fg(app.theme.warn).bg(bg),
+                ));
+            }
+        }
         Line::from(spans)
     } else if app.graph.nodes.is_empty() {
         Line::from(Span::styled(
@@ -657,6 +683,44 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
             }
 
             ctx.layer();
+
+            // Diagnostic badges sit just outside each node, on their own
+            // layer, so they never recolor the node's own Braille cells.
+            if app.ui.show_diagnostics {
+                let mut any = false;
+                for (i, node) in app.graph.nodes.iter().enumerate() {
+                    let diag = node.diagnostics;
+                    if !app.is_visible(i) || diag.errors + diag.warnings == 0 {
+                        continue;
+                    }
+                    let color = if diag.errors > 0 {
+                        app.theme.error
+                    } else {
+                        app.theme.warn
+                    };
+                    let (x, y) = app.sim.pos(i);
+                    let r = match app.ui.node_style {
+                        NodeStyle::Disc => app.node_visual_radius(i),
+                        NodeStyle::Solid | NodeStyle::Ring => {
+                            app.node_radius(i)
+                        }
+                    };
+                    let dot = dot_size(app);
+                    let off = r + dot * DIAG_BADGE_GAP_DOTS;
+                    ctx.draw(&Disc {
+                        x: f64::from(x + off * 0.8),
+                        y: f64::from(y + off * 0.8),
+                        outer: f64::from(dot * DIAG_BADGE_RADIUS_DOTS),
+                        inner: 0.0,
+                        color,
+                        res: dot_res,
+                    });
+                    any = true;
+                }
+                if any {
+                    ctx.layer();
+                }
+            }
 
             // Labels (priority-ordered + optional de-collision).
             draw_labels_layer(
@@ -2029,6 +2093,42 @@ mod tests {
         let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
         assert!(!colors.contains(&out) && !colors.contains(&inc));
         assert!(colors.contains(&app.theme.edge_active));
+    }
+
+    /// Verifies `set_diagnostics` badges nodes in the error/warning color,
+    /// lists counts in the footer, clears unlisted nodes, and can be hidden.
+    #[test]
+    fn diagnostics_badge_nodes_and_footer() {
+        let ui = serde_json::json!({ "show_grid": false });
+        let mut app = directed_line_app(ui);
+        let counts = |e: u32, w: u32| crate::data::DiagnosticCounts {
+            errors: e,
+            warnings: w,
+        };
+        app.apply_command(crate::data::EngineCommand::SetDiagnostics {
+            counts: [("a".to_string(), counts(2, 1))].into_iter().collect(),
+        });
+        app.apply_command(crate::data::EngineCommand::FocusNode {
+            id: "a".to_string(),
+            center: false,
+        });
+        let (error, warn) = (app.theme.error, app.theme.warn);
+        let buf = render_to_buffer(&mut app, 100, 20);
+        assert!(braille_colors(&buf).contains(&error));
+        let text = all_text(&buf);
+        assert!(text.contains("2 errors") && text.contains("1 warning"));
+
+        app.apply_command(crate::data::EngineCommand::SetDiagnostics {
+            counts: [("b".to_string(), counts(0, 3))].into_iter().collect(),
+        });
+        let a = app.graph.id_to_index["a"];
+        assert_eq!(app.graph.nodes[a].diagnostics, counts(0, 0));
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(colors.contains(&warn) && !colors.contains(&error));
+
+        app.ui.show_diagnostics = false;
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(!colors.contains(&warn));
     }
 
     /// Verifies a hovered edge is highlighted, everything else dims, and the

@@ -197,6 +197,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `edge_taper` | `boolean` | `false` | Fade directed edges from dim at the source to bright at the target. |
 | `edge_flow` | `string` | `"off"` | Animated particles flowing source -> target: `"off"`, `"focus"` (focused node's directed edges), or `"all"`. Redraws at up to 30 FPS while active. |
 | `flow_speed` | `number` | `8.0` | Flow particle speed in terminal columns per second. |
+| `show_diagnostics` | `boolean` | `true` | Draw error (red) / warning (yellow) badges beside nodes with `set_diagnostics` counts, and list counts in the footer. |
 | `lod` | `boolean` | `true` | Zoom level of detail: as rest-length edges shrink below ~5 columns on screen, `disc` nodes shrink toward dots (hubs stay larger), resting edges fade, and hub labels are capped so dense graphs stay legible. |
 
 ### 3.6 `config.theme` (`ThemeConfig`)
@@ -209,6 +210,7 @@ All color fields accept `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex strings.
 | `terminal_bg` | `bool?` | Paint the canvas, frame, and titles with the terminal's default background instead of `bg` (default `false`). `bg` remains the blend target. |
 | `accent`, `accent2` | `string?` | Active node accent and focused/selected highlight accent. |
 | `edge`, `edge_active` | `string?` | Resting edge color and focused-edge highlight color. |
+| `error`, `warn` | `string?` | Diagnostic badge colors (Neovim fills them from `DiagnosticError` / `DiagnosticWarn`). |
 | `edge_out`, `edge_in` | `string?` | Focused node's outgoing / incoming directed edge colors (default `edge_active` / `accent2`). |
 | `border`, `grid`, `halo` | `string?` | Outer border, background dot grid, and active-node halo colors. |
 | `pinned` | `string?` | Inner ring color drawn on pinned nodes. |
@@ -286,6 +288,7 @@ if disconnected) and gently reheat physics for smooth morphing.
 | `"replace_graph"` | `nodes`, `edges`, `initial_focus?`, `reheat?`, `fit?` | Replaces topology while preserving positions of surviving IDs. |
 | `"update_config"` | `config: object` | Deep-merges partial `GraphConfig` overrides live. |
 | `"fit"` | — | Fits the camera viewport to current graph bounds. |
+| `"set_diagnostics"` | `counts: { [id]: { errors, warnings } }` | Replaces per-node diagnostic counts (unlisted nodes are cleared); shown as badges and footer counts when `ui.show_diagnostics`. |
 | `"quit"` | — | Emits `quit` and exits cleanly. |
 
 Example live updates appended by a Neovim wrapper:

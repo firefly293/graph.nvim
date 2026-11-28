@@ -48,6 +48,10 @@ pub struct ThemeConfig {
     pub edge: Option<String>,
     /// Highlighted edge hex color.
     pub edge_active: Option<String>,
+    /// Error diagnostic ring hex color.
+    pub error: Option<String>,
+    /// Warning diagnostic ring hex color.
+    pub warn: Option<String>,
     /// Focused node's outgoing directed edge hex color.
     pub edge_out: Option<String>,
     /// Focused node's incoming directed edge hex color.
@@ -110,6 +114,10 @@ pub struct Theme {
     pub edge: Color,
     /// Highlighted edge color.
     pub edge_active: Color,
+    /// Error diagnostic ring color.
+    pub error: Color,
+    /// Warning diagnostic ring color.
+    pub warn: Color,
     /// Focused node's outgoing directed edge color.
     pub edge_out: Color,
     /// Focused node's incoming directed edge color.
@@ -171,6 +179,8 @@ impl Default for Theme {
             accent2,
             edge,
             edge_active: accent,
+            error: Color::Rgb(247, 118, 142),
+            warn: Color::Rgb(224, 175, 104),
             edge_out: accent,
             edge_in: accent2,
             pinned: fg,
@@ -218,6 +228,9 @@ impl Theme {
             .unwrap_or_else(|| mix(bg, fg, edge_mix));
         let edge_active =
             parse_opt(config.edge_active.as_deref()).unwrap_or(accent);
+        let error =
+            parse_opt(config.error.as_deref()).unwrap_or(defaults.error);
+        let warn = parse_opt(config.warn.as_deref()).unwrap_or(defaults.warn);
         let edge_out =
             parse_opt(config.edge_out.as_deref()).unwrap_or(edge_active);
         let edge_in = parse_opt(config.edge_in.as_deref()).unwrap_or(accent2);
@@ -275,6 +288,8 @@ impl Theme {
             accent2,
             edge,
             edge_active,
+            error,
+            warn,
             edge_out,
             edge_in,
             pinned,

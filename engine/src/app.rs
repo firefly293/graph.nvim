@@ -1086,6 +1086,12 @@ impl App {
                 }
             }
             EngineCommand::Fit => self.fit(),
+            EngineCommand::SetDiagnostics { counts } => {
+                for node in &mut self.graph.nodes {
+                    node.diagnostics =
+                        counts.get(&node.id).copied().unwrap_or_default();
+                }
+            }
             EngineCommand::Quit => self.quit(),
         }
     }
