@@ -819,6 +819,137 @@ test("scanner.scan_async caches mtimes and detects dirty edits", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("edge references resolve per provider and navigate", function()
+    -- Earlier tests leave buffers for deleted temp files; drop them so
+    -- opening files here doesn't warn (E211).
+    vim.cmd("silent! %bwipeout!")
+    local refs = require("graph.refs")
+    local dir = vim.fn.tempname()
+    local function event(src, dst, kind, src_meta, dst_meta)
+        return {
+            source = src,
+            target = dst,
+            kind = kind,
+            source_metadata = src_meta or { path = dir .. "/" .. src },
+            target_metadata = dst_meta or { path = dir .. "/" .. dst },
+        }
+    end
+    local function session(provider)
+        return {
+            root = dir,
+            provider = provider,
+            cfg = require("graph.config").get(),
+        }
+    end
+    local function lnums(list)
+        local out = {}
+        for _, r in ipairs(list) do
+            table.insert(out, vim.fn.fnamemodify(r.path, ":t") .. ":" .. r.lnum)
+        end
+        return table.concat(out, ",")
+    end
+
+    -- project: exact import lines, plus the reverse direction when mutual.
+    write_file(dir .. "/lua/a.lua", table.concat({
+        "local x = 1",
+        'local b = require("b")',
+        "-- b is great",
+        'local again = require("b")',
+    }, "\n"))
+    write_file(dir .. "/lua/b.lua", 'local a = require("a")\nreturn {}\n')
+    local project = require("graph.providers.project")
+    project.scan({ root = dir })
+    local found = refs.find(
+        session(project),
+        event("lua/a.lua", "lua/b.lua", "import")
+    )
+    assert(
+        lnums(found) == "a.lua:2,a.lua:4,b.lua:1",
+        "project refs: " .. lnums(found)
+    )
+    assert(found[1].col == 7 and found[1].text == 'local b = require("b")')
+
+    -- Unsaved buffer edits are searched instead of the file on disk.
+    vim.cmd("silent! edit " .. vim.fn.fnameescape(dir .. "/lua/a.lua"))
+    vim.api.nvim_buf_set_lines(0, 0, 0, false, { 'require("b")' })
+    local live = refs.find(
+        session(project),
+        event("lua/a.lua", "lua/b.lua", "import")
+    )
+    assert(live[1].lnum == 1, "buffer contents used")
+    vim.cmd("bwipeout!")
+
+    -- obsidian: wikilinks, tags (inline + frontmatter), unresolved notes.
+    vim.fn.mkdir(dir .. "/vault/.obsidian", "p")
+    write_file(dir .. "/vault/One.md", table.concat({
+        "---",
+        "tags: [alpha]",
+        "---",
+        "See [[Two]] and [[Two|again]].",
+        "Missing [[Ghost Note]] #beta",
+    }, "\n"))
+    write_file(dir .. "/vault/Two.md", "back\n")
+    local obs = require("graph.providers.obsidian")
+    local vroot = dir .. "/vault"
+    obs.scan({ root = vroot })
+    local function obs_refs(dst, kind)
+        return obs.find_references({
+            root = vroot,
+            source = "One.md",
+            target = dst,
+            kind = kind,
+            source_meta = { path = vroot .. "/One.md" },
+            target_meta = {},
+            read_lines = refs.read_lines,
+        })
+    end
+    assert(lnums(obs_refs("Two.md", "wikilink")) == "One.md:4")
+    assert(lnums(obs_refs("tag:alpha", "tag")) == "One.md:2")
+    assert(lnums(obs_refs("tag:beta", "tag")) == "One.md:5")
+    assert(lnums(obs_refs("unresolved:ghost note", "wikilink")) == "One.md:5")
+
+    -- symbols: call sites within the caller's body only.
+    local symbols = require("graph.providers.symbols")
+    local spath = dir .. "/lua/s.lua"
+    write_file(spath, table.concat({
+        "local function helper() end",
+        "local function main()",
+        "    helper()",
+        "    -- helper()",
+        "    helper ()",
+        "end",
+        "helper()",
+    }, "\n"))
+    local calls = symbols.find_references({
+        source = "s::main",
+        target = "s::helper",
+        kind = "calls",
+        source_meta = { path = spath, line = 2, end_line = 6 },
+        target_meta = { path = spath, line = 1, symbol = "helper" },
+        read_lines = refs.read_lines,
+    })
+    assert(lnums(calls) == "s.lua:3,s.lua:5", "calls: " .. lnums(calls))
+
+    -- Presentation: one ref opens directly; many fill quickfix + picker.
+    local picked
+    local orig_select = vim.ui.select
+    vim.ui.select = function(items, opts, cb)
+        picked = { count = #items, label = opts.format_item(items[3]) }
+        cb(items[3])
+    end
+    refs.present(found, { title = "a → b", cwd = dir })
+    vim.ui.select = orig_select
+    assert(picked.count == 3, "picker shows every reference")
+    assert(picked.label:match("^lua/b%.lua:1"), picked.label)
+    assert(#vim.fn.getqflist() == 3)
+    assert(vim.fn.expand("%:t") == "b.lua" and vim.fn.line(".") == 1)
+
+    refs.present({ found[1] }, { title = "a → b" })
+    assert(vim.fn.expand("%:t") == "a.lua" and vim.fn.line(".") == 2)
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

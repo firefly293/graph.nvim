@@ -17,7 +17,9 @@ plugin.
 - **Interactive mouse & keyboard controls:** Drag nodes to reheat local layout,
   pan/zoom centered on your cursor, hover to highlight neighbors, fuzzy search
   with `/`, pin nodes with `p` or right-click, and open files in place, splits,
-  or tabs.
+  or tabs. Hover an edge and click it (or `Enter`/`v`/`s`/`t`) to jump to the
+  import, `[[wikilink]]`, or call site behind it — several references open a
+  picker and fill the quickfix list.
 - **Clean two-layer architecture:** Lua **providers** construct nodes and edges
   from any source (`project`, `obsidian`, `symbols`, or custom), while the Rust
   TUI handles physics, rendering, non-destructive query filtering, color-code
@@ -104,6 +106,7 @@ full Neovim manual via `:help graph`.
 | Input                     | Action                            |
 | ------------------------- | --------------------------------- |
 | Left click (no drag)      | Open clicked node                 |
+| Hover / click an edge     | Highlight link / jump to where it's referenced |
 | Left drag (on node)       | Move node and reheat local layout |
 | Left drag (on background) | Pan viewport                      |
 | Right click (on node)     | Pin / unpin node                  |
@@ -206,6 +209,23 @@ require("graph").setup({
 ```
 
 ---
+
+## Edge Navigation
+
+Hovering an edge highlights it, its endpoints, and shows `source → target ·
+kind` in the footer. Activating it finds where the source references the
+target — searched live (including unsaved buffers), in both directions for
+mutual links:
+
+- `project`: import/`require`/`use`/`#include` lines resolving to the target
+- `obsidian`: `[[wikilinks]]`, embeds, markdown links, `#tag` mentions
+- `symbols`: the definition (`contains`) or call sites in the caller (`calls`)
+- custom providers: implement `find_references(ctx)` (see `graph.refs`), or
+  get a plain-text search for the target's name
+
+One reference jumps straight there. Several fill the quickfix list and open a
+`vim.ui.select` picker; set `edge_action = { multiple = "quickfix" }` (open the
+first, step with `:cnext`) or `"first"` to skip the picker.
 
 ## Per-Project Config & Presets (`.graph.nvim.json`)
 

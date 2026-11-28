@@ -10,6 +10,9 @@ local M = {}
 ---@field detect? fun(root: string): boolean Optional auto-detection predicate.
 ---@field find_root? fun(start_path: string|nil): string Optional root resolver.
 ---@field scan fun(ctx: table): table Produces a GraphInput table.
+---@field find_references? fun(ctx: GraphRefContext): GraphRef[] Optional:
+---where `ctx.source` references `ctx.target`, for edge clicks (see
+---`graph.refs`). Without it, a plain text search is used.
 
 ---@type table<string, GraphProvider>
 local registry = {}

@@ -5,6 +5,7 @@ local config_mod = require("graph.config")
 local diff_mod = require("graph.diff")
 local project_config = require("graph.project_config")
 local providers = require("graph.providers")
+local refs_mod = require("graph.refs")
 local scanner = require("graph.scanner")
 local theme_mod = require("graph.theme")
 local window_mod = require("graph.window")
@@ -211,6 +212,29 @@ local function handle_engine_event(session, ev)
             } or nil
             window_mod.open_file(origin, path, action, pos)
         end
+    elseif ev.event == "edge_action" then
+        local action = ev.action or "open"
+        local origin = session.win_handle.origin_win
+        local refs = refs_mod.find(session, ev)
+        local src_meta = type(ev.source_metadata) == "table"
+                and ev.source_metadata
+            or {}
+        local opts = {
+            title = string.format("%s → %s", ev.source, ev.target),
+            origin = origin,
+            action = action,
+            multiple = session.cfg.edge_action
+                and session.cfg.edge_action.multiple,
+            fallback_path = src_meta.path,
+            cwd = session.root,
+        }
+        if not session.keep_open then
+            cleanup_session(session)
+        end
+        -- After the float (if any) closes, so pickers get focus.
+        vim.schedule(function()
+            refs_mod.present(refs, opts)
+        end)
     elseif ev.event == "save_config" then
         local scope = ev.scope == "global" and "global" or "project"
         local extra = nil

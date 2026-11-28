@@ -548,6 +548,8 @@ function M.scan(ctx)
         atts_by_rel = {},
         atts_by_name = {},
     }
+    -- Kept for `find_references` (filled in below as files are indexed).
+    M._last = { root = root, idx = idx }
 
     local parsed_notes = {}
     local att_files = {}
@@ -799,6 +801,79 @@ function M.on_action(ev, ctx)
     end
 
     return false
+end
+
+--- Finds the lines in note `ctx.source` linking to `ctx.target`: wikilinks
+--- and markdown links resolving to it, `#tag` mentions (or frontmatter tag
+--- entries) for tag nodes, and matching `[[...]]` for unresolved notes.
+---@param ctx GraphRefContext
+---@return GraphRef[]
+function M.find_references(ctx)
+    local refs_mod = require("graph.refs")
+    local root = ctx.root and norm_abs(ctx.root)
+    if not root then
+        return {}
+    end
+    if not (M._last and M._last.root == root) then
+        M.scan({ root = root, config = ctx.config })
+    end
+    local idx = M._last and M._last.idx
+    if not idx then
+        return {}
+    end
+    local src, dst = ctx.source, ctx.target
+    local path = ctx.source_meta.path or (root .. "/" .. src)
+    local lines = ctx.read_lines(path)
+    local tag = dst:match("^tag:(.+)$")
+    local unresolved = dst:match("^unresolved:(.+)$")
+    local in_frontmatter = lines[1] == "---"
+
+    local refs = {}
+    for lnum, line in ipairs(lines) do
+        local needle
+        if tag then
+            local low = line:lower()
+            local esc = vim.pesc(tag)
+            if low:find("#" .. esc .. "%f[^%w_%-/]") then
+                needle = "#" .. tag
+            elseif
+                in_frontmatter
+                and lnum > 1
+                and low:find("%f[%w_]" .. esc .. "%f[^%w_%-/]")
+            then
+                needle = tag
+            end
+        else
+            local _, wikis, mds = extract_note_refs(line, {})
+            for _, ref in ipairs(wikis) do
+                local match
+                if unresolved then
+                    match = normalize_path(ref.target):lower() == unresolved
+                else
+                    match = resolve_wikilink(src, ref.target, idx) == dst
+                end
+                if match then
+                    needle = ref.target
+                    break
+                end
+            end
+            if not needle and not unresolved then
+                for _, target in ipairs(mds) do
+                    if resolve_wikilink(src, target, idx) == dst then
+                        needle = target
+                        break
+                    end
+                end
+            end
+        end
+        if needle then
+            table.insert(refs, refs_mod.make_ref(path, lnum, line, needle))
+        end
+        if lnum > 1 and line == "---" then
+            in_frontmatter = false
+        end
+    end
+    return refs
 end
 
 return M

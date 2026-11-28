@@ -38,12 +38,17 @@ local M = {}
 ---@field ignore_dirs string[] Directory names skipped during fallback scan.
 ---@field extensions string[] File extensions included in the code graph.
 
+---@class GraphEdgeActionConfig
+---@field multiple string With several references: "picker" (also fills
+---quickfix), "quickfix" (fill quickfix, open first), or "first".
+
 ---@class GraphConfig
 ---@field binary_path? string Explicit path to the graph-engine executable.
 ---@field provider string Default provider name, or `"auto"` to auto-detect.
 ---@field window GraphWindowConfig Window layout configuration.
 ---@field live GraphLiveConfig Live update and colorscheme sync behavior.
 ---@field project GraphProjectConfig Built-in code project scanner options.
+---@field edge_action GraphEdgeActionConfig Edge click navigation behavior.
 ---@field engine table Pass-through config merged for graph-engine --config.
 
 ---@type GraphConfig
@@ -78,6 +83,9 @@ M.defaults = {
         sync_colorscheme = true,
         async_scan = true,
         incremental_updates = true,
+    },
+    edge_action = {
+        multiple = "picker",
     },
     project = {
         max_files = 1000,

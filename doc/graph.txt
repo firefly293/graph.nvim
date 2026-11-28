@@ -88,6 +88,9 @@ mouse support, and registered providers.
 
 Mouse ~
 - Left click (no drag)       Open node under cursor
+- Hover / click edge         Highlight link / jump to its reference(s);
+                             several open a picker and fill quickfix
+                             (`edge_action.multiple`: picker|quickfix|first)
 - Left drag (on node)        Move node and reheat local layout
 - Left drag (background)     Pan viewport
 - Right click (on node)      Toggle pin on node

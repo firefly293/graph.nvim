@@ -505,6 +505,7 @@ function M.scan(ctx)
                         metadata = {
                             path = abs_path,
                             line = sym.line,
+                            end_line = sym.end_line,
                             col = sym.col,
                             symbol = sym.name,
                         },
@@ -596,6 +597,40 @@ function M.scan(ctx)
         edges = edges,
         initial_focus = focus,
     }
+end
+
+--- Finds where `ctx.source` references `ctx.target`: the definition line
+--- for `contains` edges, and call sites inside the caller's body for
+--- `calls` edges.
+---@param ctx GraphRefContext
+---@return GraphRef[]
+function M.find_references(ctx)
+    local refs_mod = require("graph.refs")
+    local sm, tm = ctx.source_meta, ctx.target_meta
+    local refs = {}
+    if ctx.kind == "contains" then
+        if not ctx.reverse and tm.path and tm.line then
+            local line = ctx.read_lines(tm.path)[tm.line] or ""
+            local name = tm.symbol and short_name(tm.symbol)
+            table.insert(refs, refs_mod.make_ref(tm.path, tm.line, line, name))
+        end
+        return refs
+    end
+    if not (sm.path and sm.line and tm.symbol) then
+        return refs
+    end
+    local lines = ctx.read_lines(sm.path)
+    local short = short_name(tm.symbol)
+    local pat = "%f[%w_]" .. vim.pesc(short) .. "%s*%("
+    local last = math.min(sm.end_line or (sm.line + 200), #lines)
+    for lnum = sm.line, last do
+        local line = lines[lnum]
+        local seg = lnum == sm.line and strip_def_header(line) or line
+        if not is_comment_line(line) and seg:find(pat) then
+            table.insert(refs, refs_mod.make_ref(sm.path, lnum, line, short))
+        end
+    end
+    return refs
 end
 
 return M

@@ -19,6 +19,7 @@ local PLUGIN_SECTIONS = {
     "provider",
     "window",
     "live",
+    "edge_action",
     "project",
     "obsidian",
     "symbols",

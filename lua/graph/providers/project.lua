@@ -757,6 +757,8 @@ function M.scan(ctx)
         and ctx.file_cache
         or nil
     local index = build_index(root, files)
+    -- Kept for `find_references`, so edge clicks resolve without rescanning.
+    M._last = { root = root, index = index }
     local max_read = proj_cfg.max_read_bytes or 65536
 
     local active_rel = M.to_relative(root, ctx.active_path)
@@ -814,6 +816,54 @@ function M.scan(ctx)
         edges = edges,
         initial_focus = active_rel,
     }
+end
+
+--- Finds the lines in `ctx.source` whose imports resolve to `ctx.target`
+--- (per-line link extraction), falling back to lines naming the target's
+--- file stem (e.g. multi-line imports) unless checking in reverse.
+---@param ctx GraphRefContext
+---@return GraphRef[]
+function M.find_references(ctx)
+    local refs_mod = require("graph.refs")
+    local root = ctx.root and norm_abs(ctx.root)
+    if not root then
+        return {}
+    end
+    if not (M._last and M._last.root == root) then
+        local proj_cfg = (ctx.config and ctx.config.project) or {}
+        M._last = {
+            root = root,
+            index = build_index(root, M.list_files(root, proj_cfg)),
+        }
+    end
+    local index = M._last.index
+    local src, dst = ctx.source, ctx.target
+    if not index.by_path[src] then
+        return {}
+    end
+    local path = ctx.source_meta.path or (root .. "/" .. src)
+    local ext = split_ext_stem(src)
+    local _, stem = split_ext_stem(dst)
+    local lines = ctx.read_lines(path)
+
+    local refs = {}
+    for lnum, line in ipairs(lines) do
+        for _, target in ipairs(extract_links(src, ext, line, index)) do
+            if target == dst then
+                table.insert(refs, refs_mod.make_ref(path, lnum, line, stem))
+                break
+            end
+        end
+    end
+    if #refs == 0 and not ctx.reverse then
+        local pat = "%f[%w_]" .. vim.pesc(stem) .. "%f[^%w_]"
+        for lnum, line in ipairs(lines) do
+            if line:find(pat) then
+                table.insert(refs, refs_mod.make_ref(path, lnum, line, stem))
+            end
+        end
+    end
+    return refs
 end
 
 return M
