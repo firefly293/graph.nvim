@@ -53,6 +53,22 @@ end, {
     desc = "Open live-updating graph sidebar",
 })
 
+vim.api.nvim_create_user_command("GraphCalls", function(opts)
+    local depth = tonumber(opts.fargs[1])
+    local direction = opts.fargs[2]
+    require("graph").calls({ depth = depth, direction = direction })
+end, {
+    nargs = "*",
+    complete = function(_, line)
+        local n = #vim.split(line, "%s+", { trimempty = true })
+        if n <= 1 or (n == 2 and not line:match("%s$")) then
+            return { "1", "2", "3", "4" }
+        end
+        return { "both", "incoming", "outgoing" }
+    end,
+    desc = "Graph LSP call hierarchy from the symbol under the cursor",
+})
+
 vim.api.nvim_create_user_command("GraphRefresh", function()
     require("graph").refresh()
 end, {

@@ -486,6 +486,14 @@ end
 function M.scan_async(provider, ctx, cache, opts, cb)
     opts = opts or {}
     local is_cancelled = opts.is_cancelled or function() return false end
+    if provider.scan_async then
+        provider.scan_async(ctx, function(result)
+            if not is_cancelled() then
+                cb(result)
+            end
+        end)
+        return
+    end
     if
         provider.name ~= "project"
         and provider.name ~= "obsidian"

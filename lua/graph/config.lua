@@ -30,6 +30,7 @@ local M = {}
 ---@field sync_colorscheme boolean Extract colors from active colorscheme.
 ---@field async_scan boolean Run workspace scans asynchronously off-thread.
 ---@field incremental_updates boolean Emit node/edge diffs on live rescans.
+---@field diagnostics boolean Send diagnostic counts for node badges.
 
 ---@class GraphProjectConfig
 ---@field max_files integer Maximum files included in a project scan.
@@ -49,6 +50,7 @@ local M = {}
 ---@field live GraphLiveConfig Live update and colorscheme sync behavior.
 ---@field project GraphProjectConfig Built-in code project scanner options.
 ---@field edge_action GraphEdgeActionConfig Edge click navigation behavior.
+---@field lsp table Call-hierarchy graph (`:GraphCalls`) settings.
 ---@field engine table Pass-through config merged for graph-engine --config.
 
 ---@type GraphConfig
@@ -83,9 +85,16 @@ M.defaults = {
         sync_colorscheme = true,
         async_scan = true,
         incremental_updates = true,
+        diagnostics = true,
     },
     edge_action = {
         multiple = "picker",
+    },
+    lsp = {
+        direction = "both", -- "both" | "incoming" | "outgoing"
+        depth = 2,
+        max_nodes = 200,
+        timeout_ms = 4000,
     },
     project = {
         max_files = 1000,
@@ -131,6 +140,8 @@ M.defaults = {
     symbols = {
         scope = "workspace",
         max_files = 120,
+        lsp_symbols = true, -- language-server symbols for open buffers
+        lsp_refs = true, -- language-server call sites on edge click
     },
     engine = {
         physics = {},

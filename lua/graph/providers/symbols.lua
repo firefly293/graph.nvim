@@ -6,6 +6,16 @@ local M = {
 }
 
 local uv = vim.uv or vim.loop
+local lsp = require("graph.lsp")
+
+--- Total time a scan may spend on synchronous LSP `documentSymbol` calls.
+local LSP_SYMBOL_BUDGET_MS = 1500
+
+--- Per-file cap on a `documentSymbol` request.
+local LSP_SYMBOL_TIMEOUT_MS = 800
+
+--- Timeout for LSP `references` lookups when clicking a call edge.
+local LSP_REFS_TIMEOUT_MS = 1500
 
 local CODE_EXTS = {
     rs = "rust",
@@ -107,6 +117,18 @@ function M.get_options(cfg)
             type = "choice",
             value = scope,
             choices = { "workspace", "current_file" },
+        },
+        {
+            key = "lsp_symbols",
+            label = "LSP symbols",
+            type = "bool",
+            value = sym_cfg.lsp_symbols ~= false,
+        },
+        {
+            key = "lsp_refs",
+            label = "LSP call refs",
+            type = "bool",
+            value = sym_cfg.lsp_refs ~= false,
         },
     }
 end
@@ -398,6 +420,179 @@ local function is_comment_line(line)
     return t:sub(1, 2) == "--" or t:sub(1, 2) == "//" or t:sub(1, 1) == "#"
 end
 
+---@class GraphFileSymbol
+---@field name string Symbol name (possibly `Parent.child`).
+---@field kind string `function`, `method`, `class`, or `struct`.
+---@field line integer 1-based definition line.
+---@field col integer 1-based column of the name.
+---@field end_line integer 1-based last line of the body.
+
+--- Extracts definitions from one file's `lines` (Treesitter, then regex
+--- fallback) with `end_line` filled, for callers such as the LSP provider
+--- that need enclosing-function lookups.
+---@param path string File path (extension selects the parser).
+---@param lines string[]
+---@return GraphFileSymbol[]
+function M.file_symbols(path, lines)
+    local ext = ext_of(path)
+    local ts_lang = CODE_EXTS[ext]
+    if not ts_lang then
+        return {}
+    end
+    local syms = extract_treesitter(table.concat(lines, "\n"), ts_lang)
+    if not syms or #syms == 0 then
+        syms = extract_regex(lines, ext)
+    end
+    fill_end_lines(syms, #lines)
+    return syms
+end
+
+--- Returns a loaded buffer editing `abs_path`, if any.
+---@param abs_path string
+---@return integer|nil
+local function loaded_buf(abs_path)
+    local want = uv.fs_realpath(abs_path) or vim.fs.normalize(abs_path)
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" then
+            local name = vim.api.nvim_buf_get_name(buf)
+            if
+                name ~= ""
+                and (uv.fs_realpath(name) or vim.fs.normalize(name)) == want
+            then
+                return buf
+            end
+        end
+    end
+    return nil
+end
+
+--- Extracts symbols for `abs_path` from an attached language server's
+--- `documentSymbol` (hierarchical or flat), qualifying nested names with
+--- their class/struct/module (`Parent.child`). Only files open in a buffer
+--- are asked, within `timeout_ms`.
+---@param abs_path string
+---@param timeout_ms integer
+---@return table[]|nil syms, string[]|nil lines Buffer lines the ranges use.
+local function extract_lsp(abs_path, timeout_ms)
+    if timeout_ms <= 0 then
+        return nil
+    end
+    local bufnr = loaded_buf(abs_path)
+    if not bufnr then
+        return nil
+    end
+    local method = "textDocument/documentSymbol"
+    local client = lsp.clients(method, { bufnr = bufnr })[1]
+    if not client then
+        return nil
+    end
+    local result = lsp.request_sync(client, method, {
+        textDocument = { uri = vim.uri_from_bufnr(bufnr) },
+    }, bufnr, timeout_ms)
+    if type(result) ~= "table" or #result == 0 then
+        return nil
+    end
+    local enc = lsp.encoding(client)
+    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    local syms = {}
+
+    local function add(name, kind_num, start, finish, container)
+        local kind = lsp.symbol_kind(kind_num)
+        if not kind or kind == "module" then
+            return
+        end
+        local lnum = start.line + 1
+        table.insert(syms, {
+            name = container and (container .. "." .. name) or name,
+            kind = kind,
+            line = lnum,
+            col = lsp.byte_col(lines[lnum], start.character, enc),
+            end_line = finish.line + 1,
+        })
+    end
+
+    local function walk(list, container)
+        for _, s in ipairs(list) do
+            if s.location then
+                local range = s.location.range
+                local parent = s.containerName ~= "" and s.containerName or nil
+                add(s.name, s.kind, range.start, range["end"], parent)
+            else
+                local start = (s.selectionRange or s.range).start
+                add(s.name, s.kind, start, s.range["end"], container)
+                if type(s.children) == "table" then
+                    local kind = lsp.symbol_kind(s.kind)
+                    local nested = container
+                    if
+                        kind == "class"
+                        or kind == "struct"
+                        or kind == "module"
+                    then
+                        nested = container and (container .. "." .. s.name)
+                            or s.name
+                    end
+                    walk(s.children, nested)
+                end
+            end
+        end
+    end
+    walk(result, nil)
+    if #syms == 0 then
+        return nil
+    end
+    return syms, lines
+end
+
+--- Call sites of the callee inside the caller's body, from the language
+--- server's `references` (so name clashes and aliases are handled). Returns
+--- `nil` when no server can answer, letting the caller fall back.
+---@param ctx GraphRefContext
+---@return GraphRef[]|nil
+local function lsp_call_refs(ctx)
+    local sm, tm = ctx.source_meta, ctx.target_meta
+    if not (tm.path and tm.line and sm.path and sm.line) then
+        return nil
+    end
+    local method = "textDocument/references"
+    local client = lsp.clients(method, { path = tm.path })[1]
+    if not client then
+        return nil
+    end
+    local enc = lsp.encoding(client)
+    local def_line = ctx.read_lines(tm.path)[tm.line] or ""
+    local result = lsp.request_sync(client, method, {
+        textDocument = { uri = lsp.path_to_uri(tm.path) },
+        position = {
+            line = tm.line - 1,
+            character = lsp.lsp_character(def_line, (tm.col or 1) - 1, enc),
+        },
+        context = { includeDeclaration = false },
+    }, lsp.attached_buf(client), LSP_REFS_TIMEOUT_MS)
+    if type(result) ~= "table" then
+        return nil
+    end
+    local refs_mod = require("graph.refs")
+    local caller = uv.fs_realpath(sm.path) or vim.fs.normalize(sm.path)
+    local last = sm.end_line or (sm.line + 200)
+    local lines = ctx.read_lines(sm.path)
+    local refs = {}
+    for _, loc in ipairs(result) do
+        local path = lsp.uri_to_path(loc.uri)
+        local lnum = loc.range.start.line + 1
+        if
+            (uv.fs_realpath(path) or vim.fs.normalize(path)) == caller
+            and lnum >= sm.line
+            and lnum <= last
+        then
+            local line = lines[lnum] or ""
+            local ref = refs_mod.make_ref(sm.path, lnum, line)
+            ref.col = lsp.byte_col(line, loc.range.start.character, enc)
+            table.insert(refs, ref)
+        end
+    end
+    return refs
+end
+
 --- Scans files and constructs file/symbol containment and call graph data.
 ---@param ctx { root?: string, active_path?: string, config?: GraphConfig }
 ---@return table
@@ -413,6 +608,8 @@ function M.scan(ctx)
         or "workspace"
     local max_files = sym_cfg.max_files or 120
     local max_read = proj_cfg.max_read_bytes or 65536
+    local use_lsp = sym_cfg.lsp_symbols ~= false
+    local lsp_started = uv.hrtime()
 
     local file_cache = type(ctx.file_cache) == "table"
         and ctx.file_cache
@@ -461,7 +658,21 @@ function M.scan(ctx)
         end
         if text and text ~= "" then
             local lines = split_lines(text)
-            local syms = extract_treesitter(text, ts_lang)
+            local syms
+            if use_lsp then
+                local spent = (uv.hrtime() - lsp_started) / 1e6
+                local budget = LSP_SYMBOL_BUDGET_MS - spent
+                local lsp_syms, buf_lines = extract_lsp(
+                    abs_path,
+                    math.min(LSP_SYMBOL_TIMEOUT_MS, math.floor(budget))
+                )
+                if lsp_syms then
+                    syms, lines = lsp_syms, buf_lines
+                end
+            end
+            if not syms then
+                syms = extract_treesitter(text, ts_lang)
+            end
             if not syms or #syms == 0 then
                 syms = extract_regex(lines, ext)
             end
@@ -618,6 +829,13 @@ function M.find_references(ctx)
     end
     if not (sm.path and sm.line and tm.symbol) then
         return refs
+    end
+    local sym_cfg = (ctx.config and ctx.config.symbols) or {}
+    if sym_cfg.lsp_refs ~= false then
+        local exact = lsp_call_refs(ctx)
+        if exact and #exact > 0 then
+            return exact
+        end
     end
     local lines = ctx.read_lines(sm.path)
     local short = short_name(tm.symbol)

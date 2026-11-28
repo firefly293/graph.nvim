@@ -20,6 +20,7 @@ local PLUGIN_SECTIONS = {
     "window",
     "live",
     "edge_action",
+    "lsp",
     "project",
     "obsidian",
     "symbols",

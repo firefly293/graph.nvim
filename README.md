@@ -54,6 +54,7 @@ Requires **Neovim >= 0.10** and **Rust/Cargo** to build `graph-engine`:
         "Graph",
         "GraphToggle",
         "GraphSidebar",
+        "GraphCalls",
         "GraphRefresh",
         "GraphPreset",
         "GraphDemo",
@@ -76,6 +77,7 @@ full Neovim manual via `:help graph`.
 | `:Graph [provider]`        | Open the graph in a floating modal (closes when opening a file).                |
 | `:GraphSidebar [provider]` | Open a persistent, live-updating vertical split sidebar.                        |
 | `:GraphToggle [provider]`  | Toggle the graph window open or closed.                                         |
+| `:GraphCalls [depth] [dir]` | LSP call graph from the function under the cursor (`dir`: `both`/`incoming`/`outgoing`). |
 | `:GraphRefresh`            | Re-scan the workspace and update the active live graph.                         |
 | `:GraphPreset <name>`      | Launch the graph using a named preset from `.graph.nvim.json` or global config. |
 | `:GraphDemo`               | Launch the built-in multi-cluster demo graph (4 components + orphans).          |
@@ -96,6 +98,9 @@ full Neovim manual via `:help graph`.
 - **`symbols`**: Treesitter + regex symbol extractor for `workspace` or
   `current_file` scope (`struct`, `class`, `function`, `method` nodes, `contains`
   and `calls` edges, and exact `{ line, col }` navigation).
+- **`lsp`** (`:GraphCalls`): language-server call graph around the function
+  under the cursor — incoming/outgoing calls to a configurable depth, with
+  exact call sites (see [LSP Integration](#lsp-integration)).
 
 ---
 
@@ -209,6 +214,31 @@ require("graph").setup({
 ```
 
 ---
+
+## LSP Integration
+
+graph.nvim uses Neovim's built-in LSP client with whatever servers you already
+run — no extra setup:
+
+- **`:GraphCalls [depth] [direction]`** (`lsp` provider): a call graph grown
+  from the function under the cursor via `callHierarchy/*`, with exact call
+  sites on edge click. Servers without call hierarchy (e.g. `lua_ls`) fall
+  back to `textDocument/references` (callers only, enclosing functions found
+  with Treesitter). Depth and direction are also in the drawer's Source tab.
+- **Symbols graph**: `lsp_symbols` takes functions/classes/methods from the
+  server for open buffers (Treesitter/regex elsewhere); `lsp_refs` answers
+  `calls` edge clicks with the server's references inside the caller.
+- **Diagnostics**: nodes with errors/warnings get a red/yellow badge and the
+  footer shows counts, updating live on `DiagnosticChanged`. Toggle with the
+  drawer's Display → Diagnostics (`engine.ui.show_diagnostics`) or turn off
+  collection with `live.diagnostics = false`.
+
+```lua
+require("graph").setup({
+    lsp = { direction = "both", depth = 2, max_nodes = 200 },
+    symbols = { lsp_symbols = true, lsp_refs = true },
+})
+```
 
 ## Edge Navigation
 

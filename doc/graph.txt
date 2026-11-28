@@ -41,6 +41,7 @@ Installation with `lazy.nvim`: >lua
             "Graph",
             "GraphToggle",
             "GraphSidebar",
+            "GraphCalls",
             "GraphRefresh",
             "GraphPreset",
             "GraphDemo",
@@ -67,6 +68,13 @@ mouse support, and registered providers.
 
                                                                 *:GraphToggle*
 :GraphToggle [provider] Toggle the active graph window open or closed.
+
+                                                                 *:GraphCalls*
+:GraphCalls [depth] [direction]
+                        LSP call graph from the function under the cursor.
+                        Uses call hierarchy; servers without it fall back to
+                        references (callers only). `direction` is `both`,
+                        `incoming`, or `outgoing`.
 
                                                                *:GraphRefresh*
 :GraphRefresh           Re-scan the workspace and push updated nodes/edges to
@@ -176,7 +184,9 @@ Defaults passed to `require("graph").setup(opts)`: >lua
             sync_colorscheme = true,
             async_scan = true,
             incremental_updates = true,
+            diagnostics = true, -- node error/warning badges
         },
+        lsp = { direction = "both", depth = 2, max_nodes = 200 },
         project = {
             max_files = 1000,
             max_read_bytes = 65536,
@@ -188,7 +198,12 @@ Defaults passed to `require("graph").setup(opts)`: >lua
             include_unresolved = true,
             import_obsidian_config = true,
         },
-        symbols = { scope = "workspace", max_files = 120 },
+        symbols = {
+            scope = "workspace",
+            max_files = 120,
+            lsp_symbols = true, -- LSP document symbols for open buffers
+            lsp_refs = true, -- LSP call sites on `calls` edge click
+        },
         engine = {
             filters = {},
             groups = {},

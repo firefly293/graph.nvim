@@ -950,6 +950,369 @@ test("edge references resolve per provider and navigate", function()
     vim.fn.delete(dir, "rf")
 end)
 
+--- Starts an in-process fake language server for the current buffer. Each
+--- `handlers[method](params)` returns the result for that request.
+---@param root string
+---@param handlers table<string, fun(params: table): any>
+---@param capabilities? table Server capabilities (defaults to all used).
+---@return integer client_id
+local function start_fake_lsp(root, handlers, capabilities)
+    local next_id = 0
+    local cmd = function(dispatchers)
+        local closing = false
+        local srv = {}
+        function srv.request(method, params, callback, notify_reply)
+            next_id = next_id + 1
+            local id = next_id
+            local result
+            if method == "initialize" then
+                result = {
+                    capabilities = capabilities or {
+                        callHierarchyProvider = true,
+                        documentSymbolProvider = true,
+                        referencesProvider = true,
+                    },
+                }
+            elseif method == "shutdown" then
+                result = vim.NIL
+            elseif handlers[method] then
+                result = handlers[method](params)
+            else
+                result = vim.NIL
+            end
+            vim.schedule(function()
+                callback(nil, result)
+                if notify_reply then
+                    notify_reply(id)
+                end
+            end)
+            return true, id
+        end
+        function srv.notify(method)
+            if method == "exit" then
+                srv.terminate()
+            end
+            return true
+        end
+        function srv.is_closing()
+            return closing
+        end
+        function srv.terminate()
+            if not closing then
+                closing = true
+                vim.schedule(function()
+                    dispatchers.on_exit(0, 0)
+                end)
+            end
+        end
+        return srv
+    end
+    local id = assert(vim.lsp.start({
+        name = "graph-fake",
+        cmd = cmd,
+        root_dir = root,
+    }))
+    assert(vim.wait(2000, function()
+        local c = vim.lsp.get_client_by_id(id)
+        return c ~= nil and c.initialized == true
+    end, 10), "fake LSP initialized")
+    return id
+end
+
+test("lsp call hierarchy, symbols, references, and diagnostics", function()
+    vim.cmd("silent! %bwipeout!")
+    local dir = vim.fn.tempname()
+    local path = dir .. "/lua/calls.lua"
+    write_file(path, table.concat({
+        "local function helper()",
+        "    return 1",
+        "end",
+        "",
+        "local function main()",
+        "    helper()",
+        "    return helper()",
+        "end",
+        "",
+        "local function other()",
+        "    main()",
+        "end",
+    }, "\n"))
+    vim.cmd("silent! edit " .. vim.fn.fnameescape(path))
+    local buf = vim.api.nvim_get_current_buf()
+    local uri = vim.uri_from_fname(path)
+    local function range(l1, c1, l2, c2)
+        return {
+            start = { line = l1, character = c1 },
+            ["end"] = { line = l2, character = c2 },
+        }
+    end
+    local function item(name, first, last)
+        return {
+            name = name,
+            kind = 12,
+            uri = uri,
+            range = range(first, 0, last, 3),
+            selectionRange = range(first, 15, first, 15 + #name),
+        }
+    end
+    local items = {
+        helper = item("helper", 0, 2),
+        main = item("main", 4, 7),
+        other = item("other", 9, 11),
+    }
+    local outgoing = {
+        main = {
+            {
+                to = items.helper,
+                fromRanges = { range(5, 4, 5, 10), range(6, 11, 6, 17) },
+            },
+        },
+        other = { { to = items.main, fromRanges = { range(10, 4, 10, 8) } } },
+    }
+    local incoming = {
+        main = { { from = items.other, fromRanges = { range(10, 4, 10, 8) } } },
+        helper = {
+            { from = items.main, fromRanges = { range(5, 4, 5, 10) } },
+        },
+    }
+    local client_id = start_fake_lsp(dir, {
+        ["textDocument/prepareCallHierarchy"] = function(params)
+            assert(params.position.line == 4)
+            return { items.main }
+        end,
+        ["callHierarchy/outgoingCalls"] = function(params)
+            return outgoing[params.item.name] or {}
+        end,
+        ["callHierarchy/incomingCalls"] = function(params)
+            return incoming[params.item.name] or {}
+        end,
+        -- Only LSP knows "Thing.run" (Treesitter would never emit it).
+        ["textDocument/documentSymbol"] = function()
+            return {
+                {
+                    name = "helper",
+                    kind = 12,
+                    range = range(0, 0, 2, 3),
+                    selectionRange = range(0, 15, 0, 21),
+                },
+                {
+                    name = "Thing",
+                    kind = 5,
+                    range = range(4, 0, 11, 3),
+                    selectionRange = range(4, 15, 4, 19),
+                    children = {
+                        {
+                            name = "run",
+                            kind = 6,
+                            range = range(9, 0, 11, 3),
+                            selectionRange = range(9, 15, 9, 20),
+                        },
+                    },
+                },
+            }
+        end,
+        -- The server reports one real call of helper in main (line 6),
+        -- though a name match would also hit line 7.
+        ["textDocument/references"] = function()
+            return {
+                { uri = uri, range = range(5, 4, 5, 10) },
+                { uri = uri, range = range(11, 0, 11, 6) },
+            }
+        end,
+    })
+
+    -- 1. Call hierarchy graph rooted at `main`, both directions.
+    local lsp_prov = require("graph.providers.lsp")
+    local cfg = require("graph.config").merge({ lsp = { depth = 2 } })
+    local graph = lsp_prov.scan({
+        root = dir,
+        config = cfg,
+        anchor = { buf = buf, cursor = { 5, 16 } },
+    })
+    local by_label = {}
+    for _, n in ipairs(graph.nodes) do
+        by_label[n.label] = n
+    end
+    assert(by_label.main and by_label.helper and by_label.other)
+    assert(by_label.main.active and graph.initial_focus == by_label.main.id)
+    assert(by_label.main.metadata.line == 5)
+    assert(by_label.main.metadata.end_line == 8)
+    assert(has_directed_edge(
+        graph.edges, by_label.main.id, by_label.helper.id, "calls"))
+    assert(has_directed_edge(
+        graph.edges, by_label.other.id, by_label.main.id, "calls"))
+    local sites = lsp_prov.find_references({
+        source = by_label.main.id,
+        target = by_label.helper.id,
+    })
+    assert(#sites == 2, "both recorded call sites")
+    assert(sites[1].lnum == 6 and sites[1].col == 5)
+    assert(sites[2].lnum == 7 and sites[2].col == 12)
+
+    -- Outgoing-only skips callers.
+    local out_only = lsp_prov.scan({
+        root = dir,
+        config = require("graph.config").merge({
+            lsp = { direction = "outgoing" },
+        }),
+        anchor = { buf = buf, cursor = { 5, 16 } },
+    })
+    for _, n in ipairs(out_only.nodes) do
+        assert(n.label ~= "other", "no incoming callers")
+    end
+
+    -- 2. Symbols provider: LSP symbols for the open buffer, toggleable.
+    local symbols = require("graph.providers.symbols")
+    local function sym_ids(lsp_on)
+        local g = symbols.scan({
+            root = dir,
+            active_path = path,
+            config = require("graph.config").merge({
+                symbols = { scope = "current_file", lsp_symbols = lsp_on },
+            }),
+        })
+        local ids = {}
+        for _, n in ipairs(g.nodes) do
+            ids[n.id] = n
+        end
+        return ids
+    end
+    local with_lsp = sym_ids(true)
+    assert(with_lsp["lua/calls.lua::Thing.run"], "LSP symbols used")
+    assert(with_lsp["lua/calls.lua::Thing.run"].metadata.end_line == 12)
+    assert(not sym_ids(false)["lua/calls.lua::Thing.run"], "toggle off")
+
+    -- 3. Symbols call-edge refs: LSP sites inside the caller only.
+    local refs = require("graph.refs")
+    local function call_refs(lsp_on)
+        return symbols.find_references({
+            kind = "calls",
+            source = "main",
+            target = "helper",
+            source_meta = { path = path, line = 5, end_line = 8 },
+            target_meta = {
+                path = path,
+                line = 1,
+                col = 16,
+                symbol = "helper",
+            },
+            config = require("graph.config").merge({
+                symbols = { lsp_refs = lsp_on },
+            }),
+            read_lines = refs.read_lines,
+        })
+    end
+    local exact = call_refs(true)
+    assert(#exact == 1 and exact[1].lnum == 6 and exact[1].col == 5)
+    assert(#call_refs(false) == 2, "name matching when LSP refs are off")
+
+    -- 4. Diagnostics: whole file for file nodes, ranges for symbols.
+    local ns = vim.api.nvim_create_namespace("graph-test")
+    vim.diagnostic.set(ns, buf, {
+        { lnum = 5, col = 0, severity = vim.diagnostic.severity.ERROR,
+          message = "e" },
+        { lnum = 10, col = 0, severity = vim.diagnostic.severity.WARN,
+          message = "w" },
+        { lnum = 1, col = 0, severity = vim.diagnostic.severity.HINT,
+          message = "ignored" },
+    })
+    local counts = require("graph.diagnostics").counts({
+        nodes = {
+            { id = "file", metadata = { path = path } },
+            {
+                id = "main",
+                metadata = { path = path, line = 5, end_line = 8 },
+            },
+            {
+                id = "other",
+                metadata = { path = path, line = 10, end_line = 12 },
+            },
+            {
+                id = "helper",
+                metadata = { path = path, line = 1, end_line = 3 },
+            },
+        },
+    })
+    assert(vim.deep_equal(counts.file, { errors = 1, warnings = 1 }))
+    assert(vim.deep_equal(counts.main, { errors = 1, warnings = 0 }))
+    assert(vim.deep_equal(counts.other, { errors = 0, warnings = 1 }))
+    assert(counts.helper == nil, "no diagnostics in range")
+
+    vim.diagnostic.reset(ns)
+    vim.lsp.stop_client(client_id, true)
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(dir, "rf")
+end)
+
+test("lsp calls fall back to references without call hierarchy", function()
+    vim.cmd("silent! %bwipeout!")
+    local dir = vim.fn.tempname()
+    local path = dir .. "/lua/calls.lua"
+    write_file(path, table.concat({
+        "function M.main()",
+        "    return 1",
+        "end",
+        "",
+        "local function other()",
+        "    M.main()",
+        "    M.main()",
+        "end",
+    }, "\n"))
+    vim.cmd("silent! edit " .. vim.fn.fnameescape(path))
+    local buf = vim.api.nvim_get_current_buf()
+    local uri = vim.uri_from_fname(path)
+    local function loc(line, char)
+        return {
+            uri = uri,
+            range = {
+                start = { line = line, character = char },
+                ["end"] = { line = line, character = char + 4 },
+            },
+        }
+    end
+    local client_id = start_fake_lsp(dir, {
+        ["textDocument/references"] = function(params)
+            -- References to `main` are the two calls inside `other`. The
+            -- request must target `main`, not the module table `M`.
+            if params.position.line == 0 then
+                assert(params.position.character == 11, "position on main")
+                return { loc(5, 6), loc(6, 6) }
+            end
+            return {}
+        end,
+    }, { referencesProvider = true })
+
+    local lsp_prov = require("graph.providers.lsp")
+    assert(lsp_prov.strategy(buf).kind == "references")
+    local graph = lsp_prov.scan({
+        root = dir,
+        config = require("graph.config").get(),
+        anchor = { buf = buf, cursor = { 2, 4 } },
+    })
+    local by_label = {}
+    for _, n in ipairs(graph.nodes) do
+        by_label[n.label] = n
+    end
+    local root = by_label["M.main"]
+    assert(root and root.active, "root is M.main")
+    assert(by_label.other, "caller found from references")
+    assert(has_directed_edge(graph.edges, by_label.other.id, root.id, "calls"))
+    local sites = lsp_prov.find_references({
+        source = by_label.other.id,
+        target = root.id,
+    })
+    assert(#sites == 2 and sites[1].lnum == 6 and sites[2].lnum == 7)
+
+    vim.lsp.stop_client(client_id, true)
+    -- No server at all: :GraphCalls refuses instead of opening empty.
+    assert(vim.wait(2000, function()
+        return lsp_prov.strategy(buf) == nil
+    end, 10))
+    assert(require("graph").calls() == nil)
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

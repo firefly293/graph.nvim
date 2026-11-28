@@ -44,7 +44,20 @@
                 "debounce_ms": { "type": "integer", "minimum": 20 },
                 "sync_colorscheme": { "type": "boolean" },
                 "async_scan": { "type": "boolean" },
-                "incremental_updates": { "type": "boolean" }
+                "incremental_updates": { "type": "boolean" },
+                "diagnostics": { "type": "boolean" }
+            }
+        },
+        "lsp": {
+            "type": "object",
+            "properties": {
+                "direction": {
+                    "type": "string",
+                    "enum": ["both", "incoming", "outgoing"]
+                },
+                "depth": { "type": "integer", "minimum": 1, "maximum": 6 },
+                "max_nodes": { "type": "integer", "minimum": 1 },
+                "timeout_ms": { "type": "integer", "minimum": 100 }
             }
         },
         "project": {
@@ -79,7 +92,9 @@
                     "type": "string",
                     "enum": ["workspace", "current_file"]
                 },
-                "max_files": { "type": "integer", "minimum": 1 }
+                "max_files": { "type": "integer", "minimum": 1 },
+                "lsp_symbols": { "type": "boolean" },
+                "lsp_refs": { "type": "boolean" }
             }
         },
         "filters": { "$ref": "#/$defs/filters" },
@@ -199,6 +214,7 @@
                 "edge_flow": { "type": "string", "enum": ["off", "focus", "all"] },
                 "flow_speed": { "type": "number", "minimum": 1, "maximum": 40 },
                 "lod": { "type": "boolean" },
+                "show_diagnostics": { "type": "boolean" },
                 "drawer_width": { "type": "integer", "minimum": 20 }
             }
         },
@@ -211,6 +227,8 @@
                 "accent2": { "type": "string" },
                 "edge": { "type": "string" },
                 "edge_active": { "type": "string" },
+                "error": { "type": "string" },
+                "warn": { "type": "string" },
                 "edge_out": { "type": "string" },
                 "edge_in": { "type": "string" },
                 "group_colors": {

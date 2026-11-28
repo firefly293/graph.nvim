@@ -6,6 +6,7 @@ local diff_mod = require("graph.diff")
 local project_config = require("graph.project_config")
 local providers = require("graph.providers")
 local refs_mod = require("graph.refs")
+local diagnostics = require("graph.diagnostics")
 local scanner = require("graph.scanner")
 local theme_mod = require("graph.theme")
 local window_mod = require("graph.window")
@@ -14,11 +15,16 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
+--- Delay coalescing bursts of `DiagnosticChanged` into one engine update.
+local DIAGNOSTIC_DEBOUNCE_MS = 150
+
 ---@class GraphSession
 ---@field id integer Monotonic session counter.
 ---@field cfg GraphConfig Effective session configuration.
 ---@field provider GraphProvider|nil Active data provider (`nil` in demo mode).
 ---@field root string|nil Workspace root path.
+---@field anchor { buf: integer, cursor: integer[] } Buffer and cursor the
+---graph was opened from.
 ---@field win_handle GraphWindowHandle Terminal window handle.
 ---@field job_id integer|nil Neovim terminal job ID.
 ---@field keep_open boolean Whether node activation keeps the graph open.
@@ -32,6 +38,7 @@ local uv = vim.uv or vim.loop
 ---@field augroup integer|nil Autocmd group ID for live hooks.
 ---@field hover_augroup integer|nil Autocmd group ID scoping mousemoveevent.
 ---@field theme_augroup integer|nil Autocmd group ID for colorscheme sync.
+---@field diag_augroup integer|nil Autocmd group ID for diagnostics sync.
 ---@field prev_mousemoveevent boolean|nil Original `vim.o.mousemoveevent` value.
 ---@field scan_cache table Per-session mtime/file cache for incremental scans.
 ---@field scan_gen integer Generation token cancelling stale async scans.
@@ -158,6 +165,11 @@ local function cleanup_session(session)
     if session.theme_augroup then
         pcall(vim.api.nvim_del_augroup_by_id, session.theme_augroup)
         session.theme_augroup = nil
+    end
+
+    if session.diag_augroup then
+        pcall(vim.api.nvim_del_augroup_by_id, session.diag_augroup)
+        session.diag_augroup = nil
     end
 
     if session.prev_mousemoveevent ~= nil then
@@ -405,6 +417,26 @@ function M.send(cmd_tbl)
     return true
 end
 
+--- Sends current diagnostic counts for `session.last_graph` to the engine
+--- (when `live.diagnostics` is on and a command channel exists).
+---@param session GraphSession
+local function push_diagnostics(session)
+    if
+        session.stopped
+        or not session.paths.commands
+        or not session.last_graph
+        or session.cfg.live.diagnostics == false
+    then
+        return
+    end
+    local counts = diagnostics.counts(session.last_graph)
+    M.send({
+        cmd = "set_diagnostics",
+        -- An empty Lua table would encode as a JSON array.
+        counts = next(counts) and counts or vim.empty_dict(),
+    })
+end
+
 --- Re-scans the workspace using the active provider and pushes incremental
 --- diffs or `replace_graph`.
 ---@param opts? table Optional `{ fit, sync, dirty_paths, active_path }`.
@@ -462,6 +494,7 @@ function M.refresh(opts)
             })
         end
         session.last_graph = next_graph
+        push_diagnostics(session)
         return true
     end
 
@@ -473,6 +506,7 @@ function M.refresh(opts)
             root = session.root,
             active_path = active_path,
             config = session.cfg,
+            anchor = session.anchor,
         })
         return apply_scan(raw)
     end
@@ -483,6 +517,7 @@ function M.refresh(opts)
             root = session.root,
             active_path = active_path,
             config = session.cfg,
+            anchor = session.anchor,
         },
         session.scan_cache,
         {
@@ -597,6 +632,31 @@ local function attach_theme_autocmds(session)
     })
 end
 
+--- Re-sends diagnostic counts when diagnostics change, coalescing bursts
+--- (servers often publish many files at once) into one update.
+---@param session GraphSession
+local function attach_diagnostic_autocmds(session)
+    local group = vim.api.nvim_create_augroup(
+        "GraphNvimDiagnostics_" .. session.id,
+        { clear = true }
+    )
+    session.diag_augroup = group
+    local pending = false
+    vim.api.nvim_create_autocmd("DiagnosticChanged", {
+        group = group,
+        callback = function()
+            if pending or session.stopped then
+                return
+            end
+            pending = true
+            vim.defer_fn(function()
+                pending = false
+                push_diagnostics(session)
+            end, DIAGNOSTIC_DEBOUNCE_MS)
+        end,
+    })
+end
+
 --- Scopes `vim.o.mousemoveevent = true` to when `session.win_handle.win` has
 --- focus so Neovim emits `\x1b[?1003h` hover motion to the terminal PTY
 --- without disrupting multi-key mappings in normal editing windows.
@@ -645,6 +705,11 @@ function M.start(opts)
     local base_cfg = config_mod.get()
     local demo = opts.demo == true
     local active_path = vim.api.nvim_buf_get_name(0)
+    -- Where the graph was opened from (LSP call hierarchy roots here).
+    local anchor = {
+        buf = vim.api.nvim_get_current_buf(),
+        cursor = vim.api.nvim_win_get_cursor(0),
+    }
     local root = opts.root
     if not demo and not root then
         local prov_name = opts.provider or base_cfg.provider
@@ -723,6 +788,7 @@ function M.start(opts)
                 root = root,
                 active_path = active_path,
                 config = cfg,
+                anchor = anchor,
             })
         end
     end
@@ -776,6 +842,7 @@ function M.start(opts)
         cfg = cfg,
         provider = provider,
         root = root,
+        anchor = anchor,
         win_handle = win_handle,
         job_id = nil,
         keep_open = keep_open,
@@ -825,6 +892,10 @@ function M.start(opts)
     end
     if use_commands and cfg.live.sync_colorscheme then
         attach_theme_autocmds(session)
+    end
+    if use_commands and cfg.live.diagnostics ~= false then
+        attach_diagnostic_autocmds(session)
+        push_diagnostics(session)
     end
     if enable_hover then
         attach_hover_autocmds(session)

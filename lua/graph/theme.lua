@@ -87,6 +87,7 @@ function M.extract(win)
     local special = get_hl("Special")
     local constant = get_hl("Constant")
     local warn = get_hl("DiagnosticWarn")
+    local err = get_hl("DiagnosticError")
     local info = get_hl("DiagnosticInfo")
     local border = get_hl("FloatBorder")
     local separator = get_hl("WinSeparator")
@@ -100,6 +101,8 @@ function M.extract(win)
         accent = first(func.fg, info.fg, special.fg),
         accent2 = first(constant.fg, warn.fg, special.fg),
         border = first(border.fg, separator.fg, comment.fg),
+        error = err.fg,
+        warn = warn.fg,
         status_bg = status.bg,
         status_fg = status.fg,
     }

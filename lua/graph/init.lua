@@ -47,6 +47,31 @@ function M.sidebar(opts)
     return session.start(merged)
 end
 
+--- Opens an LSP call-hierarchy graph rooted at the symbol under the cursor.
+---@param opts? table `depth`, `direction`, plus any `open()` options.
+---@return GraphSession|nil
+function M.calls(opts)
+    opts = opts or {}
+    if not require("graph.providers.lsp").strategy(0) then
+        vim.notify(
+            "graph.nvim: :GraphCalls needs a language server with call "
+                .. "hierarchy or references attached to this buffer",
+            vim.log.levels.WARN
+        )
+        return nil
+    end
+    local lsp_cfg = {
+        depth = opts.depth,
+        direction = opts.direction,
+    }
+    local merged = vim.tbl_deep_extend("force", {
+        provider = "lsp",
+        config = { lsp = lsp_cfg },
+    }, opts)
+    merged.depth, merged.direction = nil, nil
+    return session.start(merged)
+end
+
 --- Opens the built-in multi-cluster demo graph in a floating window.
 ---@param opts? table
 ---@return GraphSession|nil
