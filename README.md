@@ -182,6 +182,8 @@ require("graph").setup({
             node_style = "disc", -- "disc" | "solid" (classic orbs) | "ring"
             label_position = "below", -- "below" | "right"
             label_decollide = true,
+            label_spacing = 1, -- blank rows around labels (0-4)
+            label_density = 0.08, -- max canvas fraction covered by labels
             arrow_position = "end", -- "end" | "middle" | "both"
             arrow_size = 1.0,
             edge_direction_colors = false, -- focused out/in edge colors

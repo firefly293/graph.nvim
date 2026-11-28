@@ -395,6 +395,12 @@ pub struct UiConfig {
     pub drawer_width: u16,
     /// Whether to skip overlapping screen-space node labels by priority.
     pub label_decollide: bool,
+    /// Blank rows kept above/below each label (and twice as many columns
+    /// beside it) when de-colliding (`0..=4`).
+    pub label_spacing: u16,
+    /// Maximum fraction of the canvas labels may cover, also enforced per
+    /// region so no area is buried in text (`>= 1.0` = unlimited).
+    pub label_density: f32,
     /// Where arrowheads are drawn along directed edges.
     pub arrow_position: ArrowPosition,
     /// Arrowhead size multiplier (`0.5..=3.0`).
@@ -451,6 +457,8 @@ impl Default for UiConfig {
             show_arrows: true,
             drawer_width: 34,
             label_decollide: true,
+            label_spacing: 1,
+            label_density: 0.08,
             arrow_position: ArrowPosition::End,
             arrow_size: 1.0,
             edge_direction_colors: false,

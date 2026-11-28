@@ -180,6 +180,8 @@
                 "label_position": { "type": "string", "enum": ["below", "right"] },
                 "label_mode": { "type": "string", "enum": ["auto", "all", "focus_only"] },
                 "label_decollide": { "type": "boolean" },
+                "label_spacing": { "type": "integer", "minimum": 0, "maximum": 4 },
+                "label_density": { "type": "number", "minimum": 0, "maximum": 1 },
                 "show_grid": { "type": "boolean" },
                 "show_arrows": { "type": "boolean" },
                 "arrow_position": {

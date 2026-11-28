@@ -188,6 +188,8 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `show_arrows` | `boolean` | `true` | Draw directional arrowheads on `directed` edges. |
 | `drawer_width` | `integer` | `34` | Column width of the collapsible right-side control drawer (`c`). |
 | `label_decollide` | `boolean` | `true` | Hide lower-priority screen-space overlapping labels when crowded. |
+| `label_spacing` | `integer` | `1` | Blank rows kept above/below each label, and twice as many columns beside it (`0..=4`), so labels never stack into blocks. Focus/active labels are exempt. |
+| `label_density` | `number` | `0.08` | Maximum fraction of the canvas labels may cover, enforced globally and per 24×8-cell region (up to 2× locally) so no area is buried in text; each region always admits one label. Scales down to 40% when zoomed out with `lod`. `>= 1.0` = unlimited. Focus/active labels are exempt; neighbor labels skip only the global cap. |
 | `arrow_position` | `string` | `"end"` | Arrowhead placement on directed edges: `"end"` (tip clear of the target node), `"middle"` (never occluded), or `"both"`. |
 | `arrow_size` | `number` | `1.0` | Arrowhead size multiplier (`0.5..=3.0`). Arrowheads cover at most ~25% of the visible edge, shrinking (and hiding) as edges get short when zoomed out. |
 | `edge_direction_colors` | `boolean` | `false` | Color the focused node's outgoing/incoming directed edges with `theme.edge_out` / `theme.edge_in`. |

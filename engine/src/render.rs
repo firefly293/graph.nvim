@@ -38,8 +38,17 @@ const MAX_GRID_POINTS: i64 = 1200;
 /// Maximum concentric rings drawn when filling a solid Braille node orb.
 const MAX_FILL_RINGS: usize = 8;
 
-/// Canvas cells per hub label allowed at minimum level of detail.
-const LOD_CELLS_PER_LABEL: f32 = 240.0;
+/// Label density multiplier at minimum level of detail.
+const LOD_MIN_LABEL_DENSITY: f32 = 0.4;
+
+/// Width in cells of the tiles used to spread labels evenly.
+const LABEL_TILE_COLS: i32 = 24;
+
+/// Height in cells of the tiles used to spread labels evenly.
+const LABEL_TILE_ROWS: i32 = 8;
+
+/// How far above the average density a single tile may go.
+const LABEL_TILE_SLACK: f32 = 2.0;
 
 /// Maximum fade of resting edges toward `bg` at minimum level of detail.
 const LOD_EDGE_FADE: f32 = 0.5;
@@ -1035,6 +1044,100 @@ impl Shape for Disc {
     }
 }
 
+/// Canvas size and crowding limits for [`place_labels`].
+#[derive(Clone, Copy)]
+struct LabelLimits {
+    /// Canvas width in cells.
+    width: u16,
+    /// Canvas height in cells.
+    height: u16,
+    /// Blank rows kept above/below each label (twice as many columns).
+    spacing: u16,
+    /// Maximum fraction of canvas cells covered by labels (`>= 1` = no cap).
+    density: f32,
+}
+
+/// Selects which labels to draw from `slots` (sorted best-first, each with
+/// its tier): no overlap, a `spacing` halo between labels, a global coverage
+/// budget, and a per-tile budget so no region is buried in text. Focus and
+/// active labels (tier >= 3) ignore halo and budgets; neighbor labels
+/// (tier 2) ignore only the global budget. Every tile admits at least one
+/// label so sparse regions stay named.
+fn place_labels(slots: &[(LabelBox, u8)], limits: LabelLimits) -> Vec<bool> {
+    let w = i32::from(limits.width);
+    let h = i32::from(limits.height);
+    let tiles_x = (w + LABEL_TILE_COLS - 1) / LABEL_TILE_COLS;
+    let tiles_y = (h + LABEL_TILE_ROWS - 1) / LABEL_TILE_ROWS;
+    let unlimited = limits.density >= 1.0;
+    let density = limits.density.max(0.0);
+    let global_budget = density * (w * h) as f32;
+    let tile_budget =
+        LABEL_TILE_SLACK * density * (LABEL_TILE_COLS * LABEL_TILE_ROWS) as f32;
+    let pad_rows = i32::from(limits.spacing);
+    let pad_cols = pad_rows * 2;
+
+    let mut occupied = vec![false; (w * h).max(0) as usize];
+    let mut tile_cover = vec![0i32; (tiles_x * tiles_y).max(0) as usize];
+    let mut covered = 0i32;
+    let any_occupied = |occ: &[bool], rows: (i32, i32), cols: (i32, i32)| {
+        (rows.0.max(0)..=rows.1.min(h - 1)).any(|r| {
+            let lo = (r * w + cols.0.max(0)) as usize;
+            let hi = (r * w + cols.1.min(w)) as usize;
+            lo < hi && occ[lo..hi].iter().any(|&o| o)
+        })
+    };
+
+    slots
+        .iter()
+        .map(|&(b, tier)| {
+            let (c0, c1) = (b.col_start.max(0), b.col_end.min(w));
+            if c0 >= c1 || b.row < 0 || b.row >= h {
+                return false;
+            }
+            let important = tier >= 3;
+            let halo = if important {
+                (0, 0)
+            } else {
+                (pad_rows, pad_cols)
+            };
+            if any_occupied(
+                &occupied,
+                (b.row - halo.0, b.row + halo.0),
+                (c0 - halo.1, c1 + halo.1),
+            ) {
+                return false;
+            }
+            let span = c1 - c0;
+            let ty = b.row / LABEL_TILE_ROWS;
+            let tiles = (c0 / LABEL_TILE_COLS)..=((c1 - 1) / LABEL_TILE_COLS);
+            let part = |tx: i32| {
+                let lo = c0.max(tx * LABEL_TILE_COLS);
+                let hi = c1.min((tx + 1) * LABEL_TILE_COLS);
+                hi - lo
+            };
+            if !important && !unlimited {
+                if tier < 2 && (covered + span) as f32 > global_budget {
+                    return false;
+                }
+                let crowded = tiles.clone().any(|tx| {
+                    let cur = tile_cover[(ty * tiles_x + tx) as usize];
+                    cur > 0 && (cur + part(tx)) as f32 > tile_budget
+                });
+                if crowded {
+                    return false;
+                }
+            }
+            let row = (b.row * w) as usize;
+            occupied[row + c0 as usize..row + c1 as usize].fill(true);
+            for tx in tiles {
+                tile_cover[(ty * tiles_x + tx) as usize] += part(tx);
+            }
+            covered += span;
+            true
+        })
+        .collect()
+}
+
 /// Ordering key ranking which node labels win screen-space when crowded.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct LabelPriority {
@@ -1199,43 +1302,23 @@ fn draw_labels_layer(
 
     if app.ui.label_decollide {
         candidates.sort_by_key(|a| Reverse(a.prio));
-        // Per-row cell occupancy: checking a label costs its width, not the
-        // number of labels already placed.
-        let width = i32::from(canvas_area.width);
-        // Zoomed out, cap hub/plain labels (best first) so names don't bury
-        // the graph; focus, active, and neighbor labels are never capped.
-        let detail = app.zoom_detail();
-        let cells =
-            f32::from(canvas_area.width) * f32::from(canvas_area.height);
-        let minor_cap = if detail >= 1.0 {
-            usize::MAX
-        } else {
-            ((cells / LOD_CELLS_PER_LABEL) * (1.0 + 4.0 * detail)).max(3.0)
-                as usize
+        let limits = LabelLimits {
+            width: canvas_area.width,
+            height: canvas_area.height,
+            spacing: app.ui.label_spacing.min(4),
+            // Zoomed out (LOD), allow proportionally fewer labels.
+            density: app.ui.label_density
+                * (LOD_MIN_LABEL_DENSITY
+                    + (1.0 - LOD_MIN_LABEL_DENSITY) * app.zoom_detail()),
         };
-        let mut minor_placed = 0usize;
-        let mut occupied = vec![
-            false;
-            usize::from(canvas_area.width)
-                * usize::from(canvas_area.height)
-        ];
-        let mut accepted = Vec::with_capacity(candidates.len());
-        for cand in candidates {
-            let b = cand.screen;
-            let cols = b.col_start.max(0)..b.col_end.min(width);
-            let row_start = (b.row * width) as usize;
-            let span =
-                row_start + cols.start as usize..row_start + cols.end as usize;
-            let minor = cand.prio.tier <= 1;
-            if minor && minor_placed >= minor_cap {
-                continue;
-            }
-            if !occupied[span.clone()].iter().any(|&o| o) {
-                occupied[span].fill(true);
-                minor_placed += usize::from(minor);
-                accepted.push(cand);
-            }
-        }
+        let slots: Vec<(LabelBox, u8)> =
+            candidates.iter().map(|c| (c.screen, c.prio.tier)).collect();
+        let keep = place_labels(&slots, limits);
+        let accepted: Vec<_> = candidates
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(cand, keep)| keep.then_some(cand))
+            .collect();
         // Draw lowest-to-highest so top-priority labels sit cleanly on top.
         for cand in accepted.into_iter().rev() {
             ctx.print(
@@ -1914,6 +1997,84 @@ mod tests {
         let tapered =
             braille_colors(&render_to_buffer(&mut app, 100, 20)).len();
         assert!(tapered >= flat + 3, "taper should grade edge colors");
+    }
+
+    /// Builds a label slot at `row` spanning `cols` with `tier`.
+    fn slot(row: i32, col_start: i32, cols: i32, tier: u8) -> (LabelBox, u8) {
+        let b = LabelBox {
+            row,
+            col_start,
+            col_end: col_start + cols,
+        };
+        (b, tier)
+    }
+
+    /// Canvas limits for label placement tests.
+    fn limits(spacing: u16, density: f32) -> LabelLimits {
+        LabelLimits {
+            width: 96,
+            height: 32,
+            spacing,
+            density,
+        }
+    }
+
+    /// Verifies the spacing halo stops labels stacking on adjacent rows or
+    /// abutting columns, while focus/active labels ignore it.
+    #[test]
+    fn place_labels_keeps_spacing_halo() {
+        let stacked = [slot(5, 10, 8, 1), slot(6, 10, 8, 1), slot(5, 19, 8, 1)];
+        assert_eq!(
+            place_labels(&stacked, limits(1, 1.0)),
+            vec![true, false, false]
+        );
+        assert_eq!(
+            place_labels(&stacked, limits(0, 1.0)),
+            vec![true, true, true]
+        );
+        // Two rows apart clears a 1-row halo; focus may sit right next to it.
+        let spaced = [slot(5, 10, 8, 1), slot(7, 10, 8, 1), slot(6, 2, 8, 4)];
+        assert_eq!(
+            place_labels(&spaced, limits(1, 1.0)),
+            vec![true, true, true]
+        );
+        // Overlap is never allowed, even for focus.
+        assert_eq!(
+            place_labels(
+                &[slot(5, 10, 8, 4), slot(5, 12, 8, 4)],
+                limits(0, 1.0)
+            ),
+            vec![true, false]
+        );
+    }
+
+    /// Verifies the per-tile budget spreads labels across regions and the
+    /// global budget caps hub labels but not focus/neighbor labels.
+    #[test]
+    fn place_labels_enforces_regional_and_global_density() {
+        // One 24x8 tile at 0.05 density allows ~19 cells: the first label
+        // always fits, a second crowds the tile, other tiles stay open.
+        let crowded = [
+            slot(0, 0, 10, 1),
+            slot(4, 0, 10, 1),
+            slot(0, 30, 10, 1),
+            slot(10, 0, 10, 1),
+        ];
+        assert_eq!(
+            place_labels(&crowded, limits(1, 0.05)),
+            vec![true, false, true, true]
+        );
+
+        // Global budget 0.01 * 96 * 32 = ~30 cells: three 10-cell hubs fit,
+        // the fourth doesn't, but focus and neighbor labels still do.
+        let many: Vec<_> = (0..4)
+            .map(|i| slot(i * 8, 0, 10, 1))
+            .chain([slot(0, 40, 10, 4), slot(8, 40, 10, 2)])
+            .collect();
+        assert_eq!(
+            place_labels(&many, limits(1, 0.01)),
+            vec![true, true, true, false, true, true]
+        );
     }
 
     #[test]
