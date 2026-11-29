@@ -127,8 +127,8 @@ Control Drawer (`c`) ~
 - `Enter` / `Space`          Toggle option, switch provider, or add rule
 - `e` / `#`                  Edit filter/group query or swatch hex color
 - `Tab` / `Up` `Down`        While editing a query: fill / pick the
-                             suggested field or value (live match count
-                             shown; toggle: Display -> Query hints,
+                             suggested field or value (click to fill; live
+                             match count shown; toggle: Display -> Query hints,
                              `engine.ui.query_hints`)
 - `d` / `x`                  Delete selected group rule
 - `J` / `K`                  Reorder selected group rule priority

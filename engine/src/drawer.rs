@@ -408,6 +408,12 @@ pub fn handle_mouse(app: &mut App, event: MouseEvent) -> bool {
 
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            if app.drawer.editing.is_some()
+                && click_edit(app, inner, event.column, event.row)
+            {
+                return true;
+            }
+            let hints = hint_rows(app, inner);
             app.drawer.editing = None;
             // Tab bar sits on `inner.y`.
             if event.row == inner.y {
@@ -436,7 +442,7 @@ pub fn handle_mouse(app: &mut App, event: MouseEvent) -> bool {
             }
 
             let list_start = inner.y.saturating_add(2);
-            let list_rows = inner.height.saturating_sub(4);
+            let list_rows = inner.height.saturating_sub(4 + hints);
             if event.row >= list_start
                 && event.row < list_start.saturating_add(list_rows)
             {
@@ -850,10 +856,7 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
 
     // Query edits with hints reserve two rows above the prompt for
     // candidates and the match count.
-    let hint_rows = match &app.drawer.editing {
-        Some(edit) if edit.completion.is_some() && inner.height >= 8 => 2,
-        _ => 0,
-    };
+    let hint_rows = hint_rows(app, inner);
 
     // Rows 2..height-2: Interactive tab items.
     let list_rows = inner.height.saturating_sub(4 + hint_rows);
@@ -913,17 +916,12 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
                 .bg(bg)
                 .add_modifier(Modifier::BOLD);
             let dim = Style::new().fg(app.theme.dim).bg(bg);
-            let mut spans = Vec::new();
-            if hint_rows > 0 {
-                spans.push(Span::styled("Tab", key));
-                spans.push(Span::styled(" fill ", dim));
-                spans.push(Span::styled("↑↓", key));
-                spans.push(Span::styled(" pick ", dim));
-            }
-            spans.push(Span::styled("⏎", key));
-            spans.push(Span::styled(" ok ", dim));
-            spans.push(Span::styled("Esc", key));
-            spans.push(Span::styled(" back", dim));
+            let spans: Vec<Span> = edit_footer(hint_rows > 0)
+                .into_iter()
+                .map(|(text, is_key, _)| {
+                    Span::styled(text, if is_key { key } else { dim })
+                })
+                .collect();
             Line::from(spans).render(footer, buf);
             return;
         }
@@ -968,6 +966,114 @@ fn tail_fit(text: &str, width: usize) -> String {
     std::iter::once('…').chain(out.into_iter().rev()).collect()
 }
 
+/// Returns how many rows (0 or 2) the active edit reserves for hints.
+fn hint_rows(app: &App, inner: Rect) -> u16 {
+    match &app.drawer.editing {
+        Some(edit) if edit.completion.is_some() && inner.height >= 8 => 2,
+        _ => 0,
+    }
+}
+
+/// Action bound to a clickable part of the editing footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterAction {
+    /// Plain hint text.
+    None,
+    /// Apply the edit (`⏎ ok`).
+    Commit,
+    /// Discard the edit (`Esc back`).
+    Cancel,
+}
+
+/// Footer segments shown while editing: `(text, is_key, action)`.
+fn edit_footer(hints: bool) -> Vec<(&'static str, bool, FooterAction)> {
+    let mut out = Vec::new();
+    if hints {
+        out.push(("Tab", true, FooterAction::None));
+        out.push((" fill ", false, FooterAction::None));
+        out.push(("↑↓", true, FooterAction::None));
+        out.push((" pick ", false, FooterAction::None));
+    }
+    out.push(("⏎", true, FooterAction::Commit));
+    out.push((" ok ", false, FooterAction::Commit));
+    out.push(("Esc", true, FooterAction::Cancel));
+    out.push((" back", false, FooterAction::Cancel));
+    out
+}
+
+/// Lays out the candidate row within `width` columns, scrolled so the
+/// highlighted entry stays visible. Returns `(start, end, index)` column
+/// ranges; a scrolled row starts at column 1, after a `‹` marker.
+fn candidate_slots(
+    completion: &Completion,
+    width: usize,
+) -> Vec<(usize, usize, usize)> {
+    let widths: Vec<usize> =
+        completion.candidates.iter().map(|c| c.width()).collect();
+    let sel = completion.selected.min(widths.len().saturating_sub(1));
+    let mut first = 0;
+    let span = |first: usize| -> usize {
+        usize::from(first > 0)
+            + widths[first..=sel].iter().sum::<usize>()
+            + (sel - first)
+    };
+    while first < sel && span(first) > width {
+        first += 1;
+    }
+    let mut x = usize::from(first > 0);
+    let mut out = Vec::new();
+    for (i, &w) in widths.iter().enumerate().skip(first) {
+        if x >= width {
+            break;
+        }
+        out.push((x, x + w, i));
+        x += w + 1;
+    }
+    out
+}
+
+/// Handles a left click on the hint rows, prompt, or footer of an active
+/// edit. Returns `false` for clicks elsewhere, which end the edit.
+fn click_edit(app: &mut App, inner: Rect, column: u16, row: u16) -> bool {
+    let rows = hint_rows(app, inner);
+    let rel_x = usize::from(column.saturating_sub(inner.x));
+    let bottom = inner.bottom();
+    if row == bottom.saturating_sub(1) {
+        let mut x = 0;
+        let mut action = FooterAction::None;
+        for (text, _, act) in edit_footer(rows > 0) {
+            let w = text.width();
+            if rel_x >= x && rel_x < x + w {
+                action = act;
+                break;
+            }
+            x += w;
+        }
+        match action {
+            FooterAction::Commit => commit_edit(app),
+            FooterAction::Cancel => app.drawer.editing = None,
+            FooterAction::None => {}
+        }
+        return true;
+    }
+    if rows > 0 && row == bottom.saturating_sub(4) {
+        let width = usize::from(inner.width);
+        if let Some(edit) = app.drawer.editing.as_mut()
+            && let Some(completion) = edit.completion.as_mut()
+            && let Some(&(_, _, idx)) = candidate_slots(completion, width)
+                .iter()
+                .find(|&&(start, end, _)| rel_x >= start && rel_x <= end)
+        {
+            completion.selected = idx;
+            completion.accept(&mut edit.buffer);
+            refresh_hints(app);
+        }
+        return true;
+    }
+    // Info and prompt rows keep the edit open.
+    row >= bottom.saturating_sub(2 + rows) && row < bottom
+}
+
 /// Draws autocomplete candidates and the live match count on the two rows
 /// above the edit prompt.
 fn render_hints(app: &App, edit: &DrawerEdit, inner: Rect, buf: &mut Buffer) {
@@ -980,23 +1086,14 @@ fn render_hints(app: &App, edit: &DrawerEdit, inner: Rect, buf: &mut Buffer) {
     let cand_y = inner.bottom() - 4;
     let info_y = inner.bottom() - 3;
 
-    // Scroll the candidate row so the highlighted entry stays visible.
-    let widths: Vec<usize> = completion
-        .candidates
-        .iter()
-        .map(|c| c.width() + 1)
-        .collect();
-    let sel = completion.selected.min(widths.len().saturating_sub(1));
-    let mut first = 0;
-    while first < sel && widths[first..=sel].iter().sum::<usize>() > width {
-        first += 1;
-    }
+    let slots = candidate_slots(completion, width);
     let mut spans = Vec::new();
-    if first > 0 {
+    if slots.first().is_some_and(|&(x, _, _)| x > 0) {
         spans.push(Span::styled("‹", dim));
     }
-    for (i, cand) in completion.candidates.iter().enumerate().skip(first) {
-        let style = if i == sel {
+    for &(_, _, i) in &slots {
+        let cand = &completion.candidates[i];
+        let style = if i == completion.selected {
             Style::new()
                 .fg(app.theme.badge_fg)
                 .bg(app.theme.accent)
@@ -1408,6 +1505,52 @@ mod tests {
         press(&mut app, KeyCode::Char('e'));
         let edit = app.drawer.editing.as_ref().expect("editing");
         assert!(edit.completion.is_none() && edit.matches.is_none());
+    }
+
+    /// Verifies clicking a candidate fills it in without ending the edit,
+    /// and the editing footer commits instead of saving config.
+    #[test]
+    fn drawer_query_editor_mouse_clicks() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        let backend = TestBackend::new(90, 26);
+        let mut term = Terminal::new(backend).expect("term");
+        let mut draw = |app: &mut App| {
+            term.draw(|f| render_app(app, f.area(), f.buffer_mut()))
+                .expect("draw");
+        };
+        draw(&mut app);
+        press(&mut app, KeyCode::Char('e'));
+        draw(&mut app);
+        let inner = inner_rect(app.drawer.area);
+        let click = |app: &mut App, column: u16, row: u16| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+        };
+
+        // Second candidate on an empty buffer is `file:` (after `path:`).
+        assert!(click(&mut app, inner.x + 7, inner.bottom() - 4));
+        let edit = app.drawer.editing.as_ref().expect("still editing");
+        assert_eq!(edit.buffer, "file:");
+
+        // Clicking the prompt keeps the edit open.
+        assert!(click(&mut app, inner.x + 2, inner.bottom() - 2));
+        assert!(app.drawer.editing.is_some());
+
+        // `⏎ ok` sits after "Tab fill ↑↓ pick " (17 columns).
+        app.drawer.editing.as_mut().expect("editing").buffer =
+            "kind:doc".into();
+        assert!(click(&mut app, inner.x + 18, inner.bottom() - 1));
+        assert!(app.drawer.editing.is_none());
+        assert_eq!(app.filters.query, "kind:doc");
+        assert!(app.drawer.status_toast.is_none());
     }
 
     /// Verifies an invalid regex in the filter query is flagged in the

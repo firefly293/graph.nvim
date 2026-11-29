@@ -35,7 +35,7 @@ plugin.
   color groups, display toggles, physics sliders, and provider options inside the
   UI, then save to `.graph.nvim.json` (`S`) or global config (`W`) with named
   presets (`:GraphPreset`). Query editing autocompletes fields and graph values
-  (`Tab` fills, `↑`/`↓` pick) and shows a live match count.
+  (`Tab` or click fills, `↑`/`↓` pick) and shows a live match count.
 - **Non-blocking async scans & incremental live updates:** Persistent mode
   (`:GraphSidebar`) launches immediately via async mtime-cached workspace scans,
   syncs active focus on `BufEnter`, streams minimal node/edge diffs on
