@@ -1,0 +1,123 @@
+name: Profile
+
+# CPU profiles of engine benchmarks (CI only). Runs on pushes to perf/**
+# branches and on demand, recording the selected criterion benchmarks with
+# `perf` and writing flat (self) and inclusive hot-spot tables to the job
+# summary. Results never fail the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      benches:
+        description: "Space-separated criterion benchmark IDs to profile"
+        required: false
+        default: "render_frame/fit/50000 render_frame/zoomed/50000"
+        type: string
+  push:
+    branches:
+      - "perf/**"
+    paths:
+      - "engine/src/**"
+      - "engine/benches/**"
+      - "engine/Cargo.toml"
+      - "engine/Cargo.lock"
+      - ".github/workflows/profile.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    name: Engine profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BENCHES: >-
+        ${{ inputs.benches
+        || 'render_frame/fit/50000 render_frame/zoomed/50000' }}
+      CARGO_PROFILE_BENCH_DEBUG: "line-tables-only"
+      RUSTFLAGS: "-C force-frame-pointers=yes"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "engine -> target"
+          key: profile
+
+      - name: Install perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common \
+            "linux-tools-$(uname -r)" || \
+            sudo apt-get install -y -qq linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+          perf --version
+
+      - name: Build benchmark binary
+        working-directory: engine
+        run: |
+          bin=$(cargo bench --bench engine --no-run --locked \
+            --message-format=json 2>/dev/null \
+            | jq -r 'select(.executable != null and
+                (.target.kind | index("bench"))) | .executable' | tail -1)
+          echo "BENCH_BIN=$bin" >> "$GITHUB_ENV"
+          echo "bench binary: $bin"
+
+      - name: Record and report
+        working-directory: engine
+        continue-on-error: true
+        run: |
+          {
+            echo "## Engine profile"
+            echo
+            echo "Commit \`${GITHUB_SHA::7}\`, 10 s per benchmark."
+          } >> "$GITHUB_STEP_SUMMARY"
+          for bench in $BENCHES; do
+            data="perf-${bench//\//_}.data"
+            perf record -q -F 1999 --call-graph fp -o "$data" \
+              "$BENCH_BIN" --bench --profile-time 10 "^${bench}\$" \
+              > /dev/null
+            flat=$(perf report -i "$data" --stdio --no-children \
+              --sort symbol --percent-limit 0.7 2>/dev/null \
+              | grep -E '^ +[0-9]' | head -40)
+            incl=$(perf report -i "$data" --stdio --children \
+              --sort symbol --percent-limit 3 -g none 2>/dev/null \
+              | grep -E '^ +[0-9]' | head -40)
+            {
+              echo
+              echo "### \`$bench\`"
+              echo
+              echo "<details open><summary>Self time</summary>"
+              echo
+              echo '```'
+              echo "$flat"
+              echo '```'
+              echo "</details>"
+              echo
+              echo "<details><summary>Inclusive time</summary>"
+              echo
+              echo '```'
+              echo "$incl"
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "== $bench (self) =="
+            echo "$flat"
+          done
+
+      - name: Upload perf data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-data
+          path: engine/perf-*.data
+          if-no-files-found: ignore
+          retention-days: 7
