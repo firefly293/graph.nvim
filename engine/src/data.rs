@@ -421,6 +421,9 @@ pub struct UiConfig {
     pub flow_speed: f32,
     /// Show host diagnostics as error/warning rings and footer counts.
     pub show_diagnostics: bool,
+    /// Show autocomplete suggestions and live match counts while editing
+    /// drawer queries.
+    pub query_hints: bool,
     /// Zoom level of detail: when zoomed out, shrink `disc` nodes toward dots
     /// and fade resting edges so dense graphs stay legible.
     pub lod: bool,
@@ -475,6 +478,7 @@ impl Default for UiConfig {
             flow_speed: 8.0,
             lod: true,
             show_diagnostics: true,
+            query_hints: true,
         }
     }
 }

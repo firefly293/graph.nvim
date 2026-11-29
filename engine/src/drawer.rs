@@ -9,9 +9,10 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::App;
+use crate::complete::{Completion, complete};
 use crate::data::{
     ArrowPosition, EdgeFlow, EngineEvent, GroupRule, LabelPosition, NodeStyle,
     ProviderOptionKind,
@@ -96,6 +97,12 @@ pub struct DrawerEdit {
     pub target: DrawerEditTarget,
     /// Current editable string buffer.
     pub buffer: String,
+    /// Autocomplete suggestions for the token being typed (query targets
+    /// with `ui.query_hints` only).
+    pub completion: Option<Completion>,
+    /// Nodes matching the buffer as a query, or `None` when the buffer is
+    /// not a query, hints are off, or the query is invalid.
+    pub matches: Option<usize>,
 }
 
 /// State for the collapsible right-side control drawer.
@@ -120,7 +127,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 19,
+        DrawerTab::Display => 20,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -256,6 +263,43 @@ fn handle_edit_key(app: &mut App, key: KeyEvent) -> bool {
             if let Some(edit) = &mut app.drawer.editing {
                 edit.buffer.pop();
             }
+            refresh_hints(app);
+            true
+        }
+        KeyCode::Tab => {
+            if let Some(edit) = &mut app.drawer.editing
+                && let Some(completion) = &edit.completion
+            {
+                completion.accept(&mut edit.buffer);
+            }
+            refresh_hints(app);
+            true
+        }
+        KeyCode::Down | KeyCode::Up | KeyCode::BackTab => {
+            let delta = if key.code == KeyCode::Down { 1 } else { -1 };
+            if let Some(completion) = app
+                .drawer
+                .editing
+                .as_mut()
+                .and_then(|edit| edit.completion.as_mut())
+            {
+                completion.step(delta);
+            }
+            true
+        }
+        KeyCode::Char(ch)
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(ch, 'n' | 'p') =>
+        {
+            let delta = if ch == 'n' { 1 } else { -1 };
+            if let Some(completion) = app
+                .drawer
+                .editing
+                .as_mut()
+                .and_then(|edit| edit.completion.as_mut())
+            {
+                completion.step(delta);
+            }
             true
         }
         KeyCode::Char(ch)
@@ -266,10 +310,43 @@ fn handle_edit_key(app: &mut App, key: KeyEvent) -> bool {
             if let Some(edit) = &mut app.drawer.editing {
                 edit.buffer.push(ch);
             }
+            refresh_hints(app);
             true
         }
         _ => true,
     }
+}
+
+/// Starts an inline edit of `target` seeded with `buffer`.
+fn start_edit(app: &mut App, target: DrawerEditTarget, buffer: String) {
+    app.drawer.editing = Some(DrawerEdit {
+        target,
+        buffer,
+        completion: None,
+        matches: None,
+    });
+    refresh_hints(app);
+}
+
+/// Recomputes autocomplete candidates and the live match count for the
+/// active query edit.
+fn refresh_hints(app: &mut App) {
+    let enabled = app.ui.query_hints;
+    let graph = &app.graph;
+    let Some(edit) = app.drawer.editing.as_mut() else {
+        return;
+    };
+    if !enabled || matches!(edit.target, DrawerEditTarget::GroupColor(_)) {
+        edit.completion = None;
+        edit.matches = None;
+        return;
+    }
+    edit.completion = Some(complete(graph, &edit.buffer));
+    let query = Query::parse(&edit.buffer);
+    edit.matches = query
+        .error()
+        .is_none()
+        .then(|| graph.nodes.iter().filter(|n| query.matches(n)).count());
 }
 
 /// Applies the active [`DrawerEdit`] buffer back onto `app` state.
@@ -432,10 +509,11 @@ fn activate_row(app: &mut App) {
                     enabled: true,
                 });
                 app.drawer.selected = new_idx + 1;
-                app.drawer.editing = Some(DrawerEdit {
-                    target: DrawerEditTarget::GroupQuery(new_idx),
-                    buffer: String::new(),
-                });
+                start_edit(
+                    app,
+                    DrawerEditTarget::GroupQuery(new_idx),
+                    String::new(),
+                );
             } else if let Some(rule) = app.groups.get_mut(row - 1) {
                 rule.enabled = !rule.enabled;
             }
@@ -495,10 +573,8 @@ fn begin_edit_row(app: &mut App, edit_color: bool) {
     let row = app.drawer.selected;
     match app.drawer.tab {
         DrawerTab::Filters if row == 0 => {
-            app.drawer.editing = Some(DrawerEdit {
-                target: DrawerEditTarget::FilterQuery,
-                buffer: app.filters.query.clone(),
-            });
+            let buffer = app.filters.query.clone();
+            start_edit(app, DrawerEditTarget::FilterQuery, buffer);
         }
         DrawerTab::Groups if row > 0 => {
             let idx = row - 1;
@@ -508,7 +584,7 @@ fn begin_edit_row(app: &mut App, edit_color: bool) {
                 } else {
                     (DrawerEditTarget::GroupQuery(idx), rule.query.clone())
                 };
-                app.drawer.editing = Some(DrawerEdit { target, buffer });
+                start_edit(app, target, buffer);
             }
         }
         _ => {}
@@ -640,6 +716,7 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
                 (app.ui.drag_smoothing + 0.05 * d).clamp(0.0, 0.95);
         }
         18 => app.ui.show_diagnostics = !app.ui.show_diagnostics,
+        19 => app.ui.query_hints = !app.ui.query_hints,
         _ => {}
     }
 }
@@ -771,8 +848,15 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
         );
     }
 
+    // Query edits with hints reserve two rows above the prompt for
+    // candidates and the match count.
+    let hint_rows = match &app.drawer.editing {
+        Some(edit) if edit.completion.is_some() && inner.height >= 8 => 2,
+        _ => 0,
+    };
+
     // Rows 2..height-2: Interactive tab items.
-    let list_rows = inner.height.saturating_sub(4);
+    let list_rows = inner.height.saturating_sub(4 + hint_rows);
     let rows = build_tab_rows(app);
     let offset = scroll_offset(app, usize::from(list_rows));
     for vis_idx in 0..usize::from(list_rows) {
@@ -794,7 +878,10 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
     if inner.height >= 4 {
         let toast_y = inner.bottom() - 2;
         if let Some(edit) = &app.drawer.editing {
-            let prompt = format!("> {}_", edit.buffer);
+            let prompt = tail_fit(
+                &format!("> {}_", edit.buffer),
+                usize::from(inner.width),
+            );
             buf.set_stringn(
                 inner.x,
                 toast_y,
@@ -805,6 +892,9 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             );
+            if hint_rows > 0 {
+                render_hints(app, edit, inner, buf);
+            }
         } else if let Some(toast) = &app.drawer.status_toast {
             buf.set_stringn(
                 inner.x,
@@ -816,6 +906,27 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
         }
 
         let footer_y = inner.bottom() - 1;
+        let footer = Rect::new(inner.x, footer_y, inner.width, 1);
+        if app.drawer.editing.is_some() {
+            let key = Style::new()
+                .fg(app.theme.accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD);
+            let dim = Style::new().fg(app.theme.dim).bg(bg);
+            let mut spans = Vec::new();
+            if hint_rows > 0 {
+                spans.push(Span::styled("Tab", key));
+                spans.push(Span::styled(" fill ", dim));
+                spans.push(Span::styled("↑↓", key));
+                spans.push(Span::styled(" pick ", dim));
+            }
+            spans.push(Span::styled("⏎", key));
+            spans.push(Span::styled(" ok ", dim));
+            spans.push(Span::styled("Esc", key));
+            spans.push(Span::styled(" back", dim));
+            Line::from(spans).render(footer, buf);
+            return;
+        }
         let save_line = Line::from(vec![
             Span::styled(
                 "[S]",
@@ -834,8 +945,91 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
             ),
             Span::styled(" Global", Style::new().fg(app.theme.dim).bg(bg)),
         ]);
-        save_line.render(Rect::new(inner.x, footer_y, inner.width, 1), buf);
+        save_line.render(footer, buf);
     }
+}
+
+/// Returns the last `width` columns of `text`, prefixed with `…` when
+/// truncated, so the end of a long edit buffer stays visible.
+fn tail_fit(text: &str, width: usize) -> String {
+    if text.width() <= width || width == 0 {
+        return text.to_string();
+    }
+    let mut out = Vec::new();
+    let mut used = 1;
+    for ch in text.chars().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    std::iter::once('…').chain(out.into_iter().rev()).collect()
+}
+
+/// Draws autocomplete candidates and the live match count on the two rows
+/// above the edit prompt.
+fn render_hints(app: &App, edit: &DrawerEdit, inner: Rect, buf: &mut Buffer) {
+    let Some(completion) = &edit.completion else {
+        return;
+    };
+    let bg = app.theme.status_bg;
+    let dim = Style::new().fg(app.theme.dim).bg(bg);
+    let width = usize::from(inner.width);
+    let cand_y = inner.bottom() - 4;
+    let info_y = inner.bottom() - 3;
+
+    // Scroll the candidate row so the highlighted entry stays visible.
+    let widths: Vec<usize> = completion
+        .candidates
+        .iter()
+        .map(|c| c.width() + 1)
+        .collect();
+    let sel = completion.selected.min(widths.len().saturating_sub(1));
+    let mut first = 0;
+    while first < sel && widths[first..=sel].iter().sum::<usize>() > width {
+        first += 1;
+    }
+    let mut spans = Vec::new();
+    if first > 0 {
+        spans.push(Span::styled("‹", dim));
+    }
+    for (i, cand) in completion.candidates.iter().enumerate().skip(first) {
+        let style = if i == sel {
+            Style::new()
+                .fg(app.theme.badge_fg)
+                .bg(app.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(app.theme.fg).bg(bg)
+        };
+        spans.push(Span::styled(cand.clone(), style));
+        spans.push(Span::styled(" ", dim));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(completion.syntax, dim));
+    }
+    Line::from(spans).render(Rect::new(inner.x, cand_y, inner.width, 1), buf);
+
+    let total = app.graph.nodes.len();
+    let count = match edit.matches {
+        Some(n) => Span::styled(
+            format!("{n}/{total} match"),
+            Style::new().fg(app.theme.accent).bg(bg),
+        ),
+        None => Span::styled(
+            "⚠ invalid regex",
+            Style::new().fg(app.theme.error).bg(bg),
+        ),
+    };
+    let syntax = format!(" · {}", completion.syntax);
+    let fits = count.width() + syntax.width() <= width;
+    let mut info = vec![count];
+    if fits && !completion.candidates.is_empty() {
+        info.push(Span::styled(syntax, dim));
+    }
+    Line::from(info).render(Rect::new(inner.x, info_y, inner.width, 1), buf);
 }
 
 /// Renders the tab bar across `area`.
@@ -1039,6 +1233,10 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 check(app.ui.show_diagnostics),
                 Span::styled("Diagnostics", fg),
             ]));
+            out.push(Line::from(vec![
+                check(app.ui.query_hints),
+                Span::styled("Query hints", fg),
+            ]));
         }
         DrawerTab::Forces => {
             let p = app.sim.config();
@@ -1165,6 +1363,51 @@ mod tests {
         app.drawer.selected = 4;
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.visible_count(), 2);
+    }
+
+    /// Verifies the query editor completes fields and graph values, shows
+    /// a live match count, and respects `ui.query_hints`.
+    #[test]
+    fn drawer_query_editor_autocompletes() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        press(&mut app, KeyCode::Char('e'));
+        for ch in "ki".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Tab);
+        let edit = app.drawer.editing.as_ref().expect("editing");
+        assert_eq!(edit.buffer, "kind:");
+        let cands = &edit.completion.as_ref().expect("hints").candidates;
+        assert_eq!(cands.len(), 3);
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Tab);
+        let edit = app.drawer.editing.as_ref().expect("editing");
+        assert_eq!(edit.buffer, "kind:doc ");
+        assert_eq!(edit.matches, Some(1));
+
+        let backend = TestBackend::new(90, 26);
+        let mut term = Terminal::new(backend).expect("term");
+        term.draw(|f| render_app(&mut app, f.area(), f.buffer_mut()))
+            .expect("draw");
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("1/4 match"));
+        assert!(screen.contains("path:"));
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.filters.query, "kind:doc");
+
+        app.ui.query_hints = false;
+        press(&mut app, KeyCode::Char('e'));
+        let edit = app.drawer.editing.as_ref().expect("editing");
+        assert!(edit.completion.is_none() && edit.matches.is_none());
     }
 
     /// Verifies an invalid regex in the filter query is flagged in the

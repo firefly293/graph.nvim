@@ -7,6 +7,7 @@
 pub mod app;
 pub mod camera;
 pub mod commands;
+pub mod complete;
 pub mod data;
 pub mod drawer;
 pub mod physics;
