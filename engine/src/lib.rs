@@ -12,6 +12,7 @@ pub mod data;
 pub mod drawer;
 pub mod physics;
 pub mod query;
+pub mod raster;
 pub mod render;
 pub mod rng;
 pub mod search;

@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 crossterm = "0.29"
+line-clipping = "0.3.8"
 ratatui = "0.30"
 regex-lite = "0.1.9"
 serde = { version = "1", features = ["derive"] }
