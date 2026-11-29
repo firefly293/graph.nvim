@@ -97,12 +97,75 @@ pub struct DrawerEdit {
     pub target: DrawerEditTarget,
     /// Current editable string buffer.
     pub buffer: String,
+    /// Cursor position as a byte offset into `buffer` (on a char
+    /// boundary).
+    pub cursor: usize,
     /// Autocomplete suggestions for the token being typed (query targets
     /// with `ui.query_hints` only).
     pub completion: Option<Completion>,
     /// Nodes matching the buffer as a query, or `None` when the buffer is
     /// not a query, hints are off, or the query is invalid.
     pub matches: Option<usize>,
+}
+
+impl DrawerEdit {
+    /// Starts editing `buffer` with the cursor at its end.
+    fn new(target: DrawerEditTarget, buffer: String) -> Self {
+        Self {
+            target,
+            cursor: buffer.len(),
+            buffer,
+            completion: None,
+            matches: None,
+        }
+    }
+
+    /// Byte offset of the char boundary before the cursor.
+    fn prev_char(&self) -> usize {
+        self.buffer[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    /// Byte offset of the char boundary after the cursor.
+    fn next_char(&self) -> usize {
+        self.buffer[self.cursor..]
+            .chars()
+            .next()
+            .map_or(self.cursor, |c| self.cursor + c.len_utf8())
+    }
+
+    /// Start of the whitespace-delimited word before the cursor.
+    fn word_left(&self) -> usize {
+        let head = self.buffer[..self.cursor].trim_end();
+        head.rfind(char::is_whitespace).map_or(0, |i| {
+            i + head[i..].chars().next().map_or(1, char::len_utf8)
+        })
+    }
+
+    /// End of the whitespace-delimited word after the cursor.
+    fn word_right(&self) -> usize {
+        let tail = &self.buffer[self.cursor..];
+        let skip = tail.len() - tail.trim_start().len();
+        tail[skip..]
+            .find(char::is_whitespace)
+            .map_or(self.buffer.len(), |i| self.cursor + skip + i)
+    }
+
+    /// Removes `from..to` (byte offsets, either order) and leaves the
+    /// cursor at the removal point.
+    fn remove(&mut self, from: usize, to: usize) {
+        let (a, b) = (from.min(to), from.max(to));
+        self.buffer.replace_range(a..b, "");
+        self.cursor = a;
+    }
+
+    /// Inserts `ch` at the cursor.
+    fn insert(&mut self, ch: char) {
+        self.buffer.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+    }
 }
 
 /// State for the collapsible right-side control drawer.
@@ -250,81 +313,100 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 
 /// Handles inline text editing keys inside the drawer.
 fn handle_edit_key(app: &mut App, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
         KeyCode::Esc => {
             app.drawer.editing = None;
-            true
+            return true;
         }
         KeyCode::Enter => {
             commit_edit(app);
-            true
-        }
-        KeyCode::Backspace => {
-            if let Some(edit) = &mut app.drawer.editing {
-                edit.buffer.pop();
-            }
-            refresh_hints(app);
-            true
-        }
-        KeyCode::Tab => {
-            if let Some(edit) = &mut app.drawer.editing
-                && let Some(completion) = &edit.completion
-            {
-                completion.accept(&mut edit.buffer);
-            }
-            refresh_hints(app);
-            true
+            return true;
         }
         KeyCode::Down | KeyCode::Up | KeyCode::BackTab => {
-            let delta = if key.code == KeyCode::Down { 1 } else { -1 };
-            if let Some(completion) = app
-                .drawer
-                .editing
-                .as_mut()
-                .and_then(|edit| edit.completion.as_mut())
+            step_completion(
+                app,
+                if key.code == KeyCode::Down { 1 } else { -1 },
+            );
+            return true;
+        }
+        KeyCode::Char('n') if ctrl => {
+            step_completion(app, 1);
+            return true;
+        }
+        KeyCode::Char('p') if ctrl => {
+            step_completion(app, -1);
+            return true;
+        }
+        _ => {}
+    }
+
+    let Some(edit) = app.drawer.editing.as_mut() else {
+        return true;
+    };
+    match key.code {
+        KeyCode::Tab => {
+            if let Some(pos) = edit
+                .completion
+                .as_ref()
+                .and_then(|c| c.accept(&mut edit.buffer))
             {
-                completion.step(delta);
+                edit.cursor = pos;
             }
-            true
         }
-        KeyCode::Char(ch)
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(ch, 'n' | 'p') =>
-        {
-            let delta = if ch == 'n' { 1 } else { -1 };
-            if let Some(completion) = app
-                .drawer
-                .editing
-                .as_mut()
-                .and_then(|edit| edit.completion.as_mut())
-            {
-                completion.step(delta);
-            }
-            true
+        KeyCode::Left if ctrl || alt => edit.cursor = edit.word_left(),
+        KeyCode::Right if ctrl || alt => edit.cursor = edit.word_right(),
+        KeyCode::Left => edit.cursor = edit.prev_char(),
+        KeyCode::Right => edit.cursor = edit.next_char(),
+        KeyCode::Char('b') if ctrl => edit.cursor = edit.prev_char(),
+        KeyCode::Char('f') if ctrl => edit.cursor = edit.next_char(),
+        KeyCode::Char('b') if alt => edit.cursor = edit.word_left(),
+        KeyCode::Char('f') if alt => edit.cursor = edit.word_right(),
+        KeyCode::Home => edit.cursor = 0,
+        KeyCode::Char('a') if ctrl => edit.cursor = 0,
+        KeyCode::End => edit.cursor = edit.buffer.len(),
+        KeyCode::Char('e') if ctrl => edit.cursor = edit.buffer.len(),
+        KeyCode::Backspace if ctrl || alt => {
+            edit.remove(edit.word_left(), edit.cursor);
         }
-        KeyCode::Char(ch)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            if let Some(edit) = &mut app.drawer.editing {
-                edit.buffer.push(ch);
-            }
-            refresh_hints(app);
-            true
+        KeyCode::Char('w') if ctrl => {
+            edit.remove(edit.word_left(), edit.cursor)
         }
-        _ => true,
+        KeyCode::Char('h') if ctrl => {
+            edit.remove(edit.prev_char(), edit.cursor)
+        }
+        KeyCode::Backspace => edit.remove(edit.prev_char(), edit.cursor),
+        KeyCode::Delete => edit.remove(edit.cursor, edit.next_char()),
+        KeyCode::Char('d') if alt => {
+            edit.remove(edit.cursor, edit.word_right());
+        }
+        KeyCode::Char('u') if ctrl => edit.remove(0, edit.cursor),
+        KeyCode::Char('k') if ctrl => {
+            edit.remove(edit.cursor, edit.buffer.len());
+        }
+        KeyCode::Char(ch) if !ctrl && !alt => edit.insert(ch),
+        _ => return true,
+    }
+    refresh_hints(app);
+    true
+}
+
+/// Moves the highlighted autocomplete candidate by `delta`.
+fn step_completion(app: &mut App, delta: isize) {
+    if let Some(completion) = app
+        .drawer
+        .editing
+        .as_mut()
+        .and_then(|edit| edit.completion.as_mut())
+    {
+        completion.step(delta);
     }
 }
 
 /// Starts an inline edit of `target` seeded with `buffer`.
 fn start_edit(app: &mut App, target: DrawerEditTarget, buffer: String) {
-    app.drawer.editing = Some(DrawerEdit {
-        target,
-        buffer,
-        completion: None,
-        matches: None,
-    });
+    app.drawer.editing = Some(DrawerEdit::new(target, buffer));
     refresh_hints(app);
 }
 
@@ -341,7 +423,7 @@ fn refresh_hints(app: &mut App) {
         edit.matches = None;
         return;
     }
-    edit.completion = Some(complete(graph, &edit.buffer));
+    edit.completion = Some(complete(graph, &edit.buffer, edit.cursor));
     let query = Query::parse(&edit.buffer);
     edit.matches = query
         .error()
@@ -881,20 +963,12 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
     if inner.height >= 4 {
         let toast_y = inner.bottom() - 2;
         if let Some(edit) = &app.drawer.editing {
-            let prompt = tail_fit(
-                &format!("> {}_", edit.buffer),
-                usize::from(inner.width),
-            );
-            buf.set_stringn(
-                inner.x,
-                toast_y,
-                &prompt,
-                usize::from(inner.width),
-                Style::new()
-                    .fg(app.theme.accent2)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let style = Style::new()
+                .fg(app.theme.accent2)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD);
+            prompt_line(edit, usize::from(inner.width), style)
+                .render(Rect::new(inner.x, toast_y, inner.width, 1), buf);
             if hint_rows > 0 {
                 render_hints(app, edit, inner, buf);
             }
@@ -947,23 +1021,78 @@ pub fn render(app: &App, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Returns the last `width` columns of `text`, prefixed with `…` when
-/// truncated, so the end of a long edit buffer stays visible.
-fn tail_fit(text: &str, width: usize) -> String {
-    if text.width() <= width || width == 0 {
-        return text.to_string();
+/// Edit prompt characters: `> ` followed by the buffer.
+fn prompt_chars(edit: &DrawerEdit) -> Vec<char> {
+    "> ".chars().chain(edit.buffer.chars()).collect()
+}
+
+/// Index into [`prompt_chars`] of the cursor cell (one past the end when
+/// the cursor is at the end of the buffer).
+fn prompt_cursor(edit: &DrawerEdit) -> usize {
+    2 + edit.buffer[..edit.cursor].chars().count()
+}
+
+/// First prompt char shown in `width` columns so the cursor cell stays
+/// visible; a scrolled prompt is drawn after a 1-column `…` marker.
+fn prompt_scroll(chars: &[char], cursor: usize, width: usize) -> usize {
+    let w = |c: &char| c.width().unwrap_or(0);
+    let upto = |lo: usize| -> usize {
+        chars[lo..cursor.min(chars.len())]
+            .iter()
+            .map(w)
+            .sum::<usize>()
+            + chars.get(cursor).map_or(1, w)
+    };
+    if upto(0) <= width {
+        return 0;
     }
-    let mut out = Vec::new();
-    let mut used = 1;
-    for ch in text.chars().rev() {
-        let w = ch.width().unwrap_or(0);
-        if used + w > width {
+    let mut lo = 0;
+    while lo < cursor && 1 + upto(lo) > width {
+        lo += 1;
+    }
+    lo
+}
+
+/// Renders the edit prompt with a block cursor, scrolled to keep the
+/// cursor in view.
+fn prompt_line(edit: &DrawerEdit, width: usize, style: Style) -> Line<'static> {
+    let chars = prompt_chars(edit);
+    let cursor = prompt_cursor(edit);
+    let lo = prompt_scroll(&chars, cursor, width);
+    let text = |range: &[char]| range.iter().collect::<String>();
+    let mut spans = Vec::new();
+    if lo > 0 {
+        spans.push(Span::styled("…", style));
+    }
+    spans.push(Span::styled(text(&chars[lo..cursor]), style));
+    let at = chars.get(cursor).map_or(" ".to_string(), char::to_string);
+    spans.push(Span::styled(at, style.add_modifier(Modifier::REVERSED)));
+    if cursor < chars.len() {
+        spans.push(Span::styled(text(&chars[cursor + 1..]), style));
+    }
+    Line::from(spans)
+}
+
+/// Moves the edit cursor to the prompt cell at column `rel_x`.
+fn click_prompt(edit: &mut DrawerEdit, rel_x: usize, width: usize) {
+    let chars = prompt_chars(edit);
+    let lo = prompt_scroll(&chars, prompt_cursor(edit), width);
+    let mut x = usize::from(lo > 0);
+    let mut idx = chars.len();
+    for (i, c) in chars.iter().enumerate().skip(lo) {
+        let w = c.width().unwrap_or(0);
+        if rel_x < x + w {
+            idx = i;
             break;
         }
-        used += w;
-        out.push(ch);
+        x += w;
     }
-    std::iter::once('…').chain(out.into_iter().rev()).collect()
+    let target = idx.saturating_sub(2);
+    edit.cursor = edit
+        .buffer
+        .char_indices()
+        .nth(target)
+        .map_or(edit.buffer.len(), |(i, _)| i);
 }
 
 /// Returns how many rows (0 or 2) the active edit reserves for hints.
@@ -1065,12 +1194,21 @@ fn click_edit(app: &mut App, inner: Rect, column: u16, row: u16) -> bool {
                 .find(|&&(start, end, _)| rel_x >= start && rel_x <= end)
         {
             completion.selected = idx;
-            completion.accept(&mut edit.buffer);
+            if let Some(pos) = completion.accept(&mut edit.buffer) {
+                edit.cursor = pos;
+            }
             refresh_hints(app);
         }
         return true;
     }
-    // Info and prompt rows keep the edit open.
+    if row == bottom.saturating_sub(2) {
+        if let Some(edit) = app.drawer.editing.as_mut() {
+            click_prompt(edit, rel_x, usize::from(inner.width));
+        }
+        refresh_hints(app);
+        return true;
+    }
+    // The info row keeps the edit open too.
     row >= bottom.saturating_sub(2 + rows) && row < bottom
 }
 
@@ -1551,6 +1689,72 @@ mod tests {
         assert!(app.drawer.editing.is_none());
         assert_eq!(app.filters.query, "kind:doc");
         assert!(app.drawer.status_toast.is_none());
+    }
+
+    /// Verifies cursor movement, mid-buffer edits, word deletion, and
+    /// completion of the word under the cursor.
+    #[test]
+    fn drawer_query_editor_cursor_editing() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        let key = |app: &mut App, code: KeyCode, mods: KeyModifiers| {
+            app.handle_key(KeyEvent::new(code, mods));
+        };
+        let buffer = |app: &App| {
+            let edit = app.drawer.editing.as_ref().expect("editing");
+            (edit.buffer.clone(), edit.cursor)
+        };
+        press(&mut app, KeyCode::Char('e'));
+        for ch in "kind:s tag:x".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        key(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+        assert_eq!(buffer(&app), ("kind:s tag:x".into(), 7));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(buffer(&app), ("kind:source tag:x".into(), 12));
+
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Char('-'));
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(buffer(&app), ("-ind:source tag:x".into(), 1));
+        key(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(buffer(&app).1, 11);
+        key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(buffer(&app), (" tag:x".into(), 0));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Backspace);
+        key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(buffer(&app), (String::new(), 0));
+    }
+
+    /// Verifies long prompts scroll to keep the cursor visible and a click
+    /// on the prompt moves the cursor.
+    #[test]
+    fn drawer_prompt_scrolls_and_clicks_to_cursor() {
+        let mut edit = DrawerEdit::new(
+            DrawerEditTarget::FilterQuery,
+            "abcdefghijklmnopqrstuvwxyz".into(),
+        );
+        let style = Style::new();
+        let shown = |edit: &DrawerEdit| -> String {
+            prompt_line(edit, 10, style)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        assert_eq!(shown(&edit), "…stuvwxyz ");
+        edit.cursor = 0;
+        assert!(shown(&edit).starts_with("> abcdefgh"));
+        click_prompt(&mut edit, 5, 10);
+        assert_eq!(edit.cursor, 3);
+        click_prompt(&mut edit, 0, 10);
+        assert_eq!(edit.cursor, 0);
+        edit.cursor = edit.buffer.len();
+        click_prompt(&mut edit, 1, 10);
+        assert_eq!(edit.cursor, 18);
     }
 
     /// Verifies an invalid regex in the filter query is flagged in the

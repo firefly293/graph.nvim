@@ -19,6 +19,9 @@ const HAS_VALUES: [&str; 3] = ["error", "warning", "diagnostics"];
 pub struct Completion {
     /// Byte offset where the token being completed starts.
     pub start: usize,
+    /// Byte offset where that token ends (the next whitespace at or after
+    /// the cursor), so accepting replaces the whole word.
+    pub end: usize,
     /// Replacement texts for the token, best first.
     pub candidates: Vec<String>,
     /// Index of the highlighted candidate.
@@ -37,18 +40,21 @@ impl Completion {
         }
     }
 
-    /// Replaces the token in `buffer` with the highlighted candidate,
-    /// returning `false` when there is nothing to accept.
-    pub fn accept(&self, buffer: &mut String) -> bool {
-        let Some(choice) = self.candidates.get(self.selected) else {
-            return false;
-        };
-        buffer.truncate(self.start);
-        buffer.push_str(choice);
+    /// Replaces the token in `buffer` with the highlighted candidate and
+    /// returns the cursor position after it (past a separating space for
+    /// complete values), or `None` when there is nothing to accept.
+    pub fn accept(&self, buffer: &mut String) -> Option<usize> {
+        let choice = self.candidates.get(self.selected)?;
+        let end = self.end.min(buffer.len());
+        buffer.replace_range(self.start..end, choice);
+        let mut pos = self.start + choice.len();
         if !choice.ends_with(':') {
-            buffer.push(' ');
+            if !buffer[pos..].starts_with(char::is_whitespace) {
+                buffer.insert(pos, ' ');
+            }
+            pos += 1;
         }
-        true
+        Some(pos)
     }
 }
 
@@ -130,14 +136,19 @@ fn filter_values<'a>(values: &[&'a str], typed: &str) -> Vec<&'a str> {
     prefix
 }
 
-/// Computes completions for the last token of `buffer` against `graph`.
+/// Computes completions for the token ending at byte offset `cursor` of
+/// `buffer` against `graph`; only the text before the cursor filters.
 ///
 /// A bare token suggests matching field prefixes (and `OR`); a `field:`
 /// token suggests that field's values from the graph. Regex values
 /// (`/…`) only get a syntax reminder.
-pub fn complete(graph: &Graph, buffer: &str) -> Completion {
-    let start = token_start(buffer);
-    let token = &buffer[start..];
+pub fn complete(graph: &Graph, buffer: &str, cursor: usize) -> Completion {
+    let cursor = cursor.min(buffer.len());
+    let start = token_start(&buffer[..cursor]);
+    let end = buffer[cursor..]
+        .find(char::is_whitespace)
+        .map_or(buffer.len(), |i| cursor + i);
+    let token = &buffer[start..cursor];
     let (neg, rest) = match token.strip_prefix('-') {
         Some(rest) => ("-", rest),
         None => ("", token),
@@ -163,6 +174,7 @@ pub fn complete(graph: &Graph, buffer: &str) -> Completion {
         }
         return Completion {
             start,
+            end,
             candidates,
             selected: 0,
             syntax: field_syntax(None),
@@ -174,6 +186,7 @@ pub fn complete(graph: &Graph, buffer: &str) -> Completion {
     if typed.starts_with('/') {
         return Completion {
             start,
+            end,
             candidates: Vec::new(),
             selected: 0,
             syntax: "/regex/ · /regex/c case-sensitive",
@@ -197,6 +210,7 @@ pub fn complete(graph: &Graph, buffer: &str) -> Completion {
         .collect();
     Completion {
         start,
+        end,
         candidates,
         selected: 0,
         syntax,
@@ -224,32 +238,33 @@ mod tests {
         Graph::from_input(input).0
     }
 
+    fn at_end(g: &Graph, buffer: &str) -> Completion {
+        complete(g, buffer, buffer.len())
+    }
+
     /// Verifies bare tokens suggest field prefixes and `OR`.
     #[test]
     fn suggests_fields_for_bare_tokens() {
         let g = graph();
-        assert_eq!(complete(&g, "").candidates.len(), FIELDS.len());
-        let c = complete(&g, "foo -ta");
+        assert_eq!(at_end(&g, "").candidates.len(), FIELDS.len());
+        let c = at_end(&g, "foo -ta");
         assert_eq!(c.start, 4);
         assert_eq!(c.candidates, ["-tag:"]);
-        assert_eq!(complete(&g, "a O").candidates, ["OR"]);
-        assert!(complete(&g, "zzz").candidates.is_empty());
+        assert_eq!(at_end(&g, "a O").candidates, ["OR"]);
+        assert!(at_end(&g, "zzz").candidates.is_empty());
     }
 
     /// Verifies field values come from the graph, ranked and quoted.
     #[test]
     fn suggests_graph_values_for_fields() {
         let g = graph();
-        assert_eq!(
-            complete(&g, "kind:").candidates,
-            ["kind:file", "kind:note"]
-        );
-        assert_eq!(complete(&g, "tag:#ru").candidates, ["tag:rust"]);
-        assert_eq!(complete(&g, "tag:").candidates[0], "tag:core");
-        assert_eq!(complete(&g, "file:not").candidates, ["file:\"my notes\""]);
-        assert_eq!(complete(&g, "has:w").candidates, ["has:warning"]);
-        assert_eq!(complete(&g, "-path:").candidates, ["-path:src"]);
-        let re = complete(&g, "path:/src");
+        assert_eq!(at_end(&g, "kind:").candidates, ["kind:file", "kind:note"]);
+        assert_eq!(at_end(&g, "tag:#ru").candidates, ["tag:rust"]);
+        assert_eq!(at_end(&g, "tag:").candidates[0], "tag:core");
+        assert_eq!(at_end(&g, "file:not").candidates, ["file:\"my notes\""]);
+        assert_eq!(at_end(&g, "has:w").candidates, ["has:warning"]);
+        assert_eq!(at_end(&g, "-path:").candidates, ["-path:src"]);
+        let re = at_end(&g, "path:/src");
         assert!(re.candidates.is_empty());
         assert!(re.syntax.contains("regex"));
     }
@@ -259,16 +274,33 @@ mod tests {
     fn accepts_and_cycles_candidates() {
         let g = graph();
         let mut buf = String::from("tag:core ki");
-        let c = complete(&g, &buf);
-        assert!(c.accept(&mut buf));
+        let c = at_end(&g, &buf);
+        assert_eq!(c.accept(&mut buf), Some(14));
         assert_eq!(buf, "tag:core kind:");
-        let mut c = complete(&g, &buf);
+        let mut c = at_end(&g, &buf);
         c.step(1);
-        assert!(c.accept(&mut buf));
+        assert_eq!(c.accept(&mut buf), Some(19));
         assert_eq!(buf, "tag:core kind:note ");
-        let mut c = complete(&g, "\"a b");
+        let mut c = at_end(&g, "\"a b");
         c.step(-1);
         assert_eq!(c.start, 0);
-        assert!(!Completion::default().accept(&mut buf));
+        assert!(Completion::default().accept(&mut buf).is_none());
+    }
+
+    /// Verifies completing mid-buffer filters by the text before the
+    /// cursor, replaces the whole word, and keeps the rest.
+    #[test]
+    fn completes_word_under_cursor() {
+        let g = graph();
+        let mut buf = String::from("kind:no tag:core");
+        let c = complete(&g, &buf, 6);
+        assert_eq!(c.candidates, ["kind:note"]);
+        assert_eq!(c.accept(&mut buf), Some(10));
+        assert_eq!(buf, "kind:note tag:core");
+        let mut buf = String::from("ki tag:core");
+        let c = complete(&g, &buf, 1);
+        assert_eq!(c.candidates, ["kind:"]);
+        assert_eq!(c.accept(&mut buf), Some(5));
+        assert_eq!(buf, "kind: tag:core");
     }
 }

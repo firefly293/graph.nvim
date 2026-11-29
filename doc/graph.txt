@@ -130,6 +130,9 @@ Control Drawer (`c`) ~
                              suggested field or value (click to fill; live
                              match count shown; toggle: Display -> Query hints,
                              `engine.ui.query_hints`)
+- `Left` `Right` / `Home` `End` Move the edit cursor (`Ctrl`/`Alt`+arrows by
+                             word; readline `Ctrl-a/e/b/f/w/u/k`, `Alt-b/f/d`;
+                             click the prompt to place it)
 - `d` / `x`                  Delete selected group rule
 - `J` / `K`                  Reorder selected group rule priority
 - `S`                        Save drawer settings to `<root>/.graph.nvim.json`
