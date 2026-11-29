@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -99,6 +100,38 @@ const FLOW_RADIUS_DOTS: f32 = 1.0;
 
 /// Brightening toward `fg` applied to flow particles.
 const FLOW_BOOST: f32 = 0.45;
+
+/// Margin in sub-cell points around the viewport within which off-screen
+/// edges and nodes are still drawn (arrowheads, rings, and badges reach
+/// past the geometry they decorate).
+const CULL_MARGIN_DOTS: f32 = 8.0;
+
+/// FNV-1a hasher for the per-frame group color cache: short keys, no
+/// untrusted input, and far cheaper than SipHash per node.
+#[derive(Default)]
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// Group name to theme color, resolved once per distinct group per frame.
+type GroupCache<'n> = HashMap<Option<&'n str>, Color, BuildHasherDefault<Fnv>>;
 
 /// Computed layout regions for borderless or framed rendering.
 enum FrameMode {
@@ -479,7 +512,23 @@ fn hovered_edge_line(app: &App, bg: Color) -> Option<Line<'static>> {
 /// Renders the layered graph [`Canvas`] (dot grid, resting edges, focused
 /// edges, nodes, labels).
 fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
-    render_canvas_with(app, canvas_area, buf, true, app.flow_seconds());
+    let opts = CanvasOpts {
+        fast: true,
+        cull: true,
+        flow_t: app.flow_seconds(),
+    };
+    render_canvas_with(app, canvas_area, buf, opts);
+}
+
+/// Rendering strategy switches (tests compare every combination).
+#[derive(Clone, Copy)]
+struct CanvasOpts {
+    /// Paint dense Braille layers with [`BrailleRaster`].
+    fast: bool,
+    /// Skip edges and nodes that cannot reach the viewport.
+    cull: bool,
+    /// Flow animation clock in seconds.
+    flow_t: f64,
 }
 
 /// One dot-painted canvas layer, drawable on any [`DotPainter`].
@@ -519,11 +568,13 @@ struct Frame<'a> {
     focused: Vec<EdgeDraw>,
     /// Enabled color-group rules.
     groups: CompiledGroups,
+    /// Viewport `[left, right, bottom, top]` grown by the cull margin.
+    cull: [f32; 4],
 }
 
 impl<'a> Frame<'a> {
     /// Gathers per-frame state and classifies visible edges into tiers.
-    fn new(app: &'a App, canvas_area: Rect, flow_t: f64) -> Self {
+    fn new(app: &'a App, canvas_area: Rect, opts: CanvasOpts) -> Self {
         let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
         // A hovered edge takes over emphasis: just it and its two endpoints.
         let edge_hover = app.hovered_edge;
@@ -546,6 +597,18 @@ impl<'a> Frame<'a> {
         // structure rather than a solid hairball.
         let edge_fade = (1.0 - app.zoom_detail()) * LOD_EDGE_FADE;
         let node_count = app.graph.nodes.len();
+        let margin = if opts.cull {
+            f64::from(dot_size(app) * CULL_MARGIN_DOTS)
+        } else {
+            f64::INFINITY
+        };
+        let cull = [
+            (x_bounds[0] - margin) as f32,
+            (x_bounds[1] + margin) as f32,
+            (y_bounds[0] - margin) as f32,
+            (y_bounds[1] + margin) as f32,
+        ];
+        let [left, right, bottom, top] = cull;
         let mut resting = Vec::new();
         let mut focused = Vec::new();
         let consts = EdgeConsts::new(app);
@@ -554,6 +617,16 @@ impl<'a> Frame<'a> {
                 || edge.b >= node_count
                 || !app.is_visible(edge.a)
                 || !app.is_visible(edge.b)
+            {
+                continue;
+            }
+            // An edge never leaves its endpoints' bounding box.
+            let (ax, ay) = app.sim.pos(edge.a);
+            let (bx, by) = app.sim.pos(edge.b);
+            if ax.max(bx) < left
+                || ax.min(bx) > right
+                || ay.max(by) < bottom
+                || ay.min(by) > top
             {
                 continue;
             }
@@ -585,12 +658,24 @@ impl<'a> Frame<'a> {
             edge_hover,
             dim_others,
             dot_res,
-            flow_t,
+            flow_t: opts.flow_t,
             grid_points: compute_grid_points(app, x_bounds, y_bounds),
             resting,
             focused,
             groups: CompiledGroups::new(&app.groups),
+            cull,
         }
+    }
+
+    /// Whether node `i`, drawn up to `reach` world units from its center,
+    /// may touch the viewport (plus the cull margin).
+    fn near_view(&self, i: usize, reach: f32) -> bool {
+        let (x, y) = self.app.sim.pos(i);
+        let [left, right, bottom, top] = self.cull;
+        x + reach >= left
+            && x - reach <= right
+            && y + reach >= bottom
+            && y - reach <= top
     }
 
     /// Layer passes in draw order, below classic nodes and labels.
@@ -623,7 +708,7 @@ impl<'a> Frame<'a> {
         &self,
         i: usize,
         node: &'n Node,
-        cache: &mut HashMap<Option<&'n str>, Color>,
+        cache: &mut GroupCache<'n>,
     ) -> Color {
         let app = self.app;
         let base =
@@ -680,9 +765,11 @@ impl<'a> Frame<'a> {
                 marked
             }
             Pass::DiscNodes => {
-                let mut cache = HashMap::new();
+                let mut cache = GroupCache::default();
                 for (i, node) in app.graph.nodes.iter().enumerate() {
-                    if app.is_visible(i) {
+                    if app.is_visible(i)
+                        && self.near_view(i, app.node_visual_radius(i))
+                    {
                         let color = self.node_color(i, node, &mut cache);
                         draw_disc_node(
                             d,
@@ -719,7 +806,10 @@ impl<'a> Frame<'a> {
         let mut any = false;
         for (i, node) in app.graph.nodes.iter().enumerate() {
             let diag = node.diagnostics;
-            if !app.is_visible(i) || diag.errors + diag.warnings == 0 {
+            if !app.is_visible(i)
+                || diag.errors + diag.warnings == 0
+                || !self.near_view(i, app.node_visual_radius(i))
+            {
                 continue;
             }
             let color = if diag.errors > 0 {
@@ -749,7 +839,7 @@ impl<'a> Frame<'a> {
     fn draw_classic_nodes(&self, ctx: &mut Context<'_>) {
         let app = self.app;
         let focus = self.focus;
-        let mut cache = HashMap::new();
+        let mut cache = GroupCache::default();
         for (i, node) in app.graph.nodes.iter().enumerate() {
             if !app.is_visible(i) {
                 continue;
@@ -880,11 +970,10 @@ fn render_canvas_with(
     app: &App,
     canvas_area: Rect,
     buf: &mut Buffer,
-    fast: bool,
-    flow_t: f64,
+    opts: CanvasOpts,
 ) {
     let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
-    let frame = Frame::new(app, canvas_area, flow_t);
+    let frame = Frame::new(app, canvas_area, opts);
     let disc = app.ui.node_style == NodeStyle::Disc;
     let mut passes = Frame::edge_passes().to_vec();
     if disc {
@@ -892,7 +981,7 @@ fn render_canvas_with(
         passes.push(Pass::Badges);
     }
 
-    let fast = fast && app.ui.marker == CanvasMarker::Braille;
+    let fast = opts.fast && app.ui.marker == CanvasMarker::Braille;
     if fast {
         let mut raster = BrailleRaster::new(canvas_area, x_bounds, y_bounds);
         for &pass in &passes {
@@ -1020,7 +1109,7 @@ fn edge_geometry(app: &App, k: &EdgeConsts, edge: &Edge) -> Option<EdgeGeom> {
     let (x1, y1) = app.sim.pos(src);
     let (x2, y2) = app.sim.pos(dst);
     let (dx, dy) = (x2 - x1, y2 - y1);
-    let full = dx.hypot(dy);
+    let full = (dx * dx + dy * dy).sqrt();
     if full < k.min_len {
         return None;
     }
@@ -1385,13 +1474,19 @@ impl Disc {
         let cy = ((top - self.y) / step_y).round();
 
         let mut painted = false;
+        let outer2 = self.outer * self.outer;
+        let inner2 = if self.inner > 0.0 {
+            self.inner * self.inner
+        } else {
+            0.0
+        };
         if gx0 <= gx1 && gy0 <= gy1 {
             for gy in gy0 as usize..=gy1 as usize {
                 let wy = (gy as f64 - cy) * step_y;
                 for gx in gx0 as usize..=gx1 as usize {
                     let wx = (gx as f64 - cx) * step_x;
-                    let d = wx.hypot(wy);
-                    if d <= self.outer && d >= self.inner {
+                    let d2 = wx * wx + wy * wy;
+                    if d2 <= outer2 && d2 >= inner2 {
                         painter.paint(gx, gy, self.color);
                         painted = true;
                     }
@@ -1584,6 +1679,48 @@ fn draw_labels_layer(
 
         let (x, y) = app.sim.pos(i);
         let r = app.node_visual_radius(i);
+        // Cull by row before measuring text: most candidates sit off-screen
+        // when zoomed in.
+        let label_y = match app.ui.label_position {
+            LabelPosition::Below => f64::from(
+                y - r
+                    - app.camera.scale
+                        * aspect
+                        * 0.65
+                        * app.ui.label_offset_scale,
+            ),
+            LabelPosition::Right => f64::from(y),
+        };
+        let row = (((y_bounds[1] - label_y) / y_span) * view_h).floor() as i32;
+        if row < 0 || row >= i32::from(canvas_area.height) {
+            continue;
+        }
+
+        let text_width = node.label.width();
+        let label_x = match app.ui.label_position {
+            LabelPosition::Below => {
+                let cols = text_width as f32;
+                let centered = x - (cols * 0.5) * app.camera.scale;
+                let min_x = x_bounds[0] as f32 + app.camera.scale * 0.5;
+                let lx = if f64::from(x) >= x_bounds[0] {
+                    centered.max(min_x)
+                } else {
+                    centered
+                };
+                f64::from(lx)
+            }
+            LabelPosition::Right => {
+                f64::from(x + r + app.camera.scale * app.ui.label_offset_scale)
+            }
+        };
+        let col_start =
+            (((label_x - x_bounds[0]) / x_span) * view_w).floor() as i32;
+        let text_cols = (text_width as i32).max(1);
+        let col_end = col_start + text_cols + 1;
+        if col_end <= 0 || col_start >= i32::from(canvas_area.width) {
+            continue;
+        }
+
         let style = if is_focus {
             Style::new()
                 .fg(app.theme.accent2)
@@ -1597,42 +1734,6 @@ fn draw_labels_layer(
         } else {
             Style::new().fg(label_dim)
         };
-
-        let (label_x, label_y) = match app.ui.label_position {
-            LabelPosition::Below => {
-                let cols = node.label.width() as f32;
-                let centered = x - (cols * 0.5) * app.camera.scale;
-                let min_x = x_bounds[0] as f32 + app.camera.scale * 0.5;
-                let lx = if f64::from(x) >= x_bounds[0] {
-                    centered.max(min_x)
-                } else {
-                    centered
-                };
-                let ly = y
-                    - r
-                    - app.camera.scale
-                        * aspect
-                        * 0.65
-                        * app.ui.label_offset_scale;
-                (f64::from(lx), f64::from(ly))
-            }
-            LabelPosition::Right => (
-                f64::from(x + r + app.camera.scale * app.ui.label_offset_scale),
-                f64::from(y),
-            ),
-        };
-
-        let row = (((y_bounds[1] - label_y) / y_span) * view_h).floor() as i32;
-        if row < 0 || row >= i32::from(canvas_area.height) {
-            continue;
-        }
-        let col_start =
-            (((label_x - x_bounds[0]) / x_span) * view_w).floor() as i32;
-        let text_cols = (node.label.width() as i32).max(1);
-        let col_end = col_start + text_cols + 1;
-        if col_end <= 0 || col_start >= i32::from(canvas_area.width) {
-            continue;
-        }
 
         let tier = if is_focus || is_edge_end {
             4
@@ -2009,8 +2110,13 @@ mod tests {
         let check = |app: &App, what: &str| {
             let mut fast = Buffer::empty(area);
             let mut slow = Buffer::empty(area);
-            render_canvas_with(app, area, &mut fast, true, 1.25);
-            render_canvas_with(app, area, &mut slow, false, 1.25);
+            let opts = |fast, cull| CanvasOpts {
+                fast,
+                cull,
+                flow_t: 1.25,
+            };
+            render_canvas_with(app, area, &mut fast, opts(true, true));
+            render_canvas_with(app, area, &mut slow, opts(false, false));
             assert_eq!(fast, slow, "fast path differs: {what}");
             let painted = fast
                 .content()
@@ -2022,10 +2128,15 @@ mod tests {
             assert!(painted > 100, "too little drawn ({painted}): {what}");
         };
         let fit_scale = app.camera.scale;
+        let (fit_x, fit_y) = (app.camera.x, app.camera.y);
+        let (px, py) = app.sim.pos(30);
         for style in [NodeStyle::Disc, NodeStyle::Solid, NodeStyle::Ring] {
             app.ui.node_style = style;
-            for zoom in [1.0, 0.35, 3.0] {
+            for zoom in [1.0, 0.35, 3.0, 0.15] {
                 app.camera.scale = fit_scale * zoom;
+                // Zoomed in, also pan off-center so culling matters.
+                (app.camera.x, app.camera.y) =
+                    if zoom < 0.3 { (px, py) } else { (fit_x, fit_y) };
                 app.refresh_edge_len();
                 for opts in 0..4 {
                     app.ui.show_arrows = opts & 1 == 1;
