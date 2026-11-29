@@ -188,7 +188,15 @@ impl DotPainter for BrailleRaster {
         else {
             return;
         };
-        for_each_line_point(a, b, |x, y| self.paint(x, y, color));
+        let width = self.width;
+        let cells = &mut self.current;
+        for_each_line_point(a, b, |x, y| {
+            if let Some(cell) = cells.get_mut((y >> 2) * width + (x >> 1)) {
+                cell.pattern |= 1 << ((x & 1) | ((y & 3) << 1));
+                cell.color = color;
+            }
+        });
+        self.dirty = true;
     }
 }
 
