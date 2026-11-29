@@ -190,7 +190,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 20,
+        DrawerTab::Display => 21,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -805,6 +805,11 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
         }
         18 => app.ui.show_diagnostics = !app.ui.show_diagnostics,
         19 => app.ui.query_hints = !app.ui.query_hints,
+        20 => {
+            const THREADS: [usize; 5] = [0, 1, 2, 4, 8];
+            app.ui.render_threads =
+                cycle_value(&THREADS, app.ui.render_threads, dir);
+        }
         _ => {}
     }
 }
@@ -1472,6 +1477,11 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 check(app.ui.query_hints),
                 Span::styled("Query hints", fg),
             ]));
+            let threads = match app.ui.render_threads {
+                0 => "auto".to_string(),
+                n => n.to_string(),
+            };
+            out.push(kv_line("Paint threads", &threads, dim, accent));
         }
         DrawerTab::Forces => {
             let p = app.sim.config();

@@ -199,6 +199,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `flow_speed` | `number` | `8.0` | Flow particle speed in terminal columns per second. |
 | `show_diagnostics` | `boolean` | `true` | Draw error (red) / warning (yellow) badges beside nodes with `set_diagnostics` counts, and list counts in the footer. |
 | `query_hints` | `boolean` | `true` | While editing a drawer query, suggest field prefixes and graph values (kinds, tags, groups, file names, parents, `has:` states) for the token being typed, plus a live match count. `Tab` (or a click) fills the highlighted suggestion, `↑`/`↓` (or `Ctrl-n`/`Ctrl-p`) pick. |
+| `render_threads` | `integer` | `0` | Threads painting large edge layers (`0` = all available cores, `1` = single-threaded). Only frames with thousands of visible edges split the work; the output is identical either way. |
 | `lod` | `boolean` | `true` | Zoom level of detail, driven by the measured on-screen edge length (full at ~5+ columns, minimal at ~1): nodes shrink toward dots (hubs stay larger), edges stop short of nodes and fade, sub-dot edges are skipped, and hub labels are capped. Applies to every `node_style`; `solid`/`ring` keep their classic look at full detail and adopt the `disc` geometry once zoomed out. |
 
 ### 3.6 `config.theme` (`ThemeConfig`)

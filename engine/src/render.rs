@@ -25,6 +25,7 @@ use crate::data::{
     LabelPosition, Node, NodeStyle,
 };
 use crate::drawer;
+use crate::physics::worker_threads;
 use crate::query::{CompiledGroups, resolve_group_color};
 use crate::raster::{BrailleRaster, DotPainter};
 use crate::search::search_nodes;
@@ -100,6 +101,9 @@ const FLOW_RADIUS_DOTS: f32 = 1.0;
 
 /// Brightening toward `fg` applied to flow particles.
 const FLOW_BOOST: f32 = 0.45;
+
+/// Minimum edges per thread before an edge layer is painted in parallel.
+const PAR_EDGES_PER_THREAD: usize = 4096;
 
 /// Margin in sub-cell points around the viewport within which off-screen
 /// edges and nodes are still drawn (arrowheads, rings, and badges reach
@@ -516,6 +520,8 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
         fast: true,
         cull: true,
         flow_t: app.flow_seconds(),
+        threads: app.ui.render_threads,
+        par_min: PAR_EDGES_PER_THREAD,
     };
     render_canvas_with(app, canvas_area, buf, opts);
 }
@@ -529,6 +535,10 @@ struct CanvasOpts {
     cull: bool,
     /// Flow animation clock in seconds.
     flow_t: f64,
+    /// Configured paint threads (`0` = all cores).
+    threads: usize,
+    /// Minimum edges per thread for parallel line painting.
+    par_min: usize,
 }
 
 /// One dot-painted canvas layer, drawable on any [`DotPainter`].
@@ -787,6 +797,47 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// Paints a tier's edge lines onto `raster`, splitting large tiers
+    /// across up to `opts.threads` threads. Chunk rasters merge in order, so
+    /// the result matches painting every edge sequentially.
+    fn lines_parallel(
+        &self,
+        focused: bool,
+        raster: &mut BrailleRaster,
+        opts: CanvasOpts,
+    ) -> bool {
+        let tier = self.tier(focused);
+        let threads =
+            worker_threads(opts.threads, tier.len() / opts.par_min.max(1));
+        if threads < 2 {
+            return self.run(Pass::Lines(focused), raster);
+        }
+        let app = self.app;
+        let template = raster.blank();
+        let parts: Vec<BrailleRaster> = std::thread::scope(|scope| {
+            let handles: Vec<_> = tier
+                .chunks(tier.len().div_ceil(threads))
+                .map(|items| {
+                    let mut part = template.blank();
+                    scope.spawn(move || {
+                        for item in items {
+                            draw_edge_line(&mut part, app, item);
+                        }
+                        part
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("edge paint thread panicked"))
+                .collect()
+        });
+        for part in &parts {
+            raster.merge(part);
+        }
+        true
+    }
+
     /// Edges of the focused (`true`) or resting tier.
     fn tier(&self, focused: bool) -> &[EdgeDraw] {
         if focused {
@@ -985,7 +1036,13 @@ fn render_canvas_with(
     if fast {
         let mut raster = BrailleRaster::new(canvas_area, x_bounds, y_bounds);
         for &pass in &passes {
-            if frame.run(pass, &mut raster) {
+            let drew = match pass {
+                Pass::Lines(focused) => {
+                    frame.lines_parallel(focused, &mut raster, opts)
+                }
+                _ => frame.run(pass, &mut raster),
+            };
+            if drew {
                 raster.layer();
             }
         }
@@ -2110,13 +2167,15 @@ mod tests {
         let check = |app: &App, what: &str| {
             let mut fast = Buffer::empty(area);
             let mut slow = Buffer::empty(area);
-            let opts = |fast, cull| CanvasOpts {
+            let opts = |fast, cull, threads| CanvasOpts {
                 fast,
                 cull,
                 flow_t: 1.25,
+                threads,
+                par_min: 1,
             };
-            render_canvas_with(app, area, &mut fast, opts(true, true));
-            render_canvas_with(app, area, &mut slow, opts(false, false));
+            render_canvas_with(app, area, &mut fast, opts(true, true, 3));
+            render_canvas_with(app, area, &mut slow, opts(false, false, 1));
             assert_eq!(fast, slow, "fast path differs: {what}");
             let painted = fast
                 .content()

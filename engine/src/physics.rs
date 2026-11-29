@@ -75,6 +75,12 @@ const BODIES_PER_THREAD: usize = 2048;
 /// Returns how many threads to split Barnes-Hut repulsion for `n` bodies
 /// across, honoring `configured` (`0` = all available cores).
 fn repulsion_threads(n: usize, configured: usize) -> usize {
+    worker_threads(configured, n / BODIES_PER_THREAD)
+}
+
+/// Threads to use for `chunks` independent chunks of work: `configured`
+/// (`0` = all available cores), never more than `chunks`, at least one.
+pub fn worker_threads(configured: usize, chunks: usize) -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
     let cores = if configured == 0 {
         *CORES.get_or_init(|| {
@@ -83,7 +89,7 @@ fn repulsion_threads(n: usize, configured: usize) -> usize {
     } else {
         configured
     };
-    cores.min(n / BODIES_PER_THREAD).max(1)
+    cores.min(chunks).max(1)
 }
 
 /// 2D Barnes-Hut spatial quadtree accelerating long-range repulsion forces.
