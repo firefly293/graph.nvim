@@ -106,6 +106,37 @@ impl BrailleRaster {
         }
     }
 
+    /// An empty raster with the same size and bounds, for painting part of
+    /// a layer on another thread.
+    pub fn blank(&self) -> Self {
+        Self {
+            width: self.width,
+            x_bounds: self.x_bounds,
+            y_bounds: self.y_bounds,
+            res: self.res,
+            current: vec![EMPTY; self.current.len()],
+            composite: Vec::new(),
+            dirty: false,
+        }
+    }
+
+    /// Paints `part`'s current layer over this one as if its dots had been
+    /// painted here afterwards: patterns combine and `part`'s color wins
+    /// where it painted. Merging chunk rasters in order therefore matches
+    /// painting the chunks sequentially.
+    pub fn merge(&mut self, part: &Self) {
+        if !part.dirty {
+            return;
+        }
+        for (cell, other) in self.current.iter_mut().zip(&part.current) {
+            if other.pattern != 0 {
+                cell.pattern |= other.pattern;
+                cell.color = other.color;
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Finishes the current layer: its painted cells replace the cells
     /// below.
     pub fn layer(&mut self) {

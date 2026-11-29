@@ -424,6 +424,9 @@ pub struct UiConfig {
     /// Show autocomplete suggestions and live match counts while editing
     /// drawer queries.
     pub query_hints: bool,
+    /// Threads painting large edge layers (`0` = all available cores,
+    /// `1` = single-threaded).
+    pub render_threads: usize,
     /// Zoom level of detail: when zoomed out, shrink `disc` nodes toward dots
     /// and fade resting edges so dense graphs stay legible.
     pub lod: bool,
@@ -479,6 +482,7 @@ impl Default for UiConfig {
             lod: true,
             show_diagnostics: true,
             query_hints: true,
+            render_threads: 0,
         }
     }
 }
