@@ -298,18 +298,23 @@ impl App {
     /// tighter than [`Self::node_radius`] for [`NodeStyle::Disc`], and for
     /// every style shrunk with [`Self::zoom_detail`] when `ui.lod` is on.
     pub fn node_visual_radius(&self, idx: usize) -> f32 {
+        self.node_radius(idx) * self.visual_radius_factor()
+    }
+
+    /// Factor from [`Self::node_radius`] to [`Self::node_visual_radius`],
+    /// shared by every node in a frame.
+    pub fn visual_radius_factor(&self) -> f32 {
         let detail = self.zoom_detail();
         let disc = DISC_RADIUS_SCALE
             * (LOD_MIN_NODE_SCALE + (1.0 - LOD_MIN_NODE_SCALE) * detail);
-        let factor = match self.ui.node_style {
+        match self.ui.node_style {
             NodeStyle::Disc => disc,
             // Classic styles use the disc geometry once zoomed out, easing
             // back to their full size over the last stretch of detail.
             NodeStyle::Solid | NodeStyle::Ring => {
                 disc + (1.0 - disc) * self.classic_blend()
             }
-        };
-        self.node_radius(idx) * factor
+        }
     }
 
     /// How far classic (`solid`/`ring`) geometry is from the disc's: `0.0`

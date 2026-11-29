@@ -13,18 +13,19 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{
-    Canvas, Circle, Line as Segment, Painter, Points, Shape,
+    Canvas, Circle, Context, Painter, Points, Shape,
 };
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode};
 use crate::data::{
-    ArrowPosition, BorderStyle, Edge, EdgeFlow, LabelMode, LabelPosition,
-    NodeStyle,
+    ArrowPosition, BorderStyle, CanvasMarker, Edge, EdgeFlow, LabelMode,
+    LabelPosition, Node, NodeStyle,
 };
 use crate::drawer;
 use crate::query::{CompiledGroups, resolve_group_color};
+use crate::raster::{BrailleRaster, DotPainter};
 use crate::search::search_nodes;
 use crate::theme::mix;
 
@@ -478,27 +479,430 @@ fn hovered_edge_line(app: &App, bg: Color) -> Option<Line<'static>> {
 /// Renders the layered graph [`Canvas`] (dot grid, resting edges, focused
 /// edges, nodes, labels).
 fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
+    render_canvas_with(app, canvas_area, buf, true, app.flow_seconds());
+}
+
+/// One dot-painted canvas layer, drawable on any [`DotPainter`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// World-space background dot grid.
+    Grid,
+    /// Edge lines of one tier (`true` = focused).
+    Lines(bool),
+    /// Arrowheads and flow particles of one tier (`true` = focused).
+    Markers(bool),
+    /// [`NodeStyle::Disc`] nodes.
+    DiscNodes,
+    /// Diagnostic badges beside nodes.
+    Badges,
+}
+
+/// Per-frame state shared by the canvas passes.
+struct Frame<'a> {
+    /// Application state being drawn.
+    app: &'a App,
+    /// Focused node (none while an edge is hovered).
+    focus: Option<usize>,
+    /// Hovered edge endpoints.
+    edge_hover: Option<(usize, usize)>,
+    /// Whether nodes outside the spotlight are dimmed.
+    dim_others: bool,
+    /// Canvas resolution in sub-cell points.
+    dot_res: (f64, f64),
+    /// Flow animation clock in seconds.
+    flow_t: f64,
+    /// Background grid points.
+    grid_points: Vec<(f64, f64)>,
+    /// Edges not touching the focus.
+    resting: Vec<EdgeDraw>,
+    /// Edges touching the focus or hovered.
+    focused: Vec<EdgeDraw>,
+    /// Enabled color-group rules.
+    groups: CompiledGroups,
+}
+
+impl<'a> Frame<'a> {
+    /// Gathers per-frame state and classifies visible edges into tiers.
+    fn new(app: &'a App, canvas_area: Rect, flow_t: f64) -> Self {
+        let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
+        // A hovered edge takes over emphasis: just it and its two endpoints.
+        let edge_hover = app.hovered_edge;
+        let focus = if edge_hover.is_some() {
+            None
+        } else {
+            app.focus_node()
+        };
+        // Only a hovered or user-picked node (or a hovered edge) dims the
+        // rest of the graph; the host's active buffer is highlighted without
+        // greying everything out.
+        let dim_others = app.spotlight_node().is_some() || edge_hover.is_some();
+        let (sub_x, sub_y) = app.ui.marker.sub_cells();
+        let dot_res = (
+            f64::from(canvas_area.width) * f64::from(sub_x),
+            f64::from(canvas_area.height) * f64::from(sub_y),
+        );
+
+        // Zoomed-out LOD: fade resting edges so dense regions read as
+        // structure rather than a solid hairball.
+        let edge_fade = (1.0 - app.zoom_detail()) * LOD_EDGE_FADE;
+        let node_count = app.graph.nodes.len();
+        let mut resting = Vec::new();
+        let mut focused = Vec::new();
+        let consts = EdgeConsts::new(app);
+        for edge in &app.graph.edges {
+            if edge.a >= node_count
+                || edge.b >= node_count
+                || !app.is_visible(edge.a)
+                || !app.is_visible(edge.b)
+            {
+                continue;
+            }
+            let Some(geom) = edge_geometry(app, &consts, edge) else {
+                continue;
+            };
+            let incident = focus == Some(edge.a)
+                || focus == Some(edge.b)
+                || edge_hover == Some((edge.a, edge.b));
+            let mut color = edge_color(app, edge, focus, incident, dim_others);
+            if !incident && edge_fade > 0.0 {
+                color = mix(color, app.theme.bg, edge_fade);
+            }
+            let item = EdgeDraw {
+                geom,
+                color,
+                incident,
+            };
+            if incident {
+                focused.push(item);
+            } else {
+                resting.push(item);
+            }
+        }
+
+        Self {
+            app,
+            focus,
+            edge_hover,
+            dim_others,
+            dot_res,
+            flow_t,
+            grid_points: compute_grid_points(app, x_bounds, y_bounds),
+            resting,
+            focused,
+            groups: CompiledGroups::new(&app.groups),
+        }
+    }
+
+    /// Layer passes in draw order, below classic nodes and labels.
+    ///
+    /// Edges render in two tiers (resting, then focused on top), each split
+    /// into a line layer and a marker layer (arrowheads + flow particles).
+    /// Braille cells carry one foreground color and later layers replace
+    /// whole cells, so focused edges and markers stay crisp instead of
+    /// tinting, or being recolored by, crossing lines.
+    fn edge_passes() -> [Pass; 5] {
+        [
+            Pass::Grid,
+            Pass::Lines(false),
+            Pass::Markers(false),
+            Pass::Lines(true),
+            Pass::Markers(true),
+        ]
+    }
+
+    /// Whether `i` is an endpoint of the hovered edge.
+    fn is_edge_end(&self, i: usize) -> bool {
+        self.edge_hover.is_some_and(|(a, b)| i == a || i == b)
+    }
+
+    /// Resolves node `i`'s draw color: group rule, own color, or theme
+    /// group color, then focus/active accents or spotlight dimming. Theme
+    /// colors depend only on the group name, so `cache` resolves each
+    /// distinct group once per frame.
+    fn node_color<'n>(
+        &self,
+        i: usize,
+        node: &'n Node,
+        cache: &mut HashMap<Option<&'n str>, Color>,
+    ) -> Color {
+        let app = self.app;
+        let base =
+            self.groups.resolve(node).or(node.color).unwrap_or_else(|| {
+                *cache.entry(node.group.as_deref()).or_insert_with(|| {
+                    app.theme.node_color(None, node.group.as_deref())
+                })
+            });
+        if Some(i) == self.focus {
+            app.theme.accent2
+        } else if node.active {
+            app.theme.accent
+        } else if self.dim_others
+            && !self.is_edge_end(i)
+            && self.focus.is_none_or(|f| !app.graph.are_neighbors(f, i))
+        {
+            mix(base, app.theme.bg, app.theme.node_dim_factor)
+        } else {
+            base
+        }
+    }
+
+    /// Paints `pass` onto `d`, returning `true` if it may have drawn
+    /// anything (so a layer is worth finishing).
+    fn run<D: DotPainter>(&self, pass: Pass, d: &mut D) -> bool {
+        let app = self.app;
+        match pass {
+            Pass::Grid => {
+                for &(x, y) in &self.grid_points {
+                    if let Some((gx, gy)) = d.get_point(x, y) {
+                        d.paint(gx, gy, app.theme.grid);
+                    }
+                }
+                !self.grid_points.is_empty()
+            }
+            Pass::Lines(focused) => {
+                let tier = self.tier(focused);
+                for item in tier {
+                    draw_edge_line(d, app, item);
+                }
+                !tier.is_empty()
+            }
+            Pass::Markers(focused) => {
+                let mut marked = false;
+                for item in self.tier(focused) {
+                    marked |= draw_edge_markers(
+                        d,
+                        app,
+                        item,
+                        self.flow_t,
+                        self.dot_res,
+                    );
+                }
+                marked
+            }
+            Pass::DiscNodes => {
+                let mut cache = HashMap::new();
+                for (i, node) in app.graph.nodes.iter().enumerate() {
+                    if app.is_visible(i) {
+                        let color = self.node_color(i, node, &mut cache);
+                        draw_disc_node(
+                            d,
+                            app,
+                            i,
+                            color,
+                            self.focus,
+                            self.dot_res,
+                        );
+                    }
+                }
+                true
+            }
+            Pass::Badges => self.draw_badges(d),
+        }
+    }
+
+    /// Edges of the focused (`true`) or resting tier.
+    fn tier(&self, focused: bool) -> &[EdgeDraw] {
+        if focused {
+            &self.focused
+        } else {
+            &self.resting
+        }
+    }
+
+    /// Draws diagnostic badges just outside each node. Returns `true` if
+    /// any were drawn.
+    fn draw_badges<D: DotPainter>(&self, d: &mut D) -> bool {
+        let app = self.app;
+        if !app.ui.show_diagnostics {
+            return false;
+        }
+        let mut any = false;
+        for (i, node) in app.graph.nodes.iter().enumerate() {
+            let diag = node.diagnostics;
+            if !app.is_visible(i) || diag.errors + diag.warnings == 0 {
+                continue;
+            }
+            let color = if diag.errors > 0 {
+                app.theme.error
+            } else {
+                app.theme.warn
+            };
+            let (x, y) = app.sim.pos(i);
+            let r = app.node_visual_radius(i);
+            let dot = dot_size(app);
+            let off = r + dot * DIAG_BADGE_GAP_DOTS;
+            Disc {
+                x: f64::from(x + off * 0.8),
+                y: f64::from(y + off * 0.8),
+                outer: f64::from(dot * DIAG_BADGE_RADIUS_DOTS),
+                inner: 0.0,
+                color,
+                res: self.dot_res,
+            }
+            .raster(d);
+            any = true;
+        }
+        any
+    }
+
+    /// Draws classic (`solid`/`ring`) nodes with halos and pinned markers.
+    fn draw_classic_nodes(&self, ctx: &mut Context<'_>) {
+        let app = self.app;
+        let focus = self.focus;
+        let mut cache = HashMap::new();
+        for (i, node) in app.graph.nodes.iter().enumerate() {
+            if !app.is_visible(i) {
+                continue;
+            }
+            let color = self.node_color(i, node, &mut cache);
+            let (x, y) = app.sim.pos(i);
+            let radius = app.node_visual_radius(i);
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            let rf = f64::from(radius);
+
+            // Zoomed out (LOD), classic nodes use the disc geometry and its
+            // dot-exact rasterizer: ratatui circles inflate small radii into
+            // 3x3 blocks, which is what made them blobby.
+            if app.classic_blend() < 1.0 {
+                let dot = f64::from(dot_size(app));
+                let ring =
+                    app.ui.node_style == NodeStyle::Ring || node.degree == 0;
+                let inner = if ring && rf > dot * 1.5 {
+                    rf - dot * 0.6
+                } else {
+                    0.0
+                };
+                ctx.draw(&Disc {
+                    x: xf,
+                    y: yf,
+                    outer: rf,
+                    inner,
+                    color,
+                    res: self.dot_res,
+                });
+                continue;
+            }
+
+            if node.active {
+                let halo_r = rf * f64::from(app.ui.active_halo_ratio.max(1.05));
+                ctx.draw(&Circle {
+                    x: xf,
+                    y: yf,
+                    radius: halo_r,
+                    color: app.theme.halo,
+                });
+            }
+            if Some(i) == focus {
+                let halo_r = rf * f64::from(app.ui.focus_halo_ratio.max(1.05));
+                ctx.draw(&Circle {
+                    x: xf,
+                    y: yf,
+                    radius: halo_r,
+                    color: mix(app.theme.accent2, app.theme.bg, 0.35),
+                });
+            }
+
+            // Connected nodes draw as filled orbs in Solid mode; orphans stay
+            // hollow rings so hubs stand out immediately.
+            if app.ui.node_style == NodeStyle::Solid && node.degree > 0 {
+                let ring_step = (app.camera.scale * 0.45).max(0.12);
+                let mut cur = radius;
+                let mut rings = 0usize;
+                while cur > 0.05 && rings < MAX_FILL_RINGS {
+                    ctx.draw(&Circle {
+                        x: xf,
+                        y: yf,
+                        radius: f64::from(cur),
+                        color,
+                    });
+                    cur -= ring_step;
+                    rings += 1;
+                }
+            } else {
+                ctx.draw(&Circle {
+                    x: xf,
+                    y: yf,
+                    radius: rf,
+                    color,
+                });
+            }
+
+            let center = [(xf, yf)];
+            ctx.draw(&Points {
+                coords: &center,
+                color: if app.sim.is_pinned(i) {
+                    app.theme.pinned
+                } else {
+                    color
+                },
+            });
+
+            if app.sim.is_pinned(i) {
+                ctx.draw(&Circle {
+                    x: xf,
+                    y: yf,
+                    radius: f64::from(radius * app.ui.pinned_ring_ratio),
+                    color: app.theme.pinned,
+                });
+            }
+        }
+    }
+}
+
+/// Adapts a closure to a ratatui [`Shape`] so a [`Pass`] can paint through
+/// the canvas [`Painter`].
+struct Batch<F>(F);
+
+impl<F: Fn(&mut Painter<'_, '_>)> Shape for Batch<F> {
+    fn draw(&self, painter: &mut Painter<'_, '_>) {
+        (self.0)(painter);
+    }
+}
+
+/// Runs `pass` on the canvas context, finishing a layer if it drew.
+fn run_on_canvas(frame: &Frame<'_>, pass: Pass, ctx: &mut Context<'_>) {
+    let drew = std::cell::Cell::new(false);
+    ctx.draw(&Batch(|p: &mut Painter<'_, '_>| {
+        drew.set(frame.run(pass, p))
+    }));
+    if drew.get() {
+        ctx.layer();
+    }
+}
+
+/// Renders the canvas. With `fast` and a Braille marker, the dense layers
+/// (grid, edges, and disc nodes with their badges) are painted by a
+/// [`BrailleRaster`] straight into `buf`, and ratatui's [`Canvas`] only
+/// draws what remains on top (classic nodes, badges, labels). The output is
+/// identical either way.
+fn render_canvas_with(
+    app: &App,
+    canvas_area: Rect,
+    buf: &mut Buffer,
+    fast: bool,
+    flow_t: f64,
+) {
     let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
-    // A hovered edge takes over emphasis: just it and its two endpoints.
-    let edge_hover = app.hovered_edge;
-    let is_edge_end =
-        |i: usize| edge_hover.is_some_and(|(a, b)| i == a || i == b);
-    let focus = if edge_hover.is_some() {
-        None
-    } else {
-        app.focus_node()
-    };
-    // Only a hovered or user-picked node (or a hovered edge) dims the rest
-    // of the graph; the host's active buffer is highlighted without greying
-    // everything out.
-    let dim_others = app.spotlight_node().is_some() || edge_hover.is_some();
-    let node_count = app.graph.nodes.len();
-    let grid_points = compute_grid_points(app, x_bounds, y_bounds);
-    let (sub_x, sub_y) = app.ui.marker.sub_cells();
-    let dot_res = (
-        f64::from(canvas_area.width) * f64::from(sub_x),
-        f64::from(canvas_area.height) * f64::from(sub_y),
-    );
+    let frame = Frame::new(app, canvas_area, flow_t);
+    let disc = app.ui.node_style == NodeStyle::Disc;
+    let mut passes = Frame::edge_passes().to_vec();
+    if disc {
+        passes.push(Pass::DiscNodes);
+        passes.push(Pass::Badges);
+    }
+
+    let fast = fast && app.ui.marker == CanvasMarker::Braille;
+    if fast {
+        let mut raster = BrailleRaster::new(canvas_area, x_bounds, y_bounds);
+        for &pass in &passes {
+            if frame.run(pass, &mut raster) {
+                raster.layer();
+            }
+        }
+        raster.flush(canvas_area, buf);
+        passes.clear();
+    }
 
     let canvas = Canvas::default()
         .marker(app.ui.marker.to_ratatui())
@@ -506,248 +910,25 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
         .x_bounds(x_bounds)
         .y_bounds(y_bounds)
         .paint(|ctx| {
-            // Layer 0: Subtle world-space background dot grid.
-            if !grid_points.is_empty() {
-                ctx.draw(&Points {
-                    coords: &grid_points,
-                    color: app.theme.grid,
-                });
+            for &pass in &passes {
+                run_on_canvas(&frame, pass, ctx);
+            }
+            if !disc {
+                // Halos, filled/ring nodes, and pinned markers, then
+                // diagnostic badges on their own layer so they never recolor
+                // the node's own cells.
+                frame.draw_classic_nodes(ctx);
                 ctx.layer();
+                run_on_canvas(&frame, Pass::Badges, ctx);
             }
-
-            // Edges render in two tiers (resting, then focused on top), each
-            // split into a line layer and a marker layer (arrowheads + flow
-            // particles). Braille cells carry one foreground color and later
-            // layers replace whole cells, so focused edges and markers stay
-            // crisp instead of tinting, or being recolored by, crossing lines.
-            let flow_t = app.flow_seconds();
-            // Zoomed-out LOD: fade resting edges so dense regions read as
-            // structure rather than a solid hairball.
-            let edge_fade = (1.0 - app.zoom_detail()) * LOD_EDGE_FADE;
-            let mut resting = Vec::new();
-            let mut focused = Vec::new();
-            for edge in &app.graph.edges {
-                if edge.a >= node_count
-                    || edge.b >= node_count
-                    || !app.is_visible(edge.a)
-                    || !app.is_visible(edge.b)
-                {
-                    continue;
-                }
-                let Some(geom) = edge_geometry(app, edge) else {
-                    continue;
-                };
-                let incident = focus == Some(edge.a)
-                    || focus == Some(edge.b)
-                    || edge_hover == Some((edge.a, edge.b));
-                let mut color =
-                    edge_color(app, edge, focus, incident, dim_others);
-                if !incident && edge_fade > 0.0 {
-                    color = mix(color, app.theme.bg, edge_fade);
-                }
-                let item = EdgeDraw {
-                    geom,
-                    color,
-                    incident,
-                };
-                if incident {
-                    focused.push(item);
-                } else {
-                    resting.push(item);
-                }
-            }
-            for tier in [&resting, &focused] {
-                if tier.is_empty() {
-                    continue;
-                }
-                for item in tier {
-                    draw_edge_line(ctx, app, item);
-                }
-                ctx.layer();
-                let mut marked = false;
-                for item in tier {
-                    marked |=
-                        draw_edge_markers(ctx, app, item, flow_t, dot_res);
-                }
-                if marked {
-                    ctx.layer();
-                }
-            }
-
-            // Halos, filled/ring nodes, and pinned markers.
-            let groups = CompiledGroups::new(&app.groups);
-            let mut group_cache: HashMap<Option<&str>, Color> = HashMap::new();
-            for (i, node) in app.graph.nodes.iter().enumerate() {
-                if !app.is_visible(i) {
-                    continue;
-                }
-                let (x, y) = app.sim.pos(i);
-                // Theme colors depend only on the group name, so resolve each
-                // distinct group once per frame.
-                let base =
-                    groups.resolve(node).or(node.color).unwrap_or_else(|| {
-                        *group_cache
-                            .entry(node.group.as_deref())
-                            .or_insert_with(|| {
-                                app.theme
-                                    .node_color(None, node.group.as_deref())
-                            })
-                    });
-                let color = if Some(i) == focus {
-                    app.theme.accent2
-                } else if node.active {
-                    app.theme.accent
-                } else if dim_others
-                    && !is_edge_end(i)
-                    && focus.is_none_or(|f| !app.graph.are_neighbors(f, i))
-                {
-                    mix(base, app.theme.bg, app.theme.node_dim_factor)
-                } else {
-                    base
-                };
-
-                if app.ui.node_style == NodeStyle::Disc {
-                    draw_disc_node(ctx, app, i, color, focus, dot_res);
-                    continue;
-                }
-
-                let radius = app.node_visual_radius(i);
-                let xf = f64::from(x);
-                let yf = f64::from(y);
-                let rf = f64::from(radius);
-
-                // Zoomed out (LOD), classic nodes use the disc geometry and
-                // its dot-exact rasterizer: ratatui circles inflate small
-                // radii into 3x3 blocks, which is what made them blobby.
-                if app.classic_blend() < 1.0 {
-                    let dot = f64::from(dot_size(app));
-                    let ring = app.ui.node_style == NodeStyle::Ring
-                        || node.degree == 0;
-                    let inner = if ring && rf > dot * 1.5 {
-                        rf - dot * 0.6
-                    } else {
-                        0.0
-                    };
-                    ctx.draw(&Disc {
-                        x: xf,
-                        y: yf,
-                        outer: rf,
-                        inner,
-                        color,
-                        res: dot_res,
-                    });
-                    continue;
-                }
-
-                if node.active {
-                    let halo_r =
-                        rf * f64::from(app.ui.active_halo_ratio.max(1.05));
-                    ctx.draw(&Circle {
-                        x: xf,
-                        y: yf,
-                        radius: halo_r,
-                        color: app.theme.halo,
-                    });
-                }
-                if Some(i) == focus {
-                    let halo_r =
-                        rf * f64::from(app.ui.focus_halo_ratio.max(1.05));
-                    ctx.draw(&Circle {
-                        x: xf,
-                        y: yf,
-                        radius: halo_r,
-                        color: mix(app.theme.accent2, app.theme.bg, 0.35),
-                    });
-                }
-
-                // Connected nodes draw as filled orbs in Solid mode; orphans
-                // stay hollow rings so hubs stand out immediately.
-                if app.ui.node_style == NodeStyle::Solid && node.degree > 0 {
-                    let ring_step = (app.camera.scale * 0.45).max(0.12);
-                    let mut cur = radius;
-                    let mut rings = 0usize;
-                    while cur > 0.05 && rings < MAX_FILL_RINGS {
-                        ctx.draw(&Circle {
-                            x: xf,
-                            y: yf,
-                            radius: f64::from(cur),
-                            color,
-                        });
-                        cur -= ring_step;
-                        rings += 1;
-                    }
-                } else {
-                    ctx.draw(&Circle {
-                        x: xf,
-                        y: yf,
-                        radius: rf,
-                        color,
-                    });
-                }
-
-                let center = [(xf, yf)];
-                ctx.draw(&Points {
-                    coords: &center,
-                    color: if app.sim.is_pinned(i) {
-                        app.theme.pinned
-                    } else {
-                        color
-                    },
-                });
-
-                if app.sim.is_pinned(i) {
-                    ctx.draw(&Circle {
-                        x: xf,
-                        y: yf,
-                        radius: f64::from(radius * app.ui.pinned_ring_ratio),
-                        color: app.theme.pinned,
-                    });
-                }
-            }
-
-            ctx.layer();
-
-            // Diagnostic badges sit just outside each node, on their own
-            // layer, so they never recolor the node's own Braille cells.
-            if app.ui.show_diagnostics {
-                let mut any = false;
-                for (i, node) in app.graph.nodes.iter().enumerate() {
-                    let diag = node.diagnostics;
-                    if !app.is_visible(i) || diag.errors + diag.warnings == 0 {
-                        continue;
-                    }
-                    let color = if diag.errors > 0 {
-                        app.theme.error
-                    } else {
-                        app.theme.warn
-                    };
-                    let (x, y) = app.sim.pos(i);
-                    let r = app.node_visual_radius(i);
-                    let dot = dot_size(app);
-                    let off = r + dot * DIAG_BADGE_GAP_DOTS;
-                    ctx.draw(&Disc {
-                        x: f64::from(x + off * 0.8),
-                        y: f64::from(y + off * 0.8),
-                        outer: f64::from(dot * DIAG_BADGE_RADIUS_DOTS),
-                        inner: 0.0,
-                        color,
-                        res: dot_res,
-                    });
-                    any = true;
-                }
-                if any {
-                    ctx.layer();
-                }
-            }
-
             // Labels (priority-ordered + optional de-collision).
             draw_labels_layer(
                 ctx,
                 app,
                 canvas_area,
                 (x_bounds, y_bounds),
-                focus,
-                edge_hover,
+                frame.focus,
+                frame.edge_hover,
             );
         });
 
@@ -786,9 +967,49 @@ fn dot_size(app: &App) -> f32 {
     app.camera.scale / f32::from(sub_x)
 }
 
+/// Per-frame constants for [`edge_geometry`].
+struct EdgeConsts {
+    /// [`App::visual_radius_factor`].
+    radius_factor: f32,
+    /// World units per sub-cell point.
+    dot: f32,
+    /// Edges shorter than this are skipped.
+    min_len: f32,
+    /// Whether nodes use [`NodeStyle::Disc`].
+    disc: bool,
+    /// How far classic styles have adopted the disc edge gap (LOD).
+    lod_gap: f32,
+    /// World-space gap between a disc node and its edges.
+    gap: f32,
+    /// Whether directed edges get an arrowhead at their target end.
+    end_arrows: bool,
+}
+
+impl EdgeConsts {
+    /// Captures the current zoom, style, and arrow settings.
+    fn new(app: &App) -> Self {
+        let dot = dot_size(app);
+        Self {
+            radius_factor: app.visual_radius_factor(),
+            dot,
+            // Sub-dot edges paint nothing meaningful; with LOD on, skip them.
+            min_len: if app.ui.lod { dot } else { 1e-4 },
+            // Disc edges stop short of their nodes. Classic styles do too
+            // once LOD kicks in (the trim starts hidden under the node and
+            // reaches the disc gap as detail drops), so dense zoomed-out
+            // graphs thin out the same.
+            disc: app.ui.node_style == NodeStyle::Disc,
+            lod_gap: 1.0 - app.classic_blend(),
+            gap: disc_edge_gap(app),
+            end_arrows: app.ui.show_arrows
+                && app.ui.arrow_position != ArrowPosition::Middle,
+        }
+    }
+}
+
 /// Computes the visible segment of `edge`, oriented source -> target for
 /// directed edges, trimmed clear of disc nodes and of end arrowheads.
-fn edge_geometry(app: &App, edge: &Edge) -> Option<EdgeGeom> {
+fn edge_geometry(app: &App, k: &EdgeConsts, edge: &Edge) -> Option<EdgeGeom> {
     let directed = edge.directed && edge.dir_from.is_some();
     let (src, dst) = match edge.dir_from {
         Some(from) if directed => {
@@ -800,36 +1021,27 @@ fn edge_geometry(app: &App, edge: &Edge) -> Option<EdgeGeom> {
     let (x2, y2) = app.sim.pos(dst);
     let (dx, dy) = (x2 - x1, y2 - y1);
     let full = dx.hypot(dy);
-    // Sub-dot edges paint nothing meaningful; with LOD on, skip them.
-    let min_len = if app.ui.lod { dot_size(app) } else { 1e-4 };
-    if full < min_len {
+    if full < k.min_len {
         return None;
     }
     let dir = (dx / full, dy / full);
 
-    // Disc edges stop short of their nodes. Classic styles do too once LOD
-    // kicks in (the trim starts hidden under the node and reaches the disc
-    // gap as detail drops), so dense zoomed-out graphs thin out the same.
-    let disc = app.ui.node_style == NodeStyle::Disc;
-    let lod_gap = 1.0 - app.classic_blend();
+    let radius = |idx: usize| app.node_radius(idx) * k.radius_factor;
     let node_trim = |idx: usize| {
-        if disc {
-            app.node_visual_radius(idx) + disc_edge_gap(app)
-        } else if lod_gap > 0.0 {
-            app.node_visual_radius(idx) + disc_edge_gap(app) * lod_gap
+        if k.disc {
+            radius(idx) + k.gap
+        } else if k.lod_gap > 0.0 {
+            radius(idx) + k.gap * k.lod_gap
         } else {
             0.0
         }
     };
     let trim_src = node_trim(src);
     let mut trim_dst = node_trim(dst);
-    let mut end_arrow = directed
-        && app.ui.show_arrows
-        && app.ui.arrow_position != ArrowPosition::Middle;
+    let mut end_arrow = directed && k.end_arrows;
     if end_arrow {
-        let arrow_trim =
-            app.node_visual_radius(dst) + dot_size(app) * ARROW_CLEARANCE_DOTS;
-        if full - trim_src - arrow_trim >= dot_size(app) * MIN_ARROW_DOTS {
+        let arrow_trim = radius(dst) + k.dot * ARROW_CLEARANCE_DOTS;
+        if full - trim_src - arrow_trim >= k.dot * MIN_ARROW_DOTS {
             trim_dst = arrow_trim;
         } else {
             end_arrow = false;
@@ -885,21 +1097,19 @@ fn taper_color(app: &App, color: Color, t: f32) -> Color {
 }
 
 /// Draws an edge's line, split into color-graded pieces when tapered.
-fn draw_edge_line(
-    ctx: &mut ratatui::widgets::canvas::Context<'_>,
-    app: &App,
-    item: &EdgeDraw,
-) {
+fn draw_edge_line<D: DotPainter>(d: &mut D, app: &App, item: &EdgeDraw) {
     let g = &item.geom;
-    let segment = |x1: f32, y1: f32, x2: f32, y2: f32, color: Color| Segment {
-        x1: f64::from(x1),
-        y1: f64::from(y1),
-        x2: f64::from(x2),
-        y2: f64::from(y2),
-        color,
+    let mut segment = |x1: f32, y1: f32, x2: f32, y2: f32, color: Color| {
+        d.line(
+            f64::from(x1),
+            f64::from(y1),
+            f64::from(x2),
+            f64::from(y2),
+            color,
+        );
     };
     if !(g.directed && app.ui.edge_taper) {
-        ctx.draw(&segment(g.start.0, g.start.1, g.end.0, g.end.1, item.color));
+        segment(g.start.0, g.start.1, g.end.0, g.end.1, item.color);
         return;
     }
     let cols = g.len / app.camera.scale.max(1e-4);
@@ -908,20 +1118,20 @@ fn draw_edge_line(
         let t0 = i as f32 / pieces as f32;
         let t1 = (i + 1) as f32 / pieces as f32;
         let mid = (t0 + t1) * 0.5;
-        ctx.draw(&segment(
+        segment(
             g.start.0 + g.dir.0 * g.len * t0,
             g.start.1 + g.dir.1 * g.len * t0,
             g.start.0 + g.dir.0 * g.len * t1,
             g.start.1 + g.dir.1 * g.len * t1,
             taper_color(app, item.color, mid),
-        ));
+        );
     }
 }
 
 /// Draws arrowheads and flow particles for a directed edge. Returns `true`
 /// if anything was painted.
-fn draw_edge_markers(
-    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+fn draw_edge_markers<D: DotPainter>(
+    d: &mut D,
     app: &App,
     item: &EdgeDraw,
     flow_t: f64,
@@ -952,14 +1162,15 @@ fn draw_edge_markers(
         let color = mix(item.color, app.theme.fg, FLOW_BOOST);
         let mut s = offset;
         while s <= g.len {
-            ctx.draw(&Disc {
+            Disc {
                 x: f64::from(g.start.0 + g.dir.0 * s),
                 y: f64::from(g.start.1 + g.dir.1 * s),
                 outer: f64::from(dot * FLOW_RADIUS_DOTS),
                 inner: 0.0,
                 color,
                 res: dot_res,
-            });
+            }
+            .raster(d);
             painted = true;
             s += spacing;
         }
@@ -986,7 +1197,7 @@ fn draw_edge_markers(
             let base = (tip.0 - g.dir.0 * len, tip.1 - g.dir.1 * len);
             let (nx, ny) = (-g.dir.1 * half_w, g.dir.0 * half_w);
             let to64 = |(x, y): (f32, f32)| (f64::from(x), f64::from(y));
-            ctx.draw(&Triangle {
+            Triangle {
                 pts: [
                     to64(tip),
                     to64((base.0 + nx, base.1 + ny)),
@@ -994,7 +1205,8 @@ fn draw_edge_markers(
                 ],
                 color: head_color,
                 res: dot_res,
-            });
+            }
+            .raster(d);
             painted = true;
         }
     }
@@ -1012,9 +1224,10 @@ struct Triangle {
     res: (f64, f64),
 }
 
-impl Shape for Triangle {
-    fn draw(&self, painter: &mut Painter<'_, '_>) {
-        let (&[left, right], &[bottom, top]) = painter.bounds();
+impl Triangle {
+    /// Paints the triangle onto `painter`.
+    fn raster<D: DotPainter>(&self, painter: &mut D) {
+        let ([left, right], [bottom, top]) = painter.bounds();
         let (res_x, res_y) = self.res;
         if res_x < 2.0 || res_y < 2.0 || right <= left || top <= bottom {
             return;
@@ -1055,14 +1268,7 @@ impl Shape for Triangle {
             }
         }
         for (p, q) in [(a, b), (b, c), (c, a)] {
-            Segment {
-                x1: p.0,
-                y1: p.1,
-                x2: q.0,
-                y2: q.1,
-                color: self.color,
-            }
-            .draw(painter);
+            painter.line(p.0, p.1, q.0, q.1, self.color);
         }
     }
 }
@@ -1075,8 +1281,8 @@ fn disc_edge_gap(app: &App) -> f32 {
 /// Draws node `idx` in [`NodeStyle::Disc`]: a filled disc (hollow ring for
 /// orphans, hollow center when pinned) plus a thin same-color selection ring
 /// when focused or active, so no cell mixes two node colors.
-fn draw_disc_node(
-    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+fn draw_disc_node<D: DotPainter>(
+    d: &mut D,
     app: &App,
     idx: usize,
     color: Color,
@@ -1098,25 +1304,27 @@ fn draw_disc_node(
     } else {
         (r, 0.0)
     };
-    ctx.draw(&Disc {
+    Disc {
         x,
         y,
         outer,
         inner,
         color,
         res: dot_res,
-    });
+    }
+    .raster(d);
 
     if Some(idx) == focus || node.active {
         let ring = r + dot * DISC_RING_GAP_DOTS;
-        ctx.draw(&Disc {
+        Disc {
             x,
             y,
             outer: ring + half_line,
             inner: ring - half_line,
             color,
             res: dot_res,
-        });
+        }
+        .raster(d);
     }
 }
 
@@ -1140,7 +1348,14 @@ struct Disc {
 
 impl Shape for Disc {
     fn draw(&self, painter: &mut Painter<'_, '_>) {
-        let (&[left, right], &[bottom, top]) = painter.bounds();
+        self.raster(painter);
+    }
+}
+
+impl Disc {
+    /// Paints the disc onto `painter`.
+    fn raster<D: DotPainter>(&self, painter: &mut D) {
+        let ([left, right], [bottom, top]) = painter.bounds();
         let (res_x, res_y) = self.res;
         if res_x < 2.0 || res_y < 2.0 || right <= left || top <= bottom {
             return;
@@ -1713,6 +1928,129 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// Builds a 240-node clustered graph with directed, colored, and
+    /// undirected edges, a pinned node, and diagnostics.
+    fn dense_app() -> App {
+        let mut seed = 7_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        let n = 240;
+        let nodes: Vec<_> = (0..n)
+            .map(|i| {
+                let group = ["rs", "lua", "md"][i % 3];
+                serde_json::json!({
+                    "id": format!("n{i}"),
+                    "group": group,
+                    "active": i == 5,
+                })
+            })
+            .collect();
+        let mut edges = Vec::new();
+        for i in 1..n {
+            let j = i / 20 * 20 + next(20.min(n - i / 20 * 20));
+            edges.push(serde_json::json!({
+                "source": format!("n{i}"),
+                "target": format!("n{j}"),
+                "directed": i % 2 == 0,
+                "color": if i % 7 == 0 { Some("#ff0000") } else { None },
+            }));
+        }
+        for _ in 0..60 {
+            edges.push(serde_json::json!({
+                "source": format!("n{}", next(n)),
+                "target": format!("n{}", next(n)),
+                "directed": true,
+            }));
+        }
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": nodes,
+            "edges": edges,
+        }))
+        .expect("valid graph");
+        let mut app = App::new(input, false);
+        for _ in 0..40 {
+            app.sim.step(&app.graph, None);
+        }
+        app.sim.set_pinned(3, true);
+        let mut counts = HashMap::new();
+        counts.insert(
+            "n9".to_string(),
+            crate::data::DiagnosticCounts {
+                errors: 1,
+                warnings: 0,
+            },
+        );
+        counts.insert(
+            "n12".to_string(),
+            crate::data::DiagnosticCounts {
+                errors: 0,
+                warnings: 2,
+            },
+        );
+        app.apply_command(crate::data::EngineCommand::SetDiagnostics {
+            counts,
+        });
+        app
+    }
+
+    /// Verifies the fast Braille raster path renders exactly what the
+    /// ratatui canvas path does across styles, zoom levels, and edge
+    /// options (arrows, taper, flow, focus, hovered edges, grid).
+    #[test]
+    fn fast_raster_matches_canvas_path() {
+        let area = Rect::new(0, 0, 120, 40);
+        let mut app = dense_app();
+        app.set_canvas_area(area);
+        app.fit();
+        let check = |app: &App, what: &str| {
+            let mut fast = Buffer::empty(area);
+            let mut slow = Buffer::empty(area);
+            render_canvas_with(app, area, &mut fast, true, 1.25);
+            render_canvas_with(app, area, &mut slow, false, 1.25);
+            assert_eq!(fast, slow, "fast path differs: {what}");
+            let painted = fast
+                .content()
+                .iter()
+                .filter(|c| {
+                    c.symbol().chars().any(|ch| ('⠁'..='⣿').contains(&ch))
+                })
+                .count();
+            assert!(painted > 100, "too little drawn ({painted}): {what}");
+        };
+        let fit_scale = app.camera.scale;
+        for style in [NodeStyle::Disc, NodeStyle::Solid, NodeStyle::Ring] {
+            app.ui.node_style = style;
+            for zoom in [1.0, 0.35, 3.0] {
+                app.camera.scale = fit_scale * zoom;
+                app.refresh_edge_len();
+                for opts in 0..4 {
+                    app.ui.show_arrows = opts & 1 == 1;
+                    app.ui.edge_taper = opts & 2 == 2;
+                    app.ui.arrow_position = if opts == 3 {
+                        ArrowPosition::Both
+                    } else {
+                        ArrowPosition::End
+                    };
+                    app.ui.edge_flow = if opts >= 2 {
+                        EdgeFlow::All
+                    } else {
+                        EdgeFlow::Off
+                    };
+                    app.ui.show_grid = opts != 1;
+                    app.selected = (opts == 2).then_some(7);
+                    app.selection_spotlit = opts == 2;
+                    app.hovered_edge = (opts == 1).then(|| {
+                        let e = &app.graph.edges[4];
+                        (e.a, e.b)
+                    });
+                    check(&app, &format!("{style:?} zoom {zoom} opts {opts}"));
+                }
+            }
+        }
     }
 
     #[test]

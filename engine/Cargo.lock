@@ -567,6 +567,7 @@ version = "0.5.1"
 dependencies = [
  "criterion",
  "crossterm",
+ "line-clipping",
  "ratatui",
  "regex-lite",
  "serde",
