@@ -106,6 +106,10 @@ const FLOW_BOOST: f32 = 0.45;
 /// Minimum edges per thread before an edge layer is painted in parallel.
 const PAR_EDGES_PER_THREAD: usize = 4096;
 
+/// Edge classification needs this many times [`PAR_EDGES_PER_THREAD`]
+/// edges per thread before it runs in parallel.
+const CLASSIFY_PAR_FACTOR: usize = 4;
+
 /// Margin in sub-cell points around the viewport within which off-screen
 /// edges and nodes are still drawn (arrowheads, rings, and badges reach
 /// past the geometry they decorate).
@@ -699,8 +703,10 @@ impl<'a> Frame<'a> {
             edge_fade,
         };
         let edges = &app.graph.edges;
-        let threads =
-            worker_threads(opts.threads, edges.len() / opts.par_min.max(1));
+        // Classifying is cheap per edge (most are culled when zoomed in), so
+        // it needs more work per thread than painting to beat spawn costs.
+        let per_thread = opts.par_min.max(1) * CLASSIFY_PAR_FACTOR;
+        let threads = worker_threads(opts.threads, edges.len() / per_thread);
         let (resting, focused) = if threads < 2 {
             classifier.classify(edges)
         } else {
