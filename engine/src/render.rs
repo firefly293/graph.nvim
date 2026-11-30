@@ -8,6 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Range;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -556,6 +557,77 @@ enum Pass {
     Badges,
 }
 
+/// Sorts visible, on-screen edges into resting and focused tiers with
+/// their trimmed geometry and colors.
+struct EdgeClassifier<'a> {
+    /// Application state being drawn.
+    app: &'a App,
+    /// Per-frame edge geometry constants.
+    consts: EdgeConsts,
+    /// Viewport `[left, right, bottom, top]` grown by the cull margin.
+    cull: [f32; 4],
+    /// Focused node.
+    focus: Option<usize>,
+    /// Hovered edge endpoints.
+    edge_hover: Option<(usize, usize)>,
+    /// Whether non-incident edges are dimmed.
+    dim_others: bool,
+    /// LOD fade of resting edges toward `bg`.
+    edge_fade: f32,
+}
+
+impl EdgeClassifier<'_> {
+    /// Returns `(resting, focused)` draw items for `edges`, in order.
+    fn classify(&self, edges: &[Edge]) -> (Vec<EdgeDraw>, Vec<EdgeDraw>) {
+        let app = self.app;
+        let node_count = app.graph.nodes.len();
+        let [left, right, bottom, top] = self.cull;
+        let mut resting = Vec::with_capacity(edges.len());
+        let mut focused = Vec::new();
+        for edge in edges {
+            if edge.a >= node_count
+                || edge.b >= node_count
+                || !app.is_visible(edge.a)
+                || !app.is_visible(edge.b)
+            {
+                continue;
+            }
+            // An edge never leaves its endpoints' bounding box.
+            let (ax, ay) = app.sim.pos(edge.a);
+            let (bx, by) = app.sim.pos(edge.b);
+            if ax.max(bx) < left
+                || ax.min(bx) > right
+                || ay.max(by) < bottom
+                || ay.min(by) > top
+            {
+                continue;
+            }
+            let Some(geom) = edge_geometry(app, &self.consts, edge) else {
+                continue;
+            };
+            let incident = self.focus == Some(edge.a)
+                || self.focus == Some(edge.b)
+                || self.edge_hover == Some((edge.a, edge.b));
+            let mut color =
+                edge_color(app, edge, self.focus, incident, self.dim_others);
+            if !incident && self.edge_fade > 0.0 {
+                color = mix(color, app.theme.bg, self.edge_fade);
+            }
+            let item = EdgeDraw {
+                geom,
+                color,
+                incident,
+            };
+            if incident {
+                focused.push(item);
+            } else {
+                resting.push(item);
+            }
+        }
+        (resting, focused)
+    }
+}
+
 /// Per-frame state shared by the canvas passes.
 struct Frame<'a> {
     /// Application state being drawn.
@@ -606,7 +678,6 @@ impl<'a> Frame<'a> {
         // Zoomed-out LOD: fade resting edges so dense regions read as
         // structure rather than a solid hairball.
         let edge_fade = (1.0 - app.zoom_detail()) * LOD_EDGE_FADE;
-        let node_count = app.graph.nodes.len();
         let margin = if opts.cull {
             f64::from(dot_size(app) * CULL_MARGIN_DOTS)
         } else {
@@ -618,49 +689,44 @@ impl<'a> Frame<'a> {
             (y_bounds[0] - margin) as f32,
             (y_bounds[1] + margin) as f32,
         ];
-        let [left, right, bottom, top] = cull;
-        let mut resting = Vec::new();
-        let mut focused = Vec::new();
-        let consts = EdgeConsts::new(app);
-        for edge in &app.graph.edges {
-            if edge.a >= node_count
-                || edge.b >= node_count
-                || !app.is_visible(edge.a)
-                || !app.is_visible(edge.b)
-            {
-                continue;
+        let classifier = EdgeClassifier {
+            app,
+            consts: EdgeConsts::new(app),
+            cull,
+            focus,
+            edge_hover,
+            dim_others,
+            edge_fade,
+        };
+        let edges = &app.graph.edges;
+        let threads =
+            worker_threads(opts.threads, edges.len() / opts.par_min.max(1));
+        let (resting, focused) = if threads < 2 {
+            classifier.classify(edges)
+        } else {
+            // Chunks concatenate in order, so tiers keep edge order.
+            let parts: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = edges
+                    .chunks(edges.len().div_ceil(threads))
+                    .map(|chunk| {
+                        let classifier = &classifier;
+                        scope.spawn(move || classifier.classify(chunk))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("edge classify thread panicked"))
+                    .collect()
+            });
+            let mut resting =
+                Vec::with_capacity(parts.iter().map(|(r, _)| r.len()).sum());
+            let mut focused = Vec::new();
+            for (r, f) in parts {
+                resting.extend(r);
+                focused.extend(f);
             }
-            // An edge never leaves its endpoints' bounding box.
-            let (ax, ay) = app.sim.pos(edge.a);
-            let (bx, by) = app.sim.pos(edge.b);
-            if ax.max(bx) < left
-                || ax.min(bx) > right
-                || ay.max(by) < bottom
-                || ay.min(by) > top
-            {
-                continue;
-            }
-            let Some(geom) = edge_geometry(app, &consts, edge) else {
-                continue;
-            };
-            let incident = focus == Some(edge.a)
-                || focus == Some(edge.b)
-                || edge_hover == Some((edge.a, edge.b));
-            let mut color = edge_color(app, edge, focus, incident, dim_others);
-            if !incident && edge_fade > 0.0 {
-                color = mix(color, app.theme.bg, edge_fade);
-            }
-            let item = EdgeDraw {
-                geom,
-                color,
-                incident,
-            };
-            if incident {
-                focused.push(item);
-            } else {
-                resting.push(item);
-            }
-        }
+            (resting, focused)
+        };
 
         Self {
             app,
@@ -775,66 +841,53 @@ impl<'a> Frame<'a> {
                 marked
             }
             Pass::DiscNodes => {
-                let mut cache = GroupCache::default();
-                for (i, node) in app.graph.nodes.iter().enumerate() {
-                    if app.is_visible(i)
-                        && self.near_view(i, app.node_visual_radius(i))
-                    {
-                        let color = self.node_color(i, node, &mut cache);
-                        draw_disc_node(
-                            d,
-                            app,
-                            i,
-                            color,
-                            self.focus,
-                            self.dot_res,
-                        );
-                    }
-                }
+                self.disc_nodes(d, 0..app.graph.nodes.len());
                 true
             }
             Pass::Badges => self.draw_badges(d),
         }
     }
 
-    /// Paints a tier's edge lines onto `raster`, splitting large tiers
-    /// across up to `opts.threads` threads. Chunk rasters merge in order, so
-    /// the result matches painting every edge sequentially.
-    fn lines_parallel(
+    /// Draws [`NodeStyle::Disc`] nodes with indices in `range`.
+    fn disc_nodes<D: DotPainter>(&self, d: &mut D, range: Range<usize>) {
+        let app = self.app;
+        let mut cache = GroupCache::default();
+        for i in range {
+            let node = &app.graph.nodes[i];
+            if app.is_visible(i) && self.near_view(i, app.node_visual_radius(i))
+            {
+                let color = self.node_color(i, node, &mut cache);
+                draw_disc_node(d, app, i, color, self.focus, self.dot_res);
+            }
+        }
+    }
+
+    /// Runs `pass` on `raster`, splitting edge lines and disc nodes of
+    /// large frames across up to `opts.threads` threads.
+    fn run_fast(
         &self,
-        focused: bool,
+        pass: Pass,
         raster: &mut BrailleRaster,
         opts: CanvasOpts,
     ) -> bool {
-        let tier = self.tier(focused);
-        let threads =
-            worker_threads(opts.threads, tier.len() / opts.par_min.max(1));
-        if threads < 2 {
-            return self.run(Pass::Lines(focused), raster);
-        }
         let app = self.app;
-        let template = raster.blank();
-        let parts: Vec<BrailleRaster> = std::thread::scope(|scope| {
-            let handles: Vec<_> = tier
-                .chunks(tier.len().div_ceil(threads))
-                .map(|items| {
-                    let mut part = template.blank();
-                    scope.spawn(move || {
-                        for item in items {
-                            draw_edge_line(&mut part, app, item);
-                        }
-                        part
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("edge paint thread panicked"))
-                .collect()
-        });
-        for part in &parts {
-            raster.merge(part);
+        let len = match pass {
+            Pass::Lines(focused) => self.tier(focused).len(),
+            Pass::DiscNodes => app.graph.nodes.len(),
+            _ => 0,
+        };
+        let threads = worker_threads(opts.threads, len / opts.par_min.max(1));
+        if threads < 2 {
+            return self.run(pass, raster);
         }
+        paint_parallel(raster, len, threads, |part, range| match pass {
+            Pass::Lines(focused) => {
+                for item in &self.tier(focused)[range] {
+                    draw_edge_line(part, app, item);
+                }
+            }
+            _ => self.disc_nodes(part, range),
+        });
         true
     }
 
@@ -991,6 +1044,42 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// Paints `0..len` split into `threads` ordered chunks, each into its own
+/// raster on a scoped thread, then merges the chunks in order, which is
+/// identical to painting the whole range sequentially.
+fn paint_parallel<F>(
+    raster: &mut BrailleRaster,
+    len: usize,
+    threads: usize,
+    paint: F,
+) where
+    F: Fn(&mut BrailleRaster, Range<usize>) + Sync,
+{
+    let chunk = len.div_ceil(threads.max(1)).max(1);
+    let template = raster.blank();
+    let paint = &paint;
+    let parts: Vec<BrailleRaster> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..len)
+            .step_by(chunk)
+            .map(|start| {
+                let mut part = template.blank();
+                let range = start..(start + chunk).min(len);
+                scope.spawn(move || {
+                    paint(&mut part, range);
+                    part
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("paint thread panicked"))
+            .collect()
+    });
+    for part in &parts {
+        raster.merge(part);
+    }
+}
+
 /// Adapts a closure to a ratatui [`Shape`] so a [`Pass`] can paint through
 /// the canvas [`Painter`].
 struct Batch<F>(F);
@@ -1036,12 +1125,7 @@ fn render_canvas_with(
     if fast {
         let mut raster = BrailleRaster::new(canvas_area, x_bounds, y_bounds);
         for &pass in &passes {
-            let drew = match pass {
-                Pass::Lines(focused) => {
-                    frame.lines_parallel(focused, &mut raster, opts)
-                }
-                _ => frame.run(pass, &mut raster),
-            };
+            let drew = frame.run_fast(pass, &mut raster, opts);
             if drew {
                 raster.layer();
             }
