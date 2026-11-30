@@ -106,9 +106,11 @@ const FLOW_BOOST: f32 = 0.45;
 /// Minimum edges per thread before an edge layer is painted in parallel.
 const PAR_EDGES_PER_THREAD: usize = 4096;
 
-/// Edge classification needs this many times [`PAR_EDGES_PER_THREAD`]
-/// edges per thread before it runs in parallel.
-const CLASSIFY_PAR_FACTOR: usize = 4;
+/// Edge classification and disc nodes need this many times
+/// [`PAR_EDGES_PER_THREAD`] items per thread before running in parallel:
+/// their per-item work is small (and mostly culled when zoomed in), so
+/// thread spawns only pay off on much larger frames.
+const CHEAP_PAR_FACTOR: usize = 4;
 
 /// Margin in sub-cell points around the viewport within which off-screen
 /// edges and nodes are still drawn (arrowheads, rings, and badges reach
@@ -705,7 +707,7 @@ impl<'a> Frame<'a> {
         let edges = &app.graph.edges;
         // Classifying is cheap per edge (most are culled when zoomed in), so
         // it needs more work per thread than painting to beat spawn costs.
-        let per_thread = opts.par_min.max(1) * CLASSIFY_PAR_FACTOR;
+        let per_thread = opts.par_min.max(1) * CHEAP_PAR_FACTOR;
         let threads = worker_threads(opts.threads, edges.len() / per_thread);
         let (resting, focused) = if threads < 2 {
             classifier.classify(edges)
@@ -877,12 +879,13 @@ impl<'a> Frame<'a> {
         opts: CanvasOpts,
     ) -> bool {
         let app = self.app;
-        let len = match pass {
-            Pass::Lines(focused) => self.tier(focused).len(),
-            Pass::DiscNodes => app.graph.nodes.len(),
-            _ => 0,
+        let (len, per_thread) = match pass {
+            Pass::Lines(focused) => (self.tier(focused).len(), 1),
+            Pass::DiscNodes => (app.graph.nodes.len(), CHEAP_PAR_FACTOR),
+            _ => (0, 1),
         };
-        let threads = worker_threads(opts.threads, len / opts.par_min.max(1));
+        let per_thread = opts.par_min.max(1) * per_thread;
+        let threads = worker_threads(opts.threads, len / per_thread);
         if threads < 2 {
             return self.run(pass, raster);
         }
