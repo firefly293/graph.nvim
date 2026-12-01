@@ -15,7 +15,7 @@ use crate::app::App;
 use crate::complete::{Completion, complete};
 use crate::data::{
     ArrowPosition, EdgeFlow, EngineEvent, GroupRule, LabelPosition, NodeStyle,
-    ProviderOptionKind,
+    PathDirection, ProviderOptionKind,
 };
 use crate::query::Query;
 use crate::theme::{mix, parse_hex_color};
@@ -190,7 +190,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 21,
+        DrawerTab::Display => 22,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -809,6 +809,15 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
             const THREADS: [usize; 5] = [0, 1, 2, 4, 8];
             app.ui.render_threads =
                 cycle_value(&THREADS, app.ui.render_threads, dir);
+        }
+        21 => {
+            const DIRS: [PathDirection; 3] = [
+                PathDirection::Auto,
+                PathDirection::Directed,
+                PathDirection::Any,
+            ];
+            app.ui.path_direction =
+                cycle_value(&DIRS, app.ui.path_direction, dir);
         }
         _ => {}
     }
@@ -1482,6 +1491,12 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 n => n.to_string(),
             };
             out.push(kv_line("Paint threads", &threads, dim, accent));
+            out.push(kv_line(
+                "Path dir",
+                app.ui.path_direction.as_str(),
+                dim,
+                accent,
+            ));
         }
         DrawerTab::Forces => {
             let p = app.sim.config();

@@ -56,6 +56,8 @@ pub struct ThemeConfig {
     pub edge_out: Option<String>,
     /// Focused node's incoming directed edge hex color.
     pub edge_in: Option<String>,
+    /// `P` path node and edge hex color.
+    pub path: Option<String>,
     /// Pinned-node indicator hex color.
     pub pinned: Option<String>,
     /// Header/footer status bar background hex color.
@@ -122,6 +124,8 @@ pub struct Theme {
     pub edge_out: Color,
     /// Focused node's incoming directed edge color.
     pub edge_in: Color,
+    /// `P` path node and edge color.
+    pub path: Color,
     /// Pinned-node ring color.
     pub pinned: Color,
     /// Status bar background color.
@@ -183,6 +187,7 @@ impl Default for Theme {
             warn: Color::Rgb(224, 175, 104),
             edge_out: accent,
             edge_in: accent2,
+            path: accent2,
             pinned: fg,
             status_bg,
             status_fg: fg,
@@ -234,6 +239,7 @@ impl Theme {
         let edge_out =
             parse_opt(config.edge_out.as_deref()).unwrap_or(edge_active);
         let edge_in = parse_opt(config.edge_in.as_deref()).unwrap_or(accent2);
+        let path = parse_opt(config.path.as_deref()).unwrap_or(accent2);
         let pinned = parse_opt(config.pinned.as_deref()).unwrap_or(fg);
         let status_fg = parse_opt(config.status_fg.as_deref()).unwrap_or(fg);
         let badge_bg = parse_opt(config.badge_bg.as_deref()).unwrap_or(accent);
@@ -292,6 +298,7 @@ impl Theme {
             warn,
             edge_out,
             edge_in,
+            path,
             pinned,
             status_bg,
             status_fg,

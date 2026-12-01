@@ -217,6 +217,7 @@
                 "show_diagnostics": { "type": "boolean" },
                 "query_hints": { "type": "boolean" },
                 "render_threads": { "type": "integer", "minimum": 0 },
+                "path_direction": { "type": "string", "enum": ["auto", "directed", "any"] },
                 "drawer_width": { "type": "integer", "minimum": 20 }
             }
         },
@@ -233,6 +234,7 @@
                 "warn": { "type": "string" },
                 "edge_out": { "type": "string" },
                 "edge_in": { "type": "string" },
+                "path": { "type": "string" },
                 "group_colors": {
                     "type": "object",
                     "additionalProperties": { "type": "string" }

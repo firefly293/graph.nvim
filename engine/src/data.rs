@@ -134,6 +134,33 @@ impl ArrowPosition {
     }
 }
 
+/// How path finding treats directed edges.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PathDirection {
+    /// Follow edge direction, falling back to ignoring it when no directed
+    /// path exists.
+    #[default]
+    Auto,
+    /// Only follow directed edges from source to target.
+    Directed,
+    /// Ignore edge direction.
+    Any,
+}
+
+impl PathDirection {
+    /// Config/drawer name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Directed => "directed",
+            Self::Any => "any",
+        }
+    }
+}
+
 /// Which directed edges show animated flow particles.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
@@ -427,6 +454,8 @@ pub struct UiConfig {
     /// Threads painting large edge layers (`0` = all available cores,
     /// `1` = single-threaded).
     pub render_threads: usize,
+    /// How `P` path finding treats directed edges.
+    pub path_direction: PathDirection,
     /// Zoom level of detail: when zoomed out, shrink `disc` nodes toward dots
     /// and fade resting edges so dense graphs stay legible.
     pub lod: bool,
@@ -483,6 +512,7 @@ impl Default for UiConfig {
             show_diagnostics: true,
             query_hints: true,
             render_threads: 0,
+            path_direction: PathDirection::Auto,
         }
     }
 }

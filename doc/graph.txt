@@ -112,6 +112,11 @@ Canvas Keyboard ~
 - `Enter` `v` `s` `t`        Open in place / vsplit / split / tab
 - `/`                        Fuzzy search (`Enter` open, `Esc` cancel)
 - `p`                        Pin / unpin focused node
+- `P`                        Path view: anchor at the focused node, then
+                             hover or select a target to highlight the
+                             shortest path (hop chain in the footer). `P` or
+                             `Esc` clears. Direction: drawer Display ->
+                             Path dir (`engine.ui.path_direction`)
 - `L`                        Cycle labels (`auto` -> `all` -> `focus`)
 - `g`                        Toggle background dot grid
 - `r` / `R`                  Reheat physics / re-scatter unpinned nodes

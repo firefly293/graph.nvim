@@ -10,6 +10,7 @@ pub mod commands;
 pub mod complete;
 pub mod data;
 pub mod drawer;
+pub mod path;
 pub mod physics;
 pub mod query;
 pub mod raster;

@@ -6,7 +6,7 @@
 //! centered help overlay.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
@@ -23,9 +23,10 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{App, InputMode};
 use crate::data::{
     ArrowPosition, BorderStyle, CanvasMarker, Edge, EdgeFlow, LabelMode,
-    LabelPosition, Node, NodeStyle,
+    LabelPosition, Node, NodeStyle, PathDirection,
 };
 use crate::drawer;
+use crate::path::Hop;
 use crate::physics::worker_threads;
 use crate::query::{CompiledGroups, resolve_group_color};
 use crate::raster::{BrailleRaster, DotPainter};
@@ -140,6 +141,9 @@ impl Hasher for Fnv {
         self.0 = h;
     }
 }
+
+/// FNV-hashed set for small per-frame lookups.
+type FnvSet<T> = HashSet<T, BuildHasherDefault<Fnv>>;
 
 /// Group name to theme color, resolved once per distinct group per frame.
 type GroupCache<'n> = HashMap<Option<&'n str>, Color, BuildHasherDefault<Fnv>>;
@@ -397,6 +401,8 @@ fn build_bottom_left_line(
 ) -> Line<'static> {
     if let Some(line) = hovered_edge_line(app, bg) {
         line
+    } else if let Some(line) = path_line(app, bg) {
+        line
     } else if let Some(idx) = app.focus_node() {
         let node = &app.graph.nodes[idx];
         let dot_color = if app.hover_or_selected_is_active(idx) {
@@ -483,6 +489,68 @@ fn build_bottom_right_line(
     Line::from(spans)
 }
 
+/// Path nodes listed in full in the footer; longer paths elide the middle.
+const PATH_FOOTER_NODES: usize = 6;
+
+/// Describes the `P` path view for the footer: the hop chain, a missing
+/// path, or the anchor awaiting a target. `None` without a path view.
+fn path_line(app: &App, bg: Color) -> Option<Line<'static>> {
+    let view = app.path.as_ref()?;
+    let label = |i: usize| app.graph.nodes[i].label.clone();
+    let color = Style::new().fg(app.theme.path).bg(bg);
+    let text = Style::new().fg(app.theme.fg).bg(bg);
+    let dim = Style::new().fg(app.theme.dim).bg(bg);
+    let mut spans = vec![Span::styled(" ⤳ ", color)];
+    match (view.to, &view.path) {
+        (Some(_), Some(path)) => {
+            let n = path.nodes.len();
+            let elide = n > PATH_FOOTER_NODES;
+            let half = PATH_FOOTER_NODES / 2;
+            for (k, &node) in path.nodes.iter().enumerate() {
+                if elide && k >= half && k < n - half {
+                    if k == half {
+                        spans.push(Span::styled(" … ", dim));
+                    }
+                    continue;
+                }
+                if k > 0 && !(elide && k == n - half) {
+                    let arrow = match path.hops[k - 1] {
+                        Hop::Forward => " → ",
+                        Hop::Backward => " ← ",
+                        Hop::Undirected => " — ",
+                    };
+                    spans.push(Span::styled(arrow, dim));
+                }
+                spans.push(Span::styled(label(node), text));
+            }
+            let hops = n - 1;
+            let plural = if hops == 1 { "" } else { "s" };
+            spans.push(Span::styled(format!(" · {hops} hop{plural}"), dim));
+            if path.ignored_direction {
+                spans.push(Span::styled(" · ignoring direction", dim));
+            }
+        }
+        (Some(to), None) => {
+            spans.push(Span::styled(
+                format!("no path {} ⇢ {}", label(view.from), label(to)),
+                text,
+            ));
+            if app.ui.path_direction == PathDirection::Directed {
+                spans.push(Span::styled(" (directed)", dim));
+            }
+        }
+        (None, _) => {
+            spans.push(Span::styled(
+                format!("path from {}", label(view.from)),
+                text,
+            ));
+            spans.push(Span::styled(" · hover or select a target", dim));
+        }
+    }
+    spans.push(Span::styled(" · P clear ", dim));
+    Some(Line::from(spans))
+}
+
 /// Describes the hovered edge (`source → target · kind`) for the footer, or
 /// `None` when no edge is hovered.
 fn hovered_edge_line(app: &App, bg: Color) -> Option<Line<'static>> {
@@ -553,18 +621,100 @@ struct CanvasOpts {
 enum Pass {
     /// World-space background dot grid.
     Grid,
-    /// Edge lines of one tier (`true` = focused).
-    Lines(bool),
-    /// Arrowheads and flow particles of one tier (`true` = focused).
-    Markers(bool),
+    /// Edge lines of one tier.
+    Lines(Tier),
+    /// Arrowheads and flow particles of one tier.
+    Markers(Tier),
     /// [`NodeStyle::Disc`] nodes.
     DiscNodes,
     /// Diagnostic badges beside nodes.
     Badges,
 }
 
-/// Sorts visible, on-screen edges into resting and focused tiers with
-/// their trimmed geometry and colors.
+/// Edge draw tiers, bottom to top.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// Edges with no emphasis.
+    Resting,
+    /// Edges on the `P` path.
+    Path,
+    /// Edges touching the focused node, or hovered.
+    Focused,
+}
+
+/// Edge draw items split by [`Tier`].
+#[derive(Default)]
+struct Tiers {
+    /// [`Tier::Resting`] edges.
+    resting: Vec<EdgeDraw>,
+    /// [`Tier::Path`] edges.
+    path: Vec<EdgeDraw>,
+    /// [`Tier::Focused`] edges.
+    focused: Vec<EdgeDraw>,
+}
+
+impl Tiers {
+    /// Appends `other`'s edges after this one's, tier by tier.
+    fn extend(&mut self, other: Tiers) {
+        self.resting.extend(other.resting);
+        self.path.extend(other.path);
+        self.focused.extend(other.focused);
+    }
+
+    /// Edges of `tier`.
+    fn get(&self, tier: Tier) -> &[EdgeDraw] {
+        match tier {
+            Tier::Resting => &self.resting,
+            Tier::Path => &self.path,
+            Tier::Focused => &self.focused,
+        }
+    }
+}
+
+/// Nodes and edges of the active `P` path view.
+#[derive(Default)]
+struct PathMarks {
+    /// Anchor and (once chosen) target.
+    ends: Option<(usize, Option<usize>)>,
+    /// Path nodes, including both ends.
+    nodes: FnvSet<usize>,
+    /// Path edges as `(min, max)` node pairs.
+    edges: FnvSet<(usize, usize)>,
+    /// Whether a target is chosen, so the path takes over emphasis.
+    shown: bool,
+}
+
+impl PathMarks {
+    /// Collects the path view's nodes and edges.
+    fn new(app: &App) -> Self {
+        let mut marks = Self::default();
+        let Some(view) = &app.path else {
+            return marks;
+        };
+        marks.ends = Some((view.from, view.to));
+        marks.nodes.insert(view.from);
+        if let Some(to) = view.to {
+            marks.nodes.insert(to);
+            marks.shown = true;
+        }
+        if let Some(path) = &view.path {
+            marks.nodes.extend(path.nodes.iter().copied());
+            for w in path.nodes.windows(2) {
+                marks.edges.insert((w[0].min(w[1]), w[0].max(w[1])));
+            }
+        }
+        marks
+    }
+
+    /// Whether `i` is the path's anchor or target.
+    fn is_end(&self, i: usize) -> bool {
+        self.ends
+            .is_some_and(|(from, to)| i == from || to == Some(i))
+    }
+}
+
+/// Sorts visible, on-screen edges into resting, path, and focused tiers
+/// with their trimmed geometry and colors.
 struct EdgeClassifier<'a> {
     /// Application state being drawn.
     app: &'a App,
@@ -580,16 +730,24 @@ struct EdgeClassifier<'a> {
     dim_others: bool,
     /// LOD fade of resting edges toward `bg`.
     edge_fade: f32,
+    /// Active path view.
+    marks: &'a PathMarks,
 }
 
 impl EdgeClassifier<'_> {
-    /// Returns `(resting, focused)` draw items for `edges`, in order.
-    fn classify(&self, edges: &[Edge]) -> (Vec<EdgeDraw>, Vec<EdgeDraw>) {
+    /// Returns draw items for `edges` split by tier, in order.
+    fn classify(&self, edges: &[Edge]) -> Tiers {
         let app = self.app;
         let node_count = app.graph.nodes.len();
         let [left, right, bottom, top] = self.cull;
-        let mut resting = Vec::with_capacity(edges.len());
-        let mut focused = Vec::new();
+        let mut tiers = Tiers {
+            resting: Vec::with_capacity(edges.len()),
+            ..Tiers::default()
+        };
+        let on_path = |edge: &Edge| {
+            !self.marks.edges.is_empty()
+                && self.marks.edges.contains(&(edge.a, edge.b))
+        };
         for edge in edges {
             if edge.a >= node_count
                 || edge.b >= node_count
@@ -611,9 +769,18 @@ impl EdgeClassifier<'_> {
             let Some(geom) = edge_geometry(app, &self.consts, edge) else {
                 continue;
             };
+            let hovered = self.edge_hover == Some((edge.a, edge.b));
+            if !hovered && on_path(edge) {
+                tiers.path.push(EdgeDraw {
+                    geom,
+                    color: app.theme.path,
+                    incident: true,
+                });
+                continue;
+            }
             let incident = self.focus == Some(edge.a)
                 || self.focus == Some(edge.b)
-                || self.edge_hover == Some((edge.a, edge.b));
+                || hovered;
             let mut color =
                 edge_color(app, edge, self.focus, incident, self.dim_others);
             if !incident && self.edge_fade > 0.0 {
@@ -625,12 +792,12 @@ impl EdgeClassifier<'_> {
                 incident,
             };
             if incident {
-                focused.push(item);
+                tiers.focused.push(item);
             } else {
-                resting.push(item);
+                tiers.resting.push(item);
             }
         }
-        (resting, focused)
+        tiers
     }
 }
 
@@ -650,10 +817,10 @@ struct Frame<'a> {
     flow_t: f64,
     /// Background grid points.
     grid_points: Vec<(f64, f64)>,
-    /// Edges not touching the focus.
-    resting: Vec<EdgeDraw>,
-    /// Edges touching the focus or hovered.
-    focused: Vec<EdgeDraw>,
+    /// Edge draw items by tier.
+    tiers: Tiers,
+    /// Active path view.
+    marks: PathMarks,
     /// Enabled color-group rules.
     groups: CompiledGroups,
     /// Viewport `[left, right, bottom, top]` grown by the cull margin.
@@ -666,15 +833,19 @@ impl<'a> Frame<'a> {
         let (x_bounds, y_bounds) = app.camera.viewport_bounds(canvas_area);
         // A hovered edge takes over emphasis: just it and its two endpoints.
         let edge_hover = app.hovered_edge;
-        let focus = if edge_hover.is_some() {
+        // A shown path does too, highlighting just the path.
+        let marks = PathMarks::new(app);
+        let focus = if edge_hover.is_some() || marks.shown {
             None
         } else {
             app.focus_node()
         };
-        // Only a hovered or user-picked node (or a hovered edge) dims the
-        // rest of the graph; the host's active buffer is highlighted without
-        // greying everything out.
-        let dim_others = app.spotlight_node().is_some() || edge_hover.is_some();
+        // Only a hovered or user-picked node (or a hovered edge or path) dims
+        // the rest of the graph; the host's active buffer is highlighted
+        // without greying everything out.
+        let dim_others = app.spotlight_node().is_some()
+            || edge_hover.is_some()
+            || marks.shown;
         let (sub_x, sub_y) = app.ui.marker.sub_cells();
         let dot_res = (
             f64::from(canvas_area.width) * f64::from(sub_x),
@@ -703,13 +874,14 @@ impl<'a> Frame<'a> {
             edge_hover,
             dim_others,
             edge_fade,
+            marks: &marks,
         };
         let edges = &app.graph.edges;
         // Classifying is cheap per edge (most are culled when zoomed in), so
         // it needs more work per thread than painting to beat spawn costs.
         let per_thread = opts.par_min.max(1) * CHEAP_PAR_FACTOR;
         let threads = worker_threads(opts.threads, edges.len() / per_thread);
-        let (resting, focused) = if threads < 2 {
+        let tiers = if threads < 2 {
             classifier.classify(edges)
         } else {
             // Chunks concatenate in order, so tiers keep edge order.
@@ -726,14 +898,11 @@ impl<'a> Frame<'a> {
                     .map(|h| h.join().expect("edge classify thread panicked"))
                     .collect()
             });
-            let mut resting =
-                Vec::with_capacity(parts.iter().map(|(r, _)| r.len()).sum());
-            let mut focused = Vec::new();
-            for (r, f) in parts {
-                resting.extend(r);
-                focused.extend(f);
+            let mut tiers = Tiers::default();
+            for part in parts {
+                tiers.extend(part);
             }
-            (resting, focused)
+            tiers
         };
 
         Self {
@@ -744,8 +913,8 @@ impl<'a> Frame<'a> {
             dot_res,
             flow_t: opts.flow_t,
             grid_points: compute_grid_points(app, x_bounds, y_bounds),
-            resting,
-            focused,
+            tiers,
+            marks,
             groups: CompiledGroups::new(&app.groups),
             cull,
         }
@@ -764,18 +933,20 @@ impl<'a> Frame<'a> {
 
     /// Layer passes in draw order, below classic nodes and labels.
     ///
-    /// Edges render in two tiers (resting, then focused on top), each split
-    /// into a line layer and a marker layer (arrowheads + flow particles).
-    /// Braille cells carry one foreground color and later layers replace
-    /// whole cells, so focused edges and markers stay crisp instead of
-    /// tinting, or being recolored by, crossing lines.
-    fn edge_passes() -> [Pass; 5] {
+    /// Edges render in three tiers (resting, path, then focused on top),
+    /// each split into a line layer and a marker layer (arrowheads + flow
+    /// particles). Braille cells carry one foreground color and later layers
+    /// replace whole cells, so emphasized edges and markers stay crisp
+    /// instead of tinting, or being recolored by, crossing lines.
+    fn edge_passes() -> [Pass; 7] {
         [
             Pass::Grid,
-            Pass::Lines(false),
-            Pass::Markers(false),
-            Pass::Lines(true),
-            Pass::Markers(true),
+            Pass::Lines(Tier::Resting),
+            Pass::Markers(Tier::Resting),
+            Pass::Lines(Tier::Path),
+            Pass::Markers(Tier::Path),
+            Pass::Lines(Tier::Focused),
+            Pass::Markers(Tier::Focused),
         ]
     }
 
@@ -801,7 +972,9 @@ impl<'a> Frame<'a> {
                     app.theme.node_color(None, node.group.as_deref())
                 })
             });
-        if Some(i) == self.focus {
+        if self.marks.nodes.contains(&i) {
+            app.theme.path
+        } else if Some(i) == self.focus {
             app.theme.accent2
         } else if node.active {
             app.theme.accent
@@ -828,16 +1001,16 @@ impl<'a> Frame<'a> {
                 }
                 !self.grid_points.is_empty()
             }
-            Pass::Lines(focused) => {
-                let tier = self.tier(focused);
-                for item in tier {
+            Pass::Lines(tier) => {
+                let items = self.tiers.get(tier);
+                for item in items {
                     draw_edge_line(d, app, item);
                 }
-                !tier.is_empty()
+                !items.is_empty()
             }
-            Pass::Markers(focused) => {
+            Pass::Markers(tier) => {
                 let mut marked = false;
-                for item in self.tier(focused) {
+                for item in self.tiers.get(tier) {
                     marked |= draw_edge_markers(
                         d,
                         app,
@@ -865,7 +1038,8 @@ impl<'a> Frame<'a> {
             if app.is_visible(i) && self.near_view(i, app.node_visual_radius(i))
             {
                 let color = self.node_color(i, node, &mut cache);
-                draw_disc_node(d, app, i, color, self.focus, self.dot_res);
+                let ring = Some(i) == self.focus || self.marks.is_end(i);
+                draw_disc_node(d, app, i, color, ring, self.dot_res);
             }
         }
     }
@@ -880,7 +1054,7 @@ impl<'a> Frame<'a> {
     ) -> bool {
         let app = self.app;
         let (len, per_thread) = match pass {
-            Pass::Lines(focused) => (self.tier(focused).len(), 1),
+            Pass::Lines(tier) => (self.tiers.get(tier).len(), 1),
             Pass::DiscNodes => (app.graph.nodes.len(), CHEAP_PAR_FACTOR),
             _ => (0, 1),
         };
@@ -890,23 +1064,14 @@ impl<'a> Frame<'a> {
             return self.run(pass, raster);
         }
         paint_parallel(raster, len, threads, |part, range| match pass {
-            Pass::Lines(focused) => {
-                for item in &self.tier(focused)[range] {
+            Pass::Lines(tier) => {
+                for item in &self.tiers.get(tier)[range] {
                     draw_edge_line(part, app, item);
                 }
             }
             _ => self.disc_nodes(part, range),
         });
         true
-    }
-
-    /// Edges of the focused (`true`) or resting tier.
-    fn tier(&self, focused: bool) -> &[EdgeDraw] {
-        if focused {
-            &self.focused
-        } else {
-            &self.resting
-        }
     }
 
     /// Draws diagnostic badges just outside each node. Returns `true` if
@@ -996,13 +1161,13 @@ impl<'a> Frame<'a> {
                     color: app.theme.halo,
                 });
             }
-            if Some(i) == focus {
+            if Some(i) == focus || self.marks.is_end(i) {
                 let halo_r = rf * f64::from(app.ui.focus_halo_ratio.max(1.05));
                 ctx.draw(&Circle {
                     x: xf,
                     y: yf,
                     radius: halo_r,
-                    color: mix(app.theme.accent2, app.theme.bg, 0.35),
+                    color: mix(color, app.theme.bg, 0.35),
                 });
             }
 
@@ -1168,6 +1333,7 @@ fn render_canvas_with(
                 (x_bounds, y_bounds),
                 frame.focus,
                 frame.edge_hover,
+                &frame.marks,
             );
         });
 
@@ -1525,7 +1691,7 @@ fn draw_disc_node<D: DotPainter>(
     app: &App,
     idx: usize,
     color: Color,
-    focus: Option<usize>,
+    ring: bool,
     dot_res: (f64, f64),
 ) {
     let node = &app.graph.nodes[idx];
@@ -1553,7 +1719,7 @@ fn draw_disc_node<D: DotPainter>(
     }
     .raster(d);
 
-    if Some(idx) == focus || node.active {
+    if ring || node.active {
         let ring = r + dot * DISC_RING_GAP_DOTS;
         Disc {
             x,
@@ -1792,6 +1958,7 @@ fn draw_labels_layer(
     (x_bounds, y_bounds): ([f64; 2], [f64; 2]),
     focus: Option<usize>,
     edge_hover: Option<(usize, usize)>,
+    marks: &PathMarks,
 ) {
     let label_dim = mix(app.theme.fg, app.theme.bg, app.theme.label_dim_factor);
     let aspect = app.camera.aspect_ratio();
@@ -1811,11 +1978,16 @@ fn draw_labels_layer(
         let is_edge_end = edge_hover.is_some_and(|(a, b)| i == a || i == b);
         let is_neighbor = focus.is_some_and(|f| app.graph.are_neighbors(f, i));
         let is_hub = node.degree >= app.graph.hub_threshold;
+        let on_path = marks.nodes.contains(&i);
+        let path_end = on_path && marks.is_end(i);
         let visible = match app.label_mode {
             LabelMode::All => true,
-            LabelMode::FocusOnly => is_focus || is_edge_end || node.active,
+            LabelMode::FocusOnly => {
+                is_focus || is_edge_end || node.active || on_path
+            }
             LabelMode::Auto => {
                 is_focus
+                    || on_path
                     || is_edge_end
                     || is_neighbor
                     || node.active
@@ -1871,10 +2043,14 @@ fn draw_labels_layer(
             continue;
         }
 
-        let style = if is_focus {
+        let style = if path_end {
+            Style::new().fg(app.theme.path).add_modifier(Modifier::BOLD)
+        } else if is_focus {
             Style::new()
                 .fg(app.theme.accent2)
                 .add_modifier(Modifier::BOLD)
+        } else if on_path {
+            Style::new().fg(app.theme.path)
         } else if is_edge_end {
             Style::new().fg(app.theme.fg).add_modifier(Modifier::BOLD)
         } else if node.active {
@@ -1885,9 +2061,9 @@ fn draw_labels_layer(
             Style::new().fg(label_dim)
         };
 
-        let tier = if is_focus || is_edge_end {
+        let tier = if is_focus || is_edge_end || path_end {
             4
-        } else if node.active {
+        } else if node.active || on_path {
             3
         } else if is_neighbor {
             2
@@ -2077,7 +2253,7 @@ fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
     let max_w = area.width.saturating_sub(2);
     let max_h = area.height.saturating_sub(2);
     let popup_w = max_w.min(60);
-    let popup_h = max_h.min(19);
+    let popup_h = max_h.min(20);
     if popup_w < 8 || popup_h < 5 {
         return;
     }
@@ -2122,6 +2298,7 @@ fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
         entry("/  (Tab / S-Tab)", "Search nodes (cycle matches)"),
         entry("c", "Toggle control drawer"),
         entry("p / L / g", "Pin / label mode / toggle grid"),
+        entry("P", "Path from node to hover / selection"),
         entry("r / R", "Reheat physics / re-scatter"),
         entry("? / q / Esc", "Toggle help / quit"),
     ];
@@ -2310,10 +2487,64 @@ mod tests {
                         let e = &app.graph.edges[4];
                         (e.a, e.b)
                     });
+                    // A path across clusters, with a hovered path edge.
+                    app.path = None;
+                    if opts == 3 {
+                        app.hovered = Some(2);
+                        app.toggle_path();
+                        app.hovered = Some(200);
+                        app.refresh_path();
+                        app.hovered = None;
+                        let p = app.path.as_ref().and_then(|v| v.path.clone());
+                        let p = p.expect("clusters are connected");
+                        let (a, b) = (p.nodes[0], p.nodes[1]);
+                        app.hovered_edge = Some((a.min(b), a.max(b)));
+                    }
                     check(&app, &format!("{style:?} zoom {zoom} opts {opts}"));
                 }
             }
         }
+    }
+
+    /// Verifies a path view colors its edges and nodes with `theme.path`,
+    /// dims the rest, and lists the hop chain in the footer.
+    #[test]
+    fn renders_path_view() {
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                { "id": "a", "label": "alpha" },
+                { "id": "b", "label": "beta" },
+                { "id": "c", "label": "gamma" },
+                { "id": "d", "label": "delta" },
+            ],
+            "edges": [
+                { "source": "a", "target": "b", "directed": true },
+                { "source": "b", "target": "c" },
+                { "source": "c", "target": "d" },
+            ],
+            "config": { "theme": { "path": "#ff00ff" } },
+        }))
+        .expect("valid graph");
+        let mut app = App::new(input, false);
+        app.ui.show_border = false;
+        app.hovered = Some(0);
+        app.toggle_path();
+        app.hovered = Some(2);
+        app.refresh_path();
+        app.hovered = None;
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let path = Color::Rgb(0xff, 0x00, 0xff);
+        let painted = buf
+            .content()
+            .iter()
+            .filter(|c| c.fg == path && c.symbol() != " ")
+            .count();
+        assert!(painted > 10, "path drawn in theme.path ({painted} cells)");
+        let footer = row_text(&buf, 23);
+        assert!(footer.contains("alpha → beta — gamma"), "{footer}");
+        assert!(footer.contains("2 hops"), "{footer}");
+        let text = all_text(&buf);
+        assert!(text.contains("alpha") && text.contains("gamma"));
     }
 
     #[test]

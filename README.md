@@ -131,6 +131,7 @@ full Neovim manual via `:help graph`.
 | `c`                       | Toggle right-side control drawer (`1`-`5`, `[`/`]` switch tabs) |
 | `S` / `W`                 | Save drawer settings to `.graph.nvim.json` / global config      |
 | `p`                       | Pin / unpin focused node                                        |
+| `P`                       | Shortest path from the focused node to whatever you hover/select (`P`/`Esc` clear) |
 | `L`                       | Cycle label mode (`auto` -> `all` -> `focus`)                   |
 | `g`                       | Toggle background dot grid                                      |
 | `r` / `R`                 | Reheat physics / re-scatter unpinned nodes                      |

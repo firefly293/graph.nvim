@@ -13,9 +13,10 @@ use crate::camera::Camera;
 use crate::data::{
     Edge, EdgeFlow, EngineCommand, EngineEvent, FilterConfig, Graph,
     GraphConfig, GraphInput, GroupRule, LabelMode, NodeAction, NodeStyle,
-    ProviderMeta, UiConfig, merge_json,
+    PathDirection, ProviderMeta, UiConfig, merge_json,
 };
 use crate::drawer::{self, DrawerState};
+use crate::path::{Path, shortest_path};
 use crate::physics::Simulation;
 use crate::query::compute_visibility;
 use crate::rng::Rng;
@@ -45,6 +46,28 @@ const LOD_MIN_NODE_SCALE: f32 = 0.3;
 
 /// Fraction of [`App::node_radius`] used when drawing [`NodeStyle::Disc`].
 pub(crate) const DISC_RADIUS_SCALE: f32 = 0.75;
+
+/// Active `P` path view: a shortest path from an anchor node to the last
+/// hovered or selected node.
+#[derive(Debug, Clone, Default)]
+pub struct PathView {
+    /// Anchor node ID (stable across graph rebuilds).
+    from_id: String,
+    /// Target node ID, once one has been hovered or selected.
+    to_id: Option<String>,
+    /// Resolved anchor index.
+    pub from: usize,
+    /// Resolved, visible target index.
+    pub to: Option<usize>,
+    /// Shortest path from `from` to `to`, `None` when unreachable.
+    pub path: Option<Path>,
+    /// Selection seen at the last refresh, so a new selection retargets.
+    last_selected: Option<usize>,
+    /// Inputs of the cached `path`.
+    key: Option<(usize, usize, PathDirection)>,
+    /// Whether the graph or visibility changed since `path` was computed.
+    dirty: bool,
+}
 
 /// Active keyboard input mode for the interactive graph viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -139,6 +162,8 @@ pub struct App {
     /// Mean world length of visible edges, refreshed after physics steps and
     /// graph changes; drives [`Self::zoom_detail`].
     pub(crate) edge_len: f32,
+    /// Active `P` path view.
+    pub path: Option<PathView>,
 }
 
 /// Returns `true` if `(column, row)` lies strictly within `area`.
@@ -219,6 +244,7 @@ impl App {
             pan_target: None,
             last_tick: Instant::now(),
             edge_len: 0.0,
+            path: None,
         };
         app.refresh_edge_len();
         app
@@ -235,6 +261,10 @@ impl App {
         let anchor = self.selected.or_else(|| self.graph.active_node());
         self.visible = compute_visibility(&self.graph, &self.filters, anchor);
         self.refresh_edge_len();
+        if let Some(view) = &mut self.path {
+            view.dirty = true;
+        }
+        self.refresh_path();
         if let Some(h) = self.hovered
             && !self.is_visible(h)
         {
@@ -591,8 +621,82 @@ impl App {
         }
     }
 
+    /// Starts a path view anchored at the focused node, or clears the
+    /// active one.
+    pub fn toggle_path(&mut self) {
+        if self.path.take().is_some() {
+            return;
+        }
+        let Some(from) = self.focus_node() else {
+            return;
+        };
+        self.path = Some(PathView {
+            from_id: self.graph.nodes[from].id.clone(),
+            from,
+            last_selected: self.selected,
+            dirty: true,
+            ..PathView::default()
+        });
+        self.refresh_path();
+    }
+
+    /// Retargets the path view at a newly hovered or selected node and
+    /// recomputes the path when its inputs change.
+    pub fn refresh_path(&mut self) {
+        let Some(view) = self.path.as_mut() else {
+            return;
+        };
+        let visible = &self.visible;
+        let shown = |i: usize| visible.get(i).copied().unwrap_or(true);
+        let index = &self.graph.id_to_index;
+        let Some(from) =
+            index.get(&view.from_id).copied().filter(|&i| shown(i))
+        else {
+            self.path = None;
+            return;
+        };
+        view.from = from;
+        let picked = if self.selected != view.last_selected {
+            view.last_selected = self.selected;
+            self.selected
+        } else {
+            None
+        };
+        if let Some(target) =
+            self.hovered.or(picked).filter(|&i| i != from && shown(i))
+        {
+            view.to_id = Some(self.graph.nodes[target].id.clone());
+        }
+        view.to = view
+            .to_id
+            .as_deref()
+            .and_then(|id| index.get(id).copied())
+            .filter(|&i| i != from && shown(i));
+        let key = view.to.map(|to| (from, to, self.ui.path_direction));
+        if key == view.key && !view.dirty {
+            return;
+        }
+        view.key = key;
+        view.dirty = false;
+        view.path = view.to.and_then(|to| {
+            shortest_path(
+                &self.graph,
+                &self.visible,
+                from,
+                to,
+                self.ui.path_direction,
+            )
+        });
+    }
+
     /// Processes a terminal key event according to the active [`InputMode`].
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.handle_key_inner(key);
+        self.refresh_path();
+    }
+
+    /// Handles `key` (see [`Self::handle_key`]).
+    fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -630,6 +734,12 @@ impl App {
 
     /// Processes a terminal mouse event for drawer, hover, drag, pan, and zoom.
     pub fn handle_mouse(&mut self, event: MouseEvent) {
+        self.handle_mouse_inner(event);
+        self.refresh_path();
+    }
+
+    /// Handles `event` (see [`Self::handle_mouse`]).
+    fn handle_mouse_inner(&mut self, event: MouseEvent) {
         if drawer::handle_mouse(self, event) {
             return;
         }
@@ -790,10 +900,13 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => {
                 if !self.query.is_empty() {
                     self.clear_search();
+                } else if self.path.is_some() {
+                    self.path = None;
                 } else {
                     self.quit();
                 }
             }
+            KeyCode::Char('P') => self.toggle_path(),
             KeyCode::Char('/') => {
                 self.mode = InputMode::Search;
                 self.clear_search();
@@ -890,6 +1003,10 @@ impl App {
     pub fn apply_command(&mut self, cmd: EngineCommand) {
         self.apply_command_inner(cmd);
         self.refresh_edge_len();
+        if let Some(view) = &mut self.path {
+            view.dirty = true;
+        }
+        self.refresh_path();
     }
 
     /// Applies `cmd` (see [`Self::apply_command`]).
@@ -1399,6 +1516,68 @@ mod tests {
     /// Constructs a press [`KeyEvent`] with no extra modifiers.
     fn key_press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Verifies `P` anchors a path at the focused node, follows hover and
+    /// new selections, keeps its target when hover leaves, recomputes on
+    /// direction changes and hidden nodes, and clears with `P` or `Esc`.
+    #[test]
+    fn path_view_follows_hover_and_selection() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a" }, { "id": "b" }, { "id": "c" }, { "id": "d" }
+                ],
+                "edges": [
+                    { "source": "a", "target": "b", "directed": true },
+                    { "source": "b", "target": "c", "directed": true },
+                    { "source": "d", "target": "c", "directed": true }
+                ]
+            }),
+            true,
+        );
+        let ids = |app: &App| -> Option<Vec<String>> {
+            let path = app.path.as_ref()?.path.as_ref()?;
+            Some(
+                path.nodes
+                    .iter()
+                    .map(|&i| app.graph.nodes[i].id.clone())
+                    .collect(),
+            )
+        };
+        app.hovered = Some(0);
+        app.handle_key(key_press(KeyCode::Char('P')));
+        assert!(app.path.is_some() && ids(&app).is_none());
+
+        app.hovered = Some(2);
+        app.refresh_path();
+        assert_eq!(ids(&app).expect("a reaches c"), ["a", "b", "c"]);
+        app.hovered = None;
+        app.refresh_path();
+        assert!(ids(&app).is_some(), "target sticks after hover leaves");
+
+        // A new selection retargets: a -> d needs to go against c <- d.
+        app.selected = Some(3);
+        app.refresh_path();
+        let view = app.path.as_ref().expect("view");
+        let path = view.path.as_ref().expect("auto falls back");
+        assert!(path.ignored_direction);
+        app.ui.path_direction = PathDirection::Directed;
+        app.handle_key(key_press(KeyCode::Char('x')));
+        assert!(app.path.as_ref().expect("view").path.is_none());
+
+        app.ui.path_direction = PathDirection::Any;
+        app.filters.query = "-b".into();
+        app.recompute_visibility();
+        assert!(ids(&app).is_none(), "hidden b disconnects a");
+
+        app.handle_key(key_press(KeyCode::Esc));
+        assert!(app.path.is_none());
+        assert!(!app.should_quit, "Esc clears the path before quitting");
+        app.hovered = Some(1);
+        app.handle_key(key_press(KeyCode::Char('P')));
+        app.handle_key(key_press(KeyCode::Char('P')));
+        assert!(app.path.is_none());
     }
 
     /// Constructs a [`MouseEvent`] with empty modifiers.
