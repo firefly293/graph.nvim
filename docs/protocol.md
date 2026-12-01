@@ -360,6 +360,26 @@ reverse, since mutual links merge into one edge).
 }
 ```
 
+### 5.1c `path_action`
+
+Emitted by `Q` while a `P` path is shown. `nodes` run from anchor to target;
+`hops[i]` describes `nodes[i] -> nodes[i + 1]`: its edge `kind` and
+`direction` (`"forward"` along a directed edge, `"backward"` against it, or
+`"undirected"`). Hosts typically search each hop's referencing side (the next
+node for backward hops) and list the results in order. Unless `--keep-open`
+is set, the engine exits afterwards.
+
+```json
+{
+    "event": "path_action",
+    "nodes": [
+        { "id": "lua/a.lua", "label": "a.lua", "metadata": { "path": "/repo/lua/a.lua" } },
+        { "id": "lua/b.lua", "label": "b.lua", "metadata": { "path": "/repo/lua/b.lua" } }
+    ],
+    "hops": [{ "kind": "import", "direction": "forward" }]
+}
+```
+
 ### 5.2 `save_config`
 
 Emitted from the control drawer (`S` project scope, `W` global scope) so the

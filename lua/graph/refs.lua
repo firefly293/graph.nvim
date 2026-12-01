@@ -262,4 +262,140 @@ function M.present(refs, opts)
     end)
 end
 
+--- Quickfix entry pointing at node `node` (its file, at its line when
+--- known), or a text-only entry when the node has no file.
+---@param node table Path node (`id`, `label`, `metadata`).
+---@param text string
+---@return table
+local function node_item(node, text)
+    local meta = type(node.metadata) == "table" and node.metadata or {}
+    if type(meta.path) ~= "string" or meta.path == "" then
+        return { text = text, valid = 0 }
+    end
+    return {
+        filename = meta.path,
+        lnum = type(meta.line) == "number" and meta.line or 1,
+        col = type(meta.col) == "number" and meta.col or 1,
+        text = text,
+    }
+end
+
+--- Builds quickfix items walking a `path_action` event: for each hop, where
+--- one node references the next (the first reference, or all of them with
+--- `path_quickfix.references = "all"`), falling back to the hop's starting
+--- node when none is found, then the target node itself.
+---@param session table Active graph session.
+---@param ev table Decoded `path_action` event.
+---@return table[] items Quickfix items.
+---@return string title Quickfix title.
+function M.path_items(session, ev)
+    local nodes = type(ev.nodes) == "table" and ev.nodes or {}
+    local hops = type(ev.hops) == "table" and ev.hops or {}
+    if #nodes == 0 then
+        return {}, "graph path"
+    end
+    local cfg = session.cfg and session.cfg.path_quickfix or {}
+    local all = cfg.references == "all"
+    local function name(node)
+        return node.label or node.id or "?"
+    end
+    local function meta(node)
+        return type(node.metadata) == "table" and node.metadata or {}
+    end
+
+    local items = {}
+    for i = 1, #nodes - 1 do
+        local from, to = nodes[i], nodes[i + 1]
+        local hop = type(hops[i]) == "table" and hops[i] or {}
+        -- A backward hop is referenced from the next node's side.
+        local src, dst = from, to
+        if hop.direction == "backward" then
+            src, dst = to, from
+        end
+        local label = string.format("%s → %s", name(from), name(to))
+        if type(hop.kind) == "string" and hop.kind ~= "" then
+            label = label .. " · " .. hop.kind
+        end
+        local found = M.find(session, {
+            source = src.id,
+            target = dst.id,
+            kind = hop.kind,
+            source_metadata = meta(src),
+            target_metadata = meta(dst),
+        })
+        if #found == 0 then
+            table.insert(
+                items,
+                node_item(from, label .. " (no reference found)")
+            )
+        end
+        for k, ref in ipairs(found) do
+            if k > 1 and not all then
+                break
+            end
+            table.insert(items, {
+                filename = ref.path,
+                lnum = ref.lnum,
+                col = ref.col,
+                text = string.format("%s  [%s]", ref.text, label),
+            })
+        end
+    end
+    local last = nodes[#nodes]
+    table.insert(items, node_item(last, name(last) .. " (target)"))
+
+    local hop_count = #nodes - 1
+    local title = string.format(
+        "graph path: %s → %s (%d hop%s)",
+        name(nodes[1]),
+        name(last),
+        hop_count,
+        hop_count == 1 and "" or "s"
+    )
+    return items, title
+end
+
+---@class GraphPathPresentOpts
+---@field title string Quickfix title.
+---@field origin? integer Window to open files from.
+---@field open? boolean Open the quickfix window (default `true`).
+
+--- Fills the quickfix list with path `items`, opens the quickfix window,
+--- and jumps to the first entry with a file.
+---@param items table[]
+---@param opts GraphPathPresentOpts
+function M.present_path(items, opts)
+    local first
+    for i, item in ipairs(items) do
+        if item.filename then
+            first = i
+            break
+        end
+    end
+    if not first then
+        vim.notify(
+            "graph.nvim: no files on " .. opts.title,
+            vim.log.levels.INFO
+        )
+        return
+    end
+    vim.fn.setqflist({}, " ", {
+        title = opts.title,
+        items = items,
+        idx = first,
+    })
+    local item = items[first]
+    window_mod.open_file(opts.origin, item.filename, "open", {
+        line = item.lnum,
+        col = item.col,
+    })
+    if opts.open ~= false then
+        local win = vim.api.nvim_get_current_win()
+        vim.cmd("botright copen")
+        if vim.api.nvim_win_is_valid(win) then
+            vim.api.nvim_set_current_win(win)
+        end
+    end
+end
+
 return M

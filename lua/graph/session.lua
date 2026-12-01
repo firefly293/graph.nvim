@@ -247,6 +247,22 @@ local function handle_engine_event(session, ev)
         vim.schedule(function()
             refs_mod.present(refs, opts)
         end)
+    elseif ev.event == "path_action" then
+        local items, title = refs_mod.path_items(session, ev)
+        local opts = {
+            title = title,
+            origin = session.win_handle.origin_win,
+            open = not (
+                session.cfg.path_quickfix
+                and session.cfg.path_quickfix.open == false
+            ),
+        }
+        if not session.keep_open then
+            cleanup_session(session)
+        end
+        vim.schedule(function()
+            refs_mod.present_path(items, opts)
+        end)
     elseif ev.event == "save_config" then
         local scope = ev.scope == "global" and "global" or "project"
         local extra = nil
@@ -1008,5 +1024,8 @@ end
 function M.stop()
     cleanup_session(active_session)
 end
+
+-- Exposed for tests.
+M._handle_engine_event = handle_engine_event
 
 return M

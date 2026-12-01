@@ -950,6 +950,164 @@ test("edge references resolve per provider and navigate", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("path quickfix walks references hop by hop", function()
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.setqflist({}, "f")
+    local refs = require("graph.refs")
+    local dir = vim.fn.tempname()
+    -- a -> b <- c, where b also imports c (a mutual edge walked backwards
+    -- must prefer c's reference); d mentions nobody; ghost has no file.
+    write_file(dir .. "/lua/a.lua", table.concat({
+        "local x = 1",
+        'local b = require("b")',
+        'local again = require("b")',
+    }, "\n"))
+    write_file(dir .. "/lua/b.lua", 'local c = require("c")\nreturn {}\n')
+    write_file(dir .. "/lua/c.lua", '-- c\nlocal b = require("b")\n')
+    write_file(dir .. "/lua/d.lua", "return 1\n")
+    local project = require("graph.providers.project")
+    project.scan({ root = dir })
+    local cfg = vim.deepcopy(require("graph.config").get())
+    local session = { root = dir, provider = project, cfg = cfg }
+    local function node(id, extra)
+        local meta = { path = dir .. "/" .. id }
+        for k, v in pairs(extra or {}) do
+            meta[k] = v
+        end
+        return {
+            id = id,
+            label = vim.fn.fnamemodify(id, ":t"),
+            metadata = meta,
+        }
+    end
+    local function show(items)
+        local out = {}
+        for _, it in ipairs(items) do
+            local where = "-"
+            if it.filename then
+                local tail = vim.fn.fnamemodify(it.filename, ":t")
+                where = tail .. ":" .. it.lnum
+            end
+            table.insert(out, where .. " " .. it.text)
+        end
+        return table.concat(out, "\n")
+    end
+    local ev = {
+        event = "path_action",
+        nodes = { node("lua/a.lua"), node("lua/b.lua"), node("lua/c.lua") },
+        hops = {
+            { kind = "import", direction = "forward" },
+            { kind = "import", direction = "backward" },
+        },
+    }
+
+    -- First reference per hop; the backward hop is found in c.lua.
+    local items, title = refs.path_items(session, ev)
+    assert(title == "graph path: a.lua → c.lua (2 hops)", title)
+    local want = table.concat({
+        'a.lua:2 local b = require("b")  [a.lua → b.lua · import]',
+        'c.lua:2 local b = require("b")  [b.lua → c.lua · import]',
+        "c.lua:1 c.lua (target)",
+    }, "\n")
+    assert(show(items) == want, "first refs:\n" .. show(items))
+    assert(items[1].col == 7, "column at the referenced name")
+
+    -- Every reference per hop.
+    session.cfg.path_quickfix.references = "all"
+    items = refs.path_items(session, ev)
+    assert(#items == 5, "all refs:\n" .. show(items))
+    assert(items[2].lnum == 3 and items[2].filename:match("a%.lua$"))
+    session.cfg.path_quickfix.references = "first"
+
+    -- Missing references fall back to the hop's node (at its line); nodes
+    -- without a file become text-only entries that :cnext skips.
+    local odd = {
+        event = "path_action",
+        nodes = {
+            node("lua/d.lua", { line = 1 }),
+            { id = "ghost", label = "Ghost" },
+            node("lua/b.lua"),
+        },
+        hops = { { direction = "undirected" }, { direction = "forward" } },
+    }
+    items, title = refs.path_items(session, odd)
+    assert(title == "graph path: d.lua → b.lua (2 hops)", title)
+    want = table.concat({
+        "d.lua:1 d.lua → Ghost (no reference found)",
+        "- Ghost → b.lua (no reference found)",
+        "b.lua:1 b.lua (target)",
+    }, "\n")
+    assert(show(items) == want, "fallbacks:\n" .. show(items))
+    assert(items[2].valid == 0)
+    assert(#refs.path_items(session, { nodes = {} }) == 0)
+
+    -- Presentation: list filled, first file opened at its reference, the
+    -- quickfix window opened without stealing focus, :cnext walks on.
+    items, title = refs.path_items(session, ev)
+    local origin = vim.api.nvim_get_current_win()
+    refs.present_path(items, { title = title, origin = origin })
+    local qf = vim.fn.getqflist({ title = 1, size = 1, idx = 1, winid = 1 })
+    assert(qf.title == title and qf.size == 3 and qf.idx == 1)
+    assert(qf.winid ~= 0, "quickfix window opened")
+    assert(vim.api.nvim_get_current_win() ~= qf.winid, "focus stays on code")
+    assert(vim.fn.expand("%:t") == "a.lua" and vim.fn.line(".") == 2)
+    vim.cmd("cnext")
+    assert(vim.fn.expand("%:t") == "c.lua" and vim.fn.line(".") == 2)
+    vim.cmd("cclose")
+
+    -- Nothing to open: notify, leave the list alone, no window.
+    local notified
+    local orig_notify = vim.notify
+    vim.notify = function(msg)
+        notified = msg
+    end
+    refs.present_path({ { text = "x", valid = 0 } }, { title = "t" })
+    vim.notify = orig_notify
+    assert(notified and notified:match("no files"), tostring(notified))
+    assert(vim.fn.getqflist({ title = 1 }).title == title)
+
+    -- End to end through the session's engine event handler.
+    vim.fn.setqflist({}, "f")
+    vim.cmd("silent! %bwipeout!")
+    local handle = require("graph.session")._handle_engine_event
+    handle({
+        root = dir,
+        provider = project,
+        cfg = session.cfg,
+        keep_open = true,
+        win_handle = { origin_win = vim.api.nvim_get_current_win() },
+    }, ev)
+    assert(
+        vim.wait(1000, function()
+            return vim.fn.getqflist({ size = 1 }).size == 3
+        end),
+        "handler filled quickfix"
+    )
+    assert(vim.fn.getqflist({ title = 1 }).title == title)
+    assert(vim.fn.getqflist({ winid = 1 }).winid ~= 0)
+    vim.cmd("cclose")
+
+    -- path_quickfix.open = false fills the list without opening it.
+    session.cfg.path_quickfix.open = false
+    handle({
+        root = dir,
+        provider = project,
+        cfg = session.cfg,
+        keep_open = true,
+        win_handle = { origin_win = vim.api.nvim_get_current_win() },
+    }, odd)
+    local ok_wait = vim.wait(1000, function()
+        return vim.fn.getqflist({ size = 1 }).size == 3
+            and vim.fn.getqflist({ title = 1 }).title:match("d%.lua")
+    end)
+    assert(ok_wait, "handler replaced the list")
+    assert(vim.fn.getqflist({ winid = 1 }).winid == 0, "window stays closed")
+
+    vim.fn.setqflist({}, "f")
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(dir, "rf")
+end)
+
 --- Starts an in-process fake language server for the current buffer. Each
 --- `handlers[method](params)` returns the result for that request.
 ---@param root string

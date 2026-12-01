@@ -43,6 +43,10 @@ local M = {}
 ---@field multiple string With several references: "picker" (also fills
 ---quickfix), "quickfix" (fill quickfix, open first), or "first".
 
+---@class GraphPathQuickfixConfig
+---@field references string References per hop: "first" or "all".
+---@field open boolean Open the quickfix window after filling it.
+
 ---@class GraphConfig
 ---@field binary_path? string Explicit path to the graph-engine executable.
 ---@field provider string Default provider name, or `"auto"` to auto-detect.
@@ -50,6 +54,7 @@ local M = {}
 ---@field live GraphLiveConfig Live update and colorscheme sync behavior.
 ---@field project GraphProjectConfig Built-in code project scanner options.
 ---@field edge_action GraphEdgeActionConfig Edge click navigation behavior.
+---@field path_quickfix GraphPathQuickfixConfig `Q` path-to-quickfix behavior.
 ---@field lsp table Call-hierarchy graph (`:GraphCalls`) settings.
 ---@field engine table Pass-through config merged for graph-engine --config.
 
@@ -89,6 +94,10 @@ M.defaults = {
     },
     edge_action = {
         multiple = "picker",
+    },
+    path_quickfix = {
+        references = "first", -- "first" | "all"
+        open = true,
     },
     lsp = {
         direction = "both", -- "both" | "incoming" | "outgoing"

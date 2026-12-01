@@ -132,6 +132,7 @@ full Neovim manual via `:help graph`.
 | `S` / `W`                 | Save drawer settings to `.graph.nvim.json` / global config      |
 | `p`                       | Pin / unpin focused node                                        |
 | `P`                       | Shortest path from the focused node to whatever you hover/select (`P`/`Esc` clear) |
+| `Q`                       | Send the shown path to quickfix, one entry per hop (see below)  |
 | `L`                       | Cycle label mode (`auto` -> `all` -> `focus`)                   |
 | `g`                       | Toggle background dot grid                                      |
 | `r` / `R`                 | Reheat physics / re-scatter unpinned nodes                      |
@@ -260,6 +261,23 @@ mutual links:
 One reference jumps straight there. Several fill the quickfix list and open a
 `vim.ui.select` picker; set `edge_action = { multiple = "quickfix" }` (open the
 first, step with `:cnext`) or `"first"` to skip the picker.
+
+### Paths to quickfix
+
+With a path shown (`P`), `Q` turns it into a walkable trail: one quickfix
+entry per hop at the line where each node references the next (backward hops
+look in the next node's file), then the target. The quickfix window opens and
+the first reference is jumped to; `:cnext` steps along the chain.
+
+```lua
+path_quickfix = {
+    references = "first", -- or "all": every reference per hop
+    open = true, -- open the quickfix window
+},
+```
+
+Hops without a reference fall back to the hop's node (its file, or its line
+for symbols).
 
 ## Per-Project Config & Presets (`.graph.nvim.json`)
 

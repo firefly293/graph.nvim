@@ -11,6 +11,7 @@ use ratatui::symbols::Marker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::path::Hop;
 use crate::theme::{ThemeConfig, parse_hex_color};
 
 /// Controls which node labels are displayed on the canvas.
@@ -1049,6 +1050,26 @@ pub enum NodeAction {
     Select,
 }
 
+/// One node of a [`EngineEvent::PathAction`] path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathActionNode {
+    /// Node identifier.
+    pub id: String,
+    /// Node display label.
+    pub label: String,
+    /// Metadata attached to the node.
+    pub metadata: Value,
+}
+
+/// One hop of a [`EngineEvent::PathAction`] path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathActionHop {
+    /// Semantic kind of the hop's edge, if any.
+    pub kind: Option<String>,
+    /// How the hop follows its edge's direction.
+    pub direction: Hop,
+}
+
 /// Structured JSON event emitted by the engine on stdout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -1081,6 +1102,14 @@ pub enum EngineEvent {
         source_metadata: Value,
         /// Metadata of the target node.
         target_metadata: Value,
+    },
+    /// Emitted when the user sends the `P` path view to the host (`Q`), so
+    /// it can list where each node on the path references the next.
+    PathAction {
+        /// Path nodes from anchor to target.
+        nodes: Vec<PathActionNode>,
+        /// Hops `nodes[i] -> nodes[i + 1]`.
+        hops: Vec<PathActionHop>,
     },
     /// Emitted when the user requests persisting config changes.
     SaveConfig {

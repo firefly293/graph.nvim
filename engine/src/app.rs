@@ -13,7 +13,8 @@ use crate::camera::Camera;
 use crate::data::{
     Edge, EdgeFlow, EngineCommand, EngineEvent, FilterConfig, Graph,
     GraphConfig, GraphInput, GroupRule, LabelMode, NodeAction, NodeStyle,
-    PathDirection, ProviderMeta, UiConfig, merge_json,
+    PathActionHop, PathActionNode, PathDirection, ProviderMeta, UiConfig,
+    merge_json,
 };
 use crate::drawer::{self, DrawerState};
 use crate::path::{Path, shortest_path};
@@ -640,6 +641,47 @@ impl App {
         self.refresh_path();
     }
 
+    /// Sends the shown path to the host as [`EngineEvent::PathAction`]
+    /// (quitting unless kept open). No-op without a path.
+    pub fn emit_path_action(&mut self) {
+        let Some(path) = self.path.as_ref().and_then(|v| v.path.as_ref())
+        else {
+            return;
+        };
+        let nodes = path
+            .nodes
+            .iter()
+            .map(|&i| {
+                let node = &self.graph.nodes[i];
+                PathActionNode {
+                    id: node.id.clone(),
+                    label: node.label.clone(),
+                    metadata: node.metadata.clone(),
+                }
+            })
+            .collect();
+        let hops = path
+            .nodes
+            .windows(2)
+            .zip(&path.hops)
+            .map(|(w, &direction)| {
+                let key = (w[0].min(w[1]), w[0].max(w[1]));
+                let kind = self
+                    .graph
+                    .edges
+                    .binary_search_by_key(&key, |e| (e.a, e.b))
+                    .ok()
+                    .and_then(|pos| self.graph.edges[pos].kind.clone());
+                PathActionHop { kind, direction }
+            })
+            .collect();
+        self.pending_events
+            .push(EngineEvent::PathAction { nodes, hops });
+        if !self.keep_open {
+            self.should_quit = true;
+        }
+    }
+
     /// Retargets the path view at a newly hovered or selected node and
     /// recomputes the path when its inputs change.
     pub fn refresh_path(&mut self) {
@@ -907,6 +949,7 @@ impl App {
                 }
             }
             KeyCode::Char('P') => self.toggle_path(),
+            KeyCode::Char('Q') => self.emit_path_action(),
             KeyCode::Char('/') => {
                 self.mode = InputMode::Search;
                 self.clear_search();
@@ -1578,6 +1621,61 @@ mod tests {
         app.handle_key(key_press(KeyCode::Char('P')));
         app.handle_key(key_press(KeyCode::Char('P')));
         assert!(app.path.is_none());
+    }
+
+    /// Verifies `Q` sends the shown path with per-hop edge kinds and
+    /// directions, serialized as a `path_action` event, and does nothing
+    /// without a path.
+    #[test]
+    fn path_action_emits_hops_in_walk_order() {
+        let graph = json!({
+            "nodes": [
+                { "id": "a", "label": "A", "metadata": { "path": "/r/a" } },
+                { "id": "b", "label": "B" },
+                { "id": "c", "label": "C", "metadata": { "line": 3 } }
+            ],
+            "edges": [
+                { "source": "a", "target": "b", "directed": true,
+                  "kind": "import" },
+                { "source": "c", "target": "b", "directed": true }
+            ]
+        });
+        let mut app = app_from_json(graph.clone(), true);
+        app.handle_key(key_press(KeyCode::Char('Q')));
+        assert!(app.take_events().is_empty(), "no path, no event");
+
+        app.hovered = Some(0);
+        app.handle_key(key_press(KeyCode::Char('P')));
+        app.hovered = Some(2);
+        app.refresh_path();
+        app.handle_key(key_press(KeyCode::Char('Q')));
+        let events = app.take_events();
+        assert_eq!(events.len(), 1);
+        let value = serde_json::to_value(&events[0]).expect("serializes");
+        assert_eq!(
+            value,
+            json!({
+                "event": "path_action",
+                "nodes": [
+                    { "id": "a", "label": "A", "metadata": { "path": "/r/a" } },
+                    { "id": "b", "label": "B", "metadata": null },
+                    { "id": "c", "label": "C", "metadata": { "line": 3 } }
+                ],
+                "hops": [
+                    { "kind": "import", "direction": "forward" },
+                    { "kind": null, "direction": "backward" }
+                ]
+            })
+        );
+        assert!(!app.should_quit, "kept open");
+
+        let mut once = app_from_json(graph, false);
+        once.hovered = Some(0);
+        once.handle_key(key_press(KeyCode::Char('P')));
+        once.hovered = Some(1);
+        once.refresh_path();
+        once.handle_key(key_press(KeyCode::Char('Q')));
+        assert!(once.should_quit, "a one-shot viewer exits after Q");
     }
 
     /// Constructs a [`MouseEvent`] with empty modifiers.

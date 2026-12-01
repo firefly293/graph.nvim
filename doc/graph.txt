@@ -117,6 +117,10 @@ Canvas Keyboard ~
                              shortest path (hop chain in the footer). `P` or
                              `Esc` clears. Direction: drawer Display ->
                              Path dir (`engine.ui.path_direction`)
+- `Q`                        Send the shown path to quickfix: one entry per
+                             hop where each node references the next, then
+                             the target (`path_quickfix.references`:
+                             first|all, `path_quickfix.open`)
 - `L`                        Cycle labels (`auto` -> `all` -> `focus`)
 - `g`                        Toggle background dot grid
 - `r` / `R`                  Reheat physics / re-scatter unpinned nodes

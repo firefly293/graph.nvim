@@ -529,6 +529,7 @@ fn path_line(app: &App, bg: Color) -> Option<Line<'static>> {
             if path.ignored_direction {
                 spans.push(Span::styled(" · ignoring direction", dim));
             }
+            spans.push(Span::styled(" · Q quickfix", dim));
         }
         (Some(to), None) => {
             spans.push(Span::styled(
@@ -2298,7 +2299,7 @@ fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
         entry("/  (Tab / S-Tab)", "Search nodes (cycle matches)"),
         entry("c", "Toggle control drawer"),
         entry("p / L / g", "Pin / label mode / toggle grid"),
-        entry("P", "Path from node to hover / selection"),
+        entry("P / Q", "Path to hover / selection; to quickfix"),
         entry("r / R", "Reheat physics / re-scatter"),
         entry("? / q / Esc", "Toggle help / quit"),
     ];
@@ -2532,7 +2533,7 @@ mod tests {
         app.hovered = Some(2);
         app.refresh_path();
         app.hovered = None;
-        let buf = render_to_buffer(&mut app, 80, 24);
+        let buf = render_to_buffer(&mut app, 110, 24);
         let path = Color::Rgb(0xff, 0x00, 0xff);
         let painted = buf
             .content()
@@ -2542,7 +2543,7 @@ mod tests {
         assert!(painted > 10, "path drawn in theme.path ({painted} cells)");
         let footer = row_text(&buf, 23);
         assert!(footer.contains("alpha → beta — gamma"), "{footer}");
-        assert!(footer.contains("2 hops"), "{footer}");
+        assert!(footer.contains("2 hops · Q quickfix"), "{footer}");
         let text = all_text(&buf);
         assert!(text.contains("alpha") && text.contains("gamma"));
     }
