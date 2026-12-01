@@ -1741,6 +1741,11 @@ mod tests {
             }),
             true,
         );
+        // Fixed positions: a, b, c close together, d far away, so fitting
+        // the a-b path must zoom in relative to fitting everything.
+        for (i, x) in [0.0, 4.0, 8.0, 400.0].into_iter().enumerate() {
+            app.sim.set_pos(i, (x, 0.0));
+        }
         app.fit();
         let fit_all = app.camera.scale;
         let cmd = |raw: &str| -> EngineCommand {
