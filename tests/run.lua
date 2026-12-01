@@ -1184,6 +1184,22 @@ test("show_path resolves files and node IDs into engine commands", function()
     assert(#sent() == 0)
     vim.cmd("close")
 
+    -- A root reached through a symlink still matches buffers named by
+    -- their real path (macOS `/var` -> `/private/var`).
+    local link = vim.fn.tempname()
+    assert((vim.uv or vim.loop).fs_symlink(dir, link))
+    session_mod._set_active({
+        id = "test",
+        root = link,
+        paths = { commands = commands },
+        win_handle = { origin_win = code_win },
+    })
+    graph.path(link .. "/lua/b.lua")
+    got = sent()
+    assert(got[1].from == "lua/a.lua", vim.inspect(got[1]))
+    assert(got[1].to == "lua/b.lua", vim.inspect(got[1]))
+    vim.fn.delete(link)
+
     -- :GraphPath {to} / {from} {to} / (clear).
     if vim.fn.exists(":GraphPath") == 0 then
         vim.cmd("source " .. vim.fn.fnameescape(ROOT .. "/plugin/graph.lua"))

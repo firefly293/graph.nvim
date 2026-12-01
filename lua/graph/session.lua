@@ -443,10 +443,21 @@ local function resolve_node(session, value)
         return nil
     end
     local abs = vim.fn.fnamemodify(value, ":p")
-    if (vim.uv or vim.loop).fs_stat(abs) then
-        return to_rel_id(session, abs) or value
+    if not uv.fs_stat(abs) then
+        return value
     end
-    return value
+    local rel = to_rel_id(session, abs)
+    if rel then
+        return rel
+    end
+    -- Buffer names may resolve through symlinks the root doesn't (macOS
+    -- `/var` -> `/private/var`), so compare real paths too.
+    local real, real_root = uv.fs_realpath(abs), session.root
+        and uv.fs_realpath(session.root)
+    if real and real_root then
+        rel = to_rel_id({ root = real_root, provider = session.provider }, real)
+    end
+    return rel or value
 end
 
 ---@class GraphShowPathOpts
