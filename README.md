@@ -56,6 +56,7 @@ Requires **Neovim >= 0.10** and **Rust/Cargo** to build `graph-engine`:
         "GraphToggle",
         "GraphSidebar",
         "GraphCalls",
+        "GraphPath",
         "GraphRefresh",
         "GraphPreset",
         "GraphDemo",
@@ -79,6 +80,7 @@ full Neovim manual via `:help graph`.
 | `:GraphSidebar [provider]` | Open a persistent, live-updating vertical split sidebar.                        |
 | `:GraphToggle [provider]`  | Toggle the graph window open or closed.                                         |
 | `:GraphCalls [depth] [dir]` | LSP call graph from the function under the cursor (`dir`: `both`/`incoming`/`outgoing`). |
+| `:GraphPath [from] {to}`   | Show the shortest path from the current file (or `from`) to `to` in the open graph; no args clears. Also `require("graph").path(to, { from, fit })`. |
 | `:GraphRefresh`            | Re-scan the workspace and update the active live graph.                         |
 | `:GraphPreset <name>`      | Launch the graph using a named preset from `.graph.nvim.json` or global config. |
 | `:GraphDemo`               | Launch the built-in multi-cluster demo graph (4 components + orphans).          |

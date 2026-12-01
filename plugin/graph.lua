@@ -105,6 +105,21 @@ vim.schedule(function()
     require("graph.session").restore_orphans()
 end)
 
+vim.api.nvim_create_user_command("GraphPath", function(opts)
+    local args = opts.fargs
+    if #args == 0 then
+        require("graph").path(nil)
+    elseif #args == 1 then
+        require("graph").path(args[1])
+    else
+        require("graph").path(args[2], { from = args[1] })
+    end
+end, {
+    nargs = "*",
+    complete = "file",
+    desc = "Show the graph path from the current file (or [from]) to {to}",
+})
+
 vim.api.nvim_create_user_command("GraphPreset", function(opts)
     require("graph").preset(opts.args)
 end, {

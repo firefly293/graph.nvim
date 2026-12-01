@@ -96,6 +96,15 @@ function M.send(cmd_tbl)
     return session.send(cmd_tbl)
 end
 
+--- Shows the shortest path to `to` (a file path or node ID) in the open
+--- graph, from `opts.from` or the current buffer; `nil` clears it.
+---@param to string|nil
+---@param opts? GraphShowPathOpts
+---@return boolean
+function M.path(to, opts)
+    return session.show_path(to, opts)
+end
+
 --- Opens the graph using a named preset from `.graph.nvim.json`.
 ---@param name string
 ---@param opts? table

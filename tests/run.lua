@@ -1108,6 +1108,112 @@ test("path quickfix walks references hop by hop", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("show_path resolves files and node IDs into engine commands", function()
+    vim.cmd("silent! %bwipeout!")
+    local session_mod = require("graph.session")
+    local graph = require("graph")
+    local dir = vim.fn.tempname()
+    write_file(dir .. "/lua/a.lua", "return 1\n")
+    write_file(dir .. "/lua/b.lua", "return 2\n")
+    local commands = dir .. "/commands.ndjson"
+    write_file(commands, "")
+    local function sent()
+        local out = {}
+        for _, line in ipairs(vim.fn.readfile(commands)) do
+            table.insert(out, vim.json.decode(line))
+        end
+        vim.fn.writefile({}, commands)
+        return out
+    end
+    local warned = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg)
+        table.insert(warned, msg)
+    end
+
+    -- No graph open: nothing sent, a warning instead.
+    session_mod._set_active(nil)
+    assert(graph.path(dir .. "/lua/b.lua") == false)
+    assert(warned[#warned]:match("no graph is open"))
+
+    vim.cmd("silent! edit " .. vim.fn.fnameescape(dir .. "/lua/a.lua"))
+    local code_win = vim.api.nvim_get_current_win()
+    session_mod._set_active({
+        id = "test",
+        root = dir,
+        paths = { commands = commands },
+        win_handle = { origin_win = code_win },
+    })
+
+    -- From the current buffer to a file path, fitting by default.
+    assert(graph.path(dir .. "/lua/b.lua"))
+    local got = sent()
+    assert(#got == 1, vim.inspect(got))
+    assert(vim.deep_equal(got[1], {
+        cmd = "show_path",
+        from = "lua/a.lua",
+        to = "lua/b.lua",
+        fit = true,
+    }), vim.inspect(got[1]))
+
+    -- Node IDs pass through; explicit `from`; no fit.
+    graph.path("s::main", { from = dir .. "/lua/b.lua", fit = false })
+    got = sent()
+    assert(got[1].from == "lua/b.lua" and got[1].to == "s::main")
+    assert(got[1].fit == false)
+
+    -- Clearing.
+    graph.path(nil)
+    assert(vim.deep_equal(sent(), { { cmd = "show_path" } }))
+
+    -- From a non-file window (e.g. the graph itself): the origin window.
+    vim.cmd("new")
+    vim.bo.buftype = "nofile"
+    graph.path("lua/b.lua")
+    got = sent()
+    assert(got[1].from == "lua/a.lua", vim.inspect(got[1]))
+    -- ...and with no usable origin, a warning instead of a bogus command.
+    session_mod._set_active({
+        id = "test",
+        root = dir,
+        paths = { commands = commands },
+        win_handle = { origin_win = -1 },
+    })
+    assert(graph.path("lua/b.lua") == false)
+    assert(warned[#warned]:match("no path start"))
+    assert(#sent() == 0)
+    vim.cmd("close")
+
+    -- :GraphPath {to} / {from} {to} / (clear).
+    if vim.fn.exists(":GraphPath") == 0 then
+        vim.cmd("source " .. vim.fn.fnameescape(ROOT .. "/plugin/graph.lua"))
+    end
+    session_mod._set_active({
+        id = "test",
+        root = dir,
+        paths = { commands = commands },
+        win_handle = { origin_win = code_win },
+    })
+    vim.cmd("GraphPath " .. vim.fn.fnameescape(dir .. "/lua/b.lua"))
+    vim.cmd(
+        "GraphPath "
+            .. vim.fn.fnameescape(dir .. "/lua/b.lua")
+            .. " "
+            .. vim.fn.fnameescape(dir .. "/lua/a.lua")
+    )
+    vim.cmd("GraphPath")
+    got = sent()
+    assert(#got == 3, vim.inspect(got))
+    assert(got[1].from == "lua/a.lua" and got[1].to == "lua/b.lua")
+    assert(got[2].from == "lua/b.lua" and got[2].to == "lua/a.lua")
+    assert(got[3].from == nil and got[3].to == nil)
+
+    vim.notify = orig_notify
+    session_mod._set_active(nil)
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(dir, "rf")
+end)
+
 --- Starts an in-process fake language server for the current buffer. Each
 --- `handlers[method](params)` returns the result for that request.
 ---@param root string

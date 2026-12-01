@@ -295,6 +295,7 @@ if disconnected) and gently reheat physics for smooth morphing.
 | --- | --- | --- |
 | `"set_active"` | `id?: string`, `center?: bool` | Marks `id` as active (or clears active if `null`), optionally centering camera. |
 | `"focus_node"` | `id: string`, `center?: bool` | Selects `id` (defaults `center: true`) and optionally centers camera. |
+| `"show_path"` | `from?: string`, `to?: string`, `fit?: bool` | Shows the `P` path view from node `from` to node `to`, fitting the camera to the path (`fit` defaults `true`). Without `to` it waits for a hover/selection; a missing or unknown `from` clears the view. |
 | `"upsert_nodes"` | `nodes: NodeInput[]`, `reheat?: number` | Adds new nodes or updates metadata/group/label of existing nodes in place. |
 | `"remove_nodes"` | `ids: string[]`, `reheat?: number` | Removes nodes and incident edges while preserving remaining layout. |
 | `"upsert_edges"` | `edges: EdgeInput[]`, `reheat?: number` | Inserts or updates edges by node ID and reheats gently. |

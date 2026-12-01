@@ -42,6 +42,7 @@ Installation with `lazy.nvim`: >lua
             "GraphToggle",
             "GraphSidebar",
             "GraphCalls",
+            "GraphPath",
             "GraphRefresh",
             "GraphPreset",
             "GraphDemo",
@@ -79,6 +80,12 @@ mouse support, and registered providers.
                                                                *:GraphRefresh*
 :GraphRefresh           Re-scan the workspace and push updated nodes/edges to
                         the active graph session.
+
+                                                                  *:GraphPath*
+:GraphPath [from] {to}  Show the shortest path (as with `P`) from the current
+                        file, or file/node ID {from}, to file/node ID {to} in
+                        the open graph, fitting the view to it. Without
+                        arguments, clears the path.
 
                                                                 *:GraphPreset*
 :GraphPreset {name}     Launch the graph using a named preset from
@@ -273,6 +280,11 @@ Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
 
 `require("graph").refresh()`                         *graph.refresh()*
     Trigger workspace re-scan on the active session.
+
+`require("graph").path(to, opts)`                       *graph.path()*
+    Show the path to `to` (file path or node ID) from `opts.from` (default:
+    the current buffer) in the open graph; `opts.fit = false` keeps the
+    view. `to = nil` clears it. Returns `false` when no graph is open.
 
 `require("graph").send(cmd_tbl)`                        *graph.send()*
     Send an `EngineCommand` JSON table to the live engine.

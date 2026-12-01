@@ -1162,6 +1162,20 @@ pub enum EngineCommand {
         #[serde(default)]
         center: bool,
     },
+    /// Shows the `P` path view from `from` to `to` (node IDs). A missing or
+    /// unknown `from` clears it; without `to` it waits for a hover or
+    /// selection.
+    ShowPath {
+        /// Anchor node ID.
+        #[serde(default)]
+        from: Option<String>,
+        /// Target node ID.
+        #[serde(default)]
+        to: Option<String>,
+        /// Whether to fit the camera to the path once found.
+        #[serde(default = "default_true")]
+        fit: bool,
+    },
     /// Selects a node by ID and optionally centers the camera on it.
     FocusNode {
         /// Node ID to focus.

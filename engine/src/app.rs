@@ -428,12 +428,17 @@ impl App {
 
     /// Fits the camera viewport to the bounding box of currently visible nodes.
     pub fn fit(&mut self) {
+        let visible: Vec<usize> = (0..self.graph.nodes.len())
+            .filter(|&i| self.is_visible(i))
+            .collect();
+        self.fit_nodes(&visible);
+    }
+
+    /// Fits the camera around `nodes` (the whole layout when empty).
+    fn fit_nodes(&mut self, nodes: &[usize]) {
         self.pan_target = None;
         let mut bounds: Option<(f32, f32, f32, f32)> = None;
-        for idx in 0..self.graph.nodes.len() {
-            if !self.is_visible(idx) {
-                continue;
-            }
+        for &idx in nodes {
             let (x, y) = self.sim.pos(idx);
             bounds = Some(match bounds {
                 Some((min_x, min_y, max_x, max_y)) => {
@@ -639,6 +644,43 @@ impl App {
             ..PathView::default()
         });
         self.refresh_path();
+    }
+
+    /// Shows the path view from node `from` to node `to` (IDs), fitting the
+    /// camera to the path when `fit`. An unknown or missing `from` clears
+    /// the view.
+    pub fn show_path(
+        &mut self,
+        from: Option<&str>,
+        to: Option<&str>,
+        fit: bool,
+    ) {
+        let Some((from_id, from)) = from.and_then(|id| {
+            self.graph.id_to_index.get(id).map(|&i| (id.to_string(), i))
+        }) else {
+            self.path = None;
+            return;
+        };
+        // A stale hover (the pointer left the graph) must not retarget.
+        self.hovered = None;
+        self.hovered_edge = None;
+        self.path = Some(PathView {
+            from_id,
+            to_id: to.map(str::to_string),
+            from,
+            last_selected: self.selected,
+            dirty: true,
+            ..PathView::default()
+        });
+        self.refresh_path();
+        let nodes = self
+            .path
+            .as_ref()
+            .and_then(|v| v.path.as_ref())
+            .map(|p| p.nodes.clone());
+        if fit && let Some(nodes) = nodes {
+            self.fit_nodes(&nodes);
+        }
     }
 
     /// Sends the shown path to the host as [`EngineEvent::PathAction`]
@@ -1071,6 +1113,9 @@ impl App {
                     }
                 }
                 self.recompute_visibility();
+            }
+            EngineCommand::ShowPath { from, to, fit } => {
+                self.show_path(from.as_deref(), to.as_deref(), fit);
             }
             EngineCommand::FocusNode { id, center } => {
                 if let Some(&idx) = self.graph.id_to_index.get(&id) {
@@ -1676,6 +1721,66 @@ mod tests {
         once.refresh_path();
         once.handle_key(key_press(KeyCode::Char('Q')));
         assert!(once.should_quit, "a one-shot viewer exits after Q");
+    }
+
+    /// Verifies the `show_path` command anchors and targets by ID (ignoring
+    /// a stale hover), fits the camera to the path, waits for a target
+    /// without `to`, and clears on a missing or unknown `from`.
+    #[test]
+    fn show_path_command_sets_and_clears_the_view() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "a" }, { "id": "b" }, { "id": "c" }, { "id": "d" }
+                ],
+                "edges": [
+                    { "source": "a", "target": "b" },
+                    { "source": "b", "target": "c" },
+                    { "source": "c", "target": "d" }
+                ]
+            }),
+            true,
+        );
+        app.fit();
+        let fit_all = app.camera.scale;
+        let cmd = |raw: &str| -> EngineCommand {
+            serde_json::from_str(raw).expect("valid command")
+        };
+        let ids = |app: &App| -> Option<Vec<String>> {
+            let path = app.path.as_ref()?.path.as_ref()?;
+            Some(
+                path.nodes
+                    .iter()
+                    .map(|&i| app.graph.nodes[i].id.clone())
+                    .collect(),
+            )
+        };
+
+        app.hovered = Some(3);
+        app.apply_command(cmd(r#"{"cmd":"show_path","from":"a","to":"b"}"#));
+        assert_eq!(ids(&app).expect("path"), ["a", "b"]);
+        assert!(app.hovered.is_none(), "stale hover cleared");
+        assert!(app.camera.scale < fit_all, "zoomed onto the short path");
+
+        let before = (app.camera.x, app.camera.y, app.camera.scale);
+        app.apply_command(cmd(
+            r#"{"cmd":"show_path","from":"d","to":"a","fit":false}"#,
+        ));
+        assert_eq!(ids(&app).expect("path"), ["d", "c", "b", "a"]);
+        assert_eq!((app.camera.x, app.camera.y, app.camera.scale), before);
+
+        app.apply_command(cmd(r#"{"cmd":"show_path","from":"b"}"#));
+        let view = app.path.as_ref().expect("anchored");
+        assert!(view.to.is_none() && view.path.is_none());
+        app.hovered = Some(3);
+        app.refresh_path();
+        assert_eq!(ids(&app).expect("hover targets"), ["b", "c", "d"]);
+
+        app.apply_command(cmd(r#"{"cmd":"show_path","from":"zzz","to":"a"}"#));
+        assert!(app.path.is_none(), "unknown anchor clears");
+        app.apply_command(cmd(r#"{"cmd":"show_path","from":"a","to":"d"}"#));
+        app.apply_command(cmd(r#"{"cmd":"show_path"}"#));
+        assert!(app.path.is_none(), "no anchor clears");
     }
 
     /// Constructs a [`MouseEvent`] with empty modifiers.

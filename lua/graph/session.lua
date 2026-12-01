@@ -433,6 +433,71 @@ function M.send(cmd_tbl)
     return true
 end
 
+--- Resolves a file path (absolute or relative to cwd) to the session's node
+--- ID, passing anything else (an existing node ID) through.
+---@param session GraphSession
+---@param value string|nil
+---@return string|nil
+local function resolve_node(session, value)
+    if type(value) ~= "string" or value == "" then
+        return nil
+    end
+    local abs = vim.fn.fnamemodify(value, ":p")
+    if (vim.uv or vim.loop).fs_stat(abs) then
+        return to_rel_id(session, abs) or value
+    end
+    return value
+end
+
+---@class GraphShowPathOpts
+---@field from? string Anchor file path or node ID (default: the current
+---buffer, or the sidebar's origin window when the graph is focused).
+---@field fit? boolean Fit the view to the path (default `true`).
+
+--- Shows the shortest path from `opts.from` to `to` (file paths or node
+--- IDs) in the active graph; `to = nil` clears it.
+---@param to string|nil
+---@param opts? GraphShowPathOpts
+---@return boolean sent
+function M.show_path(to, opts)
+    opts = opts or {}
+    local session = active_session
+    if not session or session.stopped then
+        vim.notify("graph.nvim: no graph is open", vim.log.levels.WARN)
+        return false
+    end
+    if to == nil or to == "" then
+        return M.send({ cmd = "show_path" })
+    end
+    local from = opts.from
+    if from == nil then
+        local buf = vim.api.nvim_get_current_buf()
+        local origin = session.win_handle and session.win_handle.origin_win
+        if
+            vim.bo[buf].buftype ~= ""
+            and origin
+            and vim.api.nvim_win_is_valid(origin)
+        then
+            buf = vim.api.nvim_win_get_buf(origin)
+        end
+        from = vim.api.nvim_buf_get_name(buf)
+    end
+    local from_id = resolve_node(session, from)
+    if not from_id then
+        vim.notify(
+            "graph.nvim: no path start (open a file or pass `from`)",
+            vim.log.levels.WARN
+        )
+        return false
+    end
+    return M.send({
+        cmd = "show_path",
+        from = from_id,
+        to = resolve_node(session, to),
+        fit = opts.fit ~= false,
+    })
+end
+
 --- Sends current diagnostic counts for `session.last_graph` to the engine
 --- (when `live.diagnostics` is on and a command channel exists).
 ---@param session GraphSession
@@ -1027,5 +1092,11 @@ end
 
 -- Exposed for tests.
 M._handle_engine_event = handle_engine_event
+
+--- Replaces the active session (tests only).
+---@param session GraphSession|nil
+function M._set_active(session)
+    active_session = session
+end
 
 return M
