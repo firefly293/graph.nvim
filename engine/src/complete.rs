@@ -9,10 +9,28 @@ use crate::data::Graph;
 const MAX_CANDIDATES: usize = 8;
 
 /// Query field prefixes, in the order they are suggested.
-const FIELDS: [&str; 6] = ["path:", "file:", "tag:", "group:", "kind:", "has:"];
+const FIELDS: [&str; 11] = [
+    "path:",
+    "file:",
+    "tag:",
+    "group:",
+    "kind:",
+    "has:",
+    "degree:",
+    "in:",
+    "out:",
+    "edge:",
+    "component:",
+];
 
 /// Values accepted by `has:`.
 const HAS_VALUES: [&str; 3] = ["error", "warning", "diagnostics"];
+
+/// Suggested numeric predicates for `degree:`.
+const DEGREE_VALUES: [&str; 5] = ["0", ">0", ">=2", ">=5", ">=10"];
+
+/// Suggested numeric predicates for `in:` and `out:`.
+const DIR_DEGREE_VALUES: [&str; 4] = ["0", ">0", ">=2", ">=5"];
 
 /// Completion state for the token at the end of a query buffer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,21 +92,21 @@ fn token_start(buffer: &str) -> usize {
 }
 
 /// Counts `values` and returns them most frequent first (ties by name).
-fn ranked<'a>(values: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+fn ranked<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for v in values.filter(|v| !v.is_empty()) {
         *counts.entry(v).or_default() += 1;
     }
     let mut out: Vec<(&str, usize)> = counts.into_iter().collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    out.into_iter().map(|(v, _)| v).collect()
+    out.into_iter().map(|(v, _)| v.to_string()).collect()
 }
 
 /// Graph values suggested for `field` (lowercase, without the colon).
-fn field_values<'a>(graph: &'a Graph, field: &str) -> Vec<&'a str> {
+fn field_values(graph: &Graph, field: &str) -> Vec<String> {
     let nodes = graph.nodes.iter();
     match field {
-        "kind" => graph.kinds.iter().map(String::as_str).collect(),
+        "kind" => graph.kinds.clone(),
         "tag" => ranked(
             nodes
                 .flat_map(|n| n.tags.iter().map(|t| t.trim_start_matches('#'))),
@@ -96,9 +114,25 @@ fn field_values<'a>(graph: &'a Graph, field: &str) -> Vec<&'a str> {
         "group" => ranked(nodes.filter_map(|n| n.group.as_deref())),
         "file" => ranked(nodes.map(|n| n.label.as_str())),
         "path" => ranked(nodes.filter_map(|n| n.parent.as_deref())),
-        "has" => HAS_VALUES.to_vec(),
+        "has" => HAS_VALUES.iter().map(|s| (*s).to_string()).collect(),
+        "edge" => graph.edge_kinds.clone(),
+        "degree" | "deg" => {
+            DEGREE_VALUES.iter().map(|s| (*s).to_string()).collect()
+        }
+        "in" | "out" => {
+            DIR_DEGREE_VALUES.iter().map(|s| (*s).to_string()).collect()
+        }
+        "component" | "comp" => (1..=graph.component_count.min(MAX_CANDIDATES))
+            .map(|n| n.to_string())
+            .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Returns `true` when `prefix` (without `:`) is a recognized query field.
+fn is_known_field(prefix: &str) -> bool {
+    matches!(prefix, "deg" | "comp")
+        || FIELDS.iter().any(|f| f.strip_suffix(':') == Some(prefix))
 }
 
 /// Syntax reminder shown while typing a value for `field`.
@@ -110,22 +144,27 @@ fn field_syntax(field: Option<&str>) -> &'static str {
         Some("group") => "group:name",
         Some("kind") => "kind:name",
         Some("has") => "has:error|warning|diagnostics",
+        Some("degree" | "deg") => "degree:N · >N · >=N · A..B",
+        Some("in") => "in:0 (entries) · >N · >=N",
+        Some("out") => "out:0 (leaves) · >N · >=N",
+        Some("edge") => "edge:kind · edge:/regex/",
+        Some("component" | "comp") => "component:1 (largest) · <=N",
         _ => "field:value · -not · OR · /re/",
     }
 }
 
 /// Keeps the `values` matching `typed` (prefix matches before substring
 /// matches, ASCII case-insensitive), capped at [`MAX_CANDIDATES`].
-fn filter_values<'a>(values: &[&'a str], typed: &str) -> Vec<&'a str> {
+fn filter_values(values: &[String], typed: &str) -> Vec<String> {
     let typed = typed.to_ascii_lowercase();
     let mut prefix = Vec::new();
     let mut inner = Vec::new();
-    for &v in values {
+    for v in values {
         let lower = v.to_ascii_lowercase();
         if lower.starts_with(&typed) {
-            prefix.push(v);
+            prefix.push(v.clone());
         } else if lower.contains(&typed) {
-            inner.push(v);
+            inner.push(v.clone());
         }
         if prefix.len() >= MAX_CANDIDATES {
             break;
@@ -156,22 +195,21 @@ pub fn complete(graph: &Graph, buffer: &str, cursor: usize) -> Completion {
 
     let field = rest.split_once(':').and_then(|(prefix, value)| {
         let prefix = prefix.to_ascii_lowercase();
-        FIELDS
-            .iter()
-            .any(|f| f.strip_suffix(':') == Some(prefix.as_str()))
-            .then_some((prefix, value))
+        is_known_field(&prefix).then_some((prefix, value))
     });
 
     let Some((field, value)) = field else {
         let typed = rest.to_ascii_lowercase();
-        let mut candidates: Vec<String> = FIELDS
-            .iter()
-            .filter(|f| f.starts_with(&typed) && **f != typed)
-            .map(|f| format!("{neg}{f}"))
-            .collect();
+        let mut candidates: Vec<String> = Vec::new();
         if neg.is_empty() && !rest.is_empty() && "OR".starts_with(rest) {
             candidates.push("OR".to_string());
         }
+        candidates.extend(
+            FIELDS
+                .iter()
+                .filter(|f| f.starts_with(&typed) && **f != typed)
+                .map(|f| format!("{neg}{f}")),
+        );
         return Completion {
             start,
             end,
@@ -250,7 +288,7 @@ mod tests {
         let c = at_end(&g, "foo -ta");
         assert_eq!(c.start, 4);
         assert_eq!(c.candidates, ["-tag:"]);
-        assert_eq!(at_end(&g, "a O").candidates, ["OR"]);
+        assert_eq!(at_end(&g, "a O").candidates, ["OR", "out:"]);
         assert!(at_end(&g, "zzz").candidates.is_empty());
     }
 
@@ -302,5 +340,42 @@ mod tests {
         assert_eq!(c.candidates, ["kind:"]);
         assert_eq!(c.accept(&mut buf), Some(5));
         assert_eq!(buf, "kind: tag:core");
+    }
+
+    /// Verifies topology fields (`degree:`, `in:`, `out:`, `edge:`,
+    /// `component:`) and their graph-derived values autocomplete cleanly.
+    #[test]
+    fn suggests_topology_predicates() {
+        let input: GraphInput = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                { "id": "a" },
+                { "id": "b" },
+                { "id": "c" }
+            ],
+            "edges": [
+                {
+                    "source": "a",
+                    "target": "b",
+                    "kind": "calls",
+                    "directed": true
+                }
+            ]
+        }))
+        .expect("valid graph");
+        let g = Graph::from_input(input).0;
+
+        assert_eq!(at_end(&g, "deg").candidates, ["degree:"]);
+        assert_eq!(at_end(&g, "ed").candidates, ["edge:"]);
+        assert_eq!(at_end(&g, "comp").candidates, ["component:"]);
+        assert_eq!(at_end(&g, "edge:").candidates, ["edge:calls"]);
+        assert_eq!(
+            at_end(&g, "component:").candidates,
+            ["component:1", "component:2"]
+        );
+        assert_eq!(at_end(&g, "in:0").candidates, ["in:0", "in:>0"]);
+        assert_eq!(
+            at_end(&g, "degree:>=").candidates,
+            ["degree:>=2", "degree:>=5", "degree:>=10"]
+        );
     }
 }

@@ -257,6 +257,14 @@ is matched as plain text. All matching is case-insensitive substring matching:
 - `has:error` / `has:warning` / `has:diagnostics` — nodes whose diagnostics
   (from `set_diagnostics`) include errors, warnings, or either; e.g.
   `kind:test has:error`, `-has:diagnostics`
+- `degree:<op><N>` (`deg:`), `in:<op><N>`, `out:<op><N>` — total, incoming,
+  or outgoing edge counts with `N`, `=N`, `>N`, `>=N`, `<N`, `<=N`, or
+  `A..B` (undirected edges count toward both `in` and `out`); e.g.
+  `degree:>5`, `in:0` (entrypoints), `out:0` (leaves)
+- `edge:<substr>` — any incident edge `kind` (supports `/regex/`); e.g.
+  `edge:calls`, `-edge:import`
+- `component:<op><N>` (`comp:`) — 1-based connected component rank sorted
+  largest-first; e.g. `component:1`, `component:>1`
 - bare text — `id`, `label`, `subtitle`, `kind`, `group`, or tags
 
 Any value written as `/pattern/` is a regular expression instead of a

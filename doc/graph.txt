@@ -251,6 +251,10 @@ Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
   `kind:`. Bare text searches id, label, subtitle, kind, group, and tags.
 - `has:error`, `has:warning`, `has:diagnostics` match nodes by their live
   LSP diagnostics (e.g. `has:error OR has:warning`).
+- Topology predicates: `degree:<op><N>` (`deg:`), `in:<op><N>` (e.g. `in:0`
+  for entrypoints), `out:<op><N>` (e.g. `out:0` for leaves), `edge:<kind>`
+  (incident edge kind), and `component:<op><N>` (`comp:`, 1 = largest).
+  Operators: `N`, `=N`, `>N`, `>=N`, `<N`, `<=N`, `A..B`.
 - Quotes preserve spaces: `path:"my notes/"`.
 - `/pattern/` values are regexes (case-insensitive; `/pattern/c` is
   case-sensitive): `path:/^engine\/src\/.*\.rs$/`, `/_test\.lua$/`.
