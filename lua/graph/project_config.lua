@@ -19,6 +19,7 @@ local PLUGIN_SECTIONS = {
     "provider",
     "window",
     "live",
+    "git",
     "edge_action",
     "lsp",
     "project",

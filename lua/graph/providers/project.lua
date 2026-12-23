@@ -1379,9 +1379,14 @@ end
 ---@return table[]
 function M.get_options(cfg)
     local proj = (cfg and cfg.project) or {}
+    local git_cfg = (cfg and cfg.git) or {}
     local use_git = true
     if proj.use_git ~= nil then
         use_git = proj.use_git == true
+    end
+    local size_by_churn = git_cfg.size_by_churn == true
+    if proj.size_by_churn ~= nil then
+        size_by_churn = proj.size_by_churn == true
     end
     return {
         {
@@ -1389,6 +1394,12 @@ function M.get_options(cfg)
             label = "Use git ls-files",
             type = "bool",
             value = use_git,
+        },
+        {
+            key = "size_by_churn",
+            label = "Size by git churn",
+            type = "bool",
+            value = size_by_churn,
         },
     }
 end
@@ -1400,6 +1411,7 @@ function M.scan(ctx)
     ctx = ctx or {}
     local cfg = ctx.config or require("graph.config").get()
     local proj_cfg = cfg.project or {}
+    local git_cfg = cfg.git or {}
     local root = norm_abs(ctx.root or M.find_root(ctx.active_path))
     local files = type(ctx.files) == "table"
         and ctx.files
@@ -1411,6 +1423,24 @@ function M.scan(ctx)
     -- Kept for `find_references`, so edge clicks resolve without rescanning.
     M._last = { root = root, index = index }
     local max_read = proj_cfg.max_read_bytes or 65536
+
+    local size_by_churn = git_cfg.size_by_churn == true
+    if proj_cfg.size_by_churn ~= nil then
+        size_by_churn = proj_cfg.size_by_churn == true
+    end
+    local git_mod = nil
+    local churn = nil
+    local max_churn = 0
+    if size_by_churn then
+        git_mod = require("graph.git")
+        churn = git_mod.churn(root, git_cfg.churn_commits)
+        for _, rel in ipairs(files) do
+            local c = churn[rel] or 0
+            if c > max_churn then
+                max_churn = c
+            end
+        end
+    end
 
     local active_rel = M.to_relative(root, ctx.active_path)
     if active_rel and not index.by_path[active_rel] then
@@ -1424,12 +1454,17 @@ function M.scan(ctx)
     for _, rel in ipairs(files) do
         local ext = split_ext_stem(rel)
         local abs_path = root .. "/" .. rel
+        local size = nil
+        if churn and max_churn > 0 then
+            size = git_mod.churn_size(churn[rel] or 0, max_churn)
+        end
         table.insert(nodes, {
             id = rel,
             label = basename(rel),
             subtitle = rel,
             group = ext ~= "" and ext or nil,
             kind = classify_kind(rel, ext),
+            size = size,
             active = (rel == active_rel),
             tags = build_tags(rel, ext),
             metadata = { path = abs_path },

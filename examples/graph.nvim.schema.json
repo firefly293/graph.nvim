@@ -45,7 +45,17 @@
                 "sync_colorscheme": { "type": "boolean" },
                 "async_scan": { "type": "boolean" },
                 "incremental_updates": { "type": "boolean" },
-                "diagnostics": { "type": "boolean" }
+                "diagnostics": { "type": "boolean" },
+                "git_status": { "type": "boolean" }
+            }
+        },
+        "git": {
+            "type": "object",
+            "properties": {
+                "diff_depth": { "type": "integer", "minimum": 0, "maximum": 6 },
+                "base": { "type": ["string", "null"] },
+                "size_by_churn": { "type": "boolean" },
+                "churn_commits": { "type": "integer", "minimum": 1 }
             }
         },
         "lsp": {

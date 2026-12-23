@@ -89,6 +89,15 @@ function M.extract(win)
     local warn = get_hl("DiagnosticWarn")
     local err = get_hl("DiagnosticError")
     local info = get_hl("DiagnosticInfo")
+    local hint = get_hl("DiagnosticHint")
+    local gs_change = get_hl("GitSignsChange")
+    local gs_add = get_hl("GitSignsAdd")
+    local changed = get_hl("Changed")
+    local added = get_hl("Added")
+    local removed = get_hl("Removed")
+    local diff_change = get_hl("DiffChange")
+    local diff_add = get_hl("DiffAdd")
+    local diff_delete = get_hl("DiffDelete")
     local border = get_hl("FloatBorder")
     local separator = get_hl("WinSeparator")
     local status = get_hl("StatusLine")
@@ -103,6 +112,10 @@ function M.extract(win)
         border = first(border.fg, separator.fg, comment.fg),
         error = err.fg,
         warn = warn.fg,
+        git_modified = first(gs_change.fg, changed.fg, diff_change.fg),
+        git_staged = first(gs_add.fg, added.fg, diff_add.fg),
+        git_untracked = first(hint.fg, comment.fg),
+        git_conflict = first(err.fg, removed.fg, diff_delete.fg),
         status_bg = status.bg,
         status_fg = status.fg,
     }

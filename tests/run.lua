@@ -1839,6 +1839,107 @@ test("project.scan resolves Java, Kotlin, Zig, Elixir, C#, Ruby", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("git status, churn sizing, and theme git colors", function()
+    local git = require("graph.git")
+    local project = require("graph.providers.project")
+    local theme = require("graph.theme")
+
+    -- Pure porcelain-z parsing including rename pairs and conflicts.
+    local raw = table.concat({
+        "M  staged.lua",
+        " M mod.lua",
+        "MM both.lua",
+        "?? new.lua",
+        "UU conflict.lua",
+        "R  renamed.lua",
+        "old.lua",
+        "!! ignored.lua",
+        "",
+    }, "\0")
+    local parsed = git.parse_porcelain_z(raw)
+    assert(parsed["staged.lua"].staged and not parsed["staged.lua"].modified)
+    assert(parsed["mod.lua"].modified and not parsed["mod.lua"].staged)
+    assert(parsed["both.lua"].staged and parsed["both.lua"].modified)
+    assert(parsed["new.lua"].untracked)
+    assert(parsed["conflict.lua"].conflict)
+    assert(parsed["renamed.lua"].staged and parsed["old.lua"] == nil)
+    assert(parsed["ignored.lua"] == nil)
+
+    -- Real temporary git repository for status, node mapping, and churn.
+    local dir = vim.fn.tempname()
+    local function gcmd(args)
+        local cmd = { "git", "-C", dir }
+        for _, a in ipairs(args) do
+            table.insert(cmd, a)
+        end
+        local res = vim.system(cmd):wait(4000)
+        assert(res.code == 0, "git failed: " .. (res.stderr or ""))
+    end
+    write_file(dir .. "/hot.lua", "return 1\n")
+    write_file(dir .. "/cold.lua", "return 2\n")
+    gcmd({ "init", "-q" })
+    gcmd({ "config", "user.email", "test@example.com" })
+    gcmd({ "config", "user.name", "Tester" })
+    gcmd({ "add", "." })
+    gcmd({ "commit", "-q", "-m", "init" })
+
+    write_file(dir .. "/hot.lua", "return 10\n")
+    gcmd({ "add", "hot.lua" })
+    gcmd({ "commit", "-q", "-m", "touch hot 1" })
+    write_file(dir .. "/hot.lua", "return 20\n")
+    gcmd({ "add", "hot.lua" })
+    gcmd({ "commit", "-q", "-m", "touch hot 2" })
+
+    -- Create modified, staged, and untracked files in working tree.
+    write_file(dir .. "/hot.lua", "return 30\n")
+    write_file(dir .. "/cold.lua", "return 22\n")
+    gcmd({ "add", "cold.lua" })
+    write_file(dir .. "/extra.lua", "return 3\n")
+
+    local st = git.status(dir)
+    assert(st["hot.lua"] and st["hot.lua"].modified)
+    assert(st["cold.lua"] and st["cold.lua"].staged)
+    assert(st["extra.lua"] and st["extra.lua"].untracked)
+
+    local mapped = git.node_statuses(dir, {
+        nodes = {
+            { id = "hot.lua", metadata = { path = dir .. "/hot.lua" } },
+            {
+                id = "sym:hot.lua:fn",
+                metadata = { path = dir .. "/hot.lua", line = 1 },
+            },
+            { id = "cold.lua", metadata = { path = dir .. "/cold.lua" } },
+        },
+    })
+    assert(mapped["hot.lua"] and mapped["hot.lua"].modified)
+    assert(mapped["sym:hot.lua:fn"] and mapped["sym:hot.lua:fn"].modified)
+    assert(mapped["cold.lua"] and mapped["cold.lua"].staged)
+
+    local churn = git.churn(dir, 10)
+    assert(churn["hot.lua"] == 3 and churn["cold.lua"] == 1)
+
+    local cfg = require("graph.config").merge({
+        project = { use_git = false },
+        git = { size_by_churn = true, churn_commits = 10 },
+    })
+    local g = project.scan({ root = dir, config = cfg })
+    local sizes = {}
+    for _, n in ipairs(g.nodes) do
+        sizes[n.id] = n.size
+    end
+    assert(sizes["hot.lua"] > sizes["cold.lua"])
+    assert(sizes["cold.lua"] > sizes["extra.lua"])
+
+    -- Theme extraction picks up GitSigns highlight overrides.
+    vim.api.nvim_set_hl(0, "GitSignsChange", { fg = "#e0af68" })
+    vim.api.nvim_set_hl(0, "GitSignsAdd", { fg = "#9ece6a" })
+    local extracted = theme.extract()
+    assert(extracted.git_modified == "#e0af68")
+    assert(extracted.git_staged == "#9ece6a")
+
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

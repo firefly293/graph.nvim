@@ -7,6 +7,7 @@ local project_config = require("graph.project_config")
 local providers = require("graph.providers")
 local refs_mod = require("graph.refs")
 local diagnostics = require("graph.diagnostics")
+local git_mod = require("graph.git")
 local scanner = require("graph.scanner")
 local theme_mod = require("graph.theme")
 local window_mod = require("graph.window")
@@ -17,6 +18,9 @@ local uv = vim.uv or vim.loop
 
 --- Delay coalescing bursts of `DiagnosticChanged` into one engine update.
 local DIAGNOSTIC_DEBOUNCE_MS = 150
+
+--- Delay coalescing save/focus bursts before querying `git status`.
+local GIT_DEBOUNCE_MS = 250
 
 ---@class GraphSession
 ---@field id integer Monotonic session counter.
@@ -39,6 +43,7 @@ local DIAGNOSTIC_DEBOUNCE_MS = 150
 ---@field hover_augroup integer|nil Autocmd group ID scoping mousemoveevent.
 ---@field theme_augroup integer|nil Autocmd group ID for colorscheme sync.
 ---@field diag_augroup integer|nil Autocmd group ID for diagnostics sync.
+---@field git_augroup integer|nil Autocmd group ID for git status sync.
 ---@field prev_mousemoveevent boolean|nil Original `vim.o.mousemoveevent` value.
 ---@field scan_cache table Per-session mtime/file cache for incremental scans.
 ---@field scan_gen integer Generation token cancelling stale async scans.
@@ -170,6 +175,11 @@ local function cleanup_session(session)
     if session.diag_augroup then
         pcall(vim.api.nvim_del_augroup_by_id, session.diag_augroup)
         session.diag_augroup = nil
+    end
+
+    if session.git_augroup then
+        pcall(vim.api.nvim_del_augroup_by_id, session.git_augroup)
+        session.git_augroup = nil
     end
 
     if session.prev_mousemoveevent ~= nil then
@@ -529,6 +539,38 @@ local function push_diagnostics(session)
     })
 end
 
+--- Sends current git working-tree statuses for `session.last_graph` to the
+--- engine (when `live.git_status` is on and a command channel exists).
+---@param session GraphSession
+local function push_git_status(session)
+    if
+        session.stopped
+        or session.demo
+        or not session.root
+        or not session.paths.commands
+        or not session.last_graph
+        or session.cfg.live.git_status == false
+    then
+        return
+    end
+    local root = session.root
+    git_mod.status_async(root, function(by_rel)
+        if session.stopped or not session.last_graph then
+            return
+        end
+        local statuses = git_mod.node_statuses(
+            root,
+            session.last_graph,
+            by_rel
+        )
+        M.send({
+            cmd = "set_git_status",
+            -- An empty Lua table would encode as a JSON array.
+            statuses = next(statuses) and statuses or vim.empty_dict(),
+        })
+    end)
+end
+
 --- Re-scans the workspace using the active provider and pushes incremental
 --- diffs or `replace_graph`.
 ---@param opts? table Optional `{ fit, sync, dirty_paths, active_path }`.
@@ -587,6 +629,7 @@ function M.refresh(opts)
         end
         session.last_graph = next_graph
         push_diagnostics(session)
+        push_git_status(session)
         return true
     end
 
@@ -745,6 +788,31 @@ local function attach_diagnostic_autocmds(session)
                 pending = false
                 push_diagnostics(session)
             end, DIAGNOSTIC_DEBOUNCE_MS)
+        end,
+    })
+end
+
+--- Re-sends git working-tree status on buffer writes and terminal focus
+--- changes, coalescing bursts into a single `git status` run.
+---@param session GraphSession
+local function attach_git_autocmds(session)
+    local group = vim.api.nvim_create_augroup(
+        "GraphNvimGit_" .. session.id,
+        { clear = true }
+    )
+    session.git_augroup = group
+    local pending = false
+    vim.api.nvim_create_autocmd({ "BufWritePost", "FocusGained" }, {
+        group = group,
+        callback = function()
+            if pending or session.stopped then
+                return
+            end
+            pending = true
+            vim.defer_fn(function()
+                pending = false
+                push_git_status(session)
+            end, GIT_DEBOUNCE_MS)
         end,
     })
 end
@@ -988,6 +1056,10 @@ function M.start(opts)
     if use_commands and cfg.live.diagnostics ~= false then
         attach_diagnostic_autocmds(session)
         push_diagnostics(session)
+    end
+    if use_commands and not demo and cfg.live.git_status ~= false then
+        attach_git_autocmds(session)
+        push_git_status(session)
     end
     if enable_hover then
         attach_hover_autocmds(session)

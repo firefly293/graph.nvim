@@ -31,6 +31,13 @@ local M = {}
 ---@field async_scan boolean Run workspace scans asynchronously off-thread.
 ---@field incremental_updates boolean Emit node/edge diffs on live rescans.
 ---@field diagnostics boolean Send diagnostic counts for node badges.
+---@field git_status boolean Send git working-tree status for node badges.
+
+---@class GraphGitConfig
+---@field diff_depth integer Hops around changed files in `:GraphDiff` (0..6).
+---@field base? string Optional git ref to diff against in `:GraphDiff`.
+---@field size_by_churn boolean Scale node size by recent git commit churn.
+---@field churn_commits integer Number of recent commits inspected for churn.
 
 ---@class GraphProjectConfig
 ---@field max_files integer Maximum files included in a project scan.
@@ -52,6 +59,7 @@ local M = {}
 ---@field provider string Default provider name, or `"auto"` to auto-detect.
 ---@field window GraphWindowConfig Window layout configuration.
 ---@field live GraphLiveConfig Live update and colorscheme sync behavior.
+---@field git GraphGitConfig Git diff blast-radius and churn sizing options.
 ---@field project GraphProjectConfig Built-in code project scanner options.
 ---@field edge_action GraphEdgeActionConfig Edge click navigation behavior.
 ---@field path_quickfix GraphPathQuickfixConfig `Q` path-to-quickfix behavior.
@@ -91,6 +99,13 @@ M.defaults = {
         async_scan = true,
         incremental_updates = true,
         diagnostics = true,
+        git_status = true,
+    },
+    git = {
+        diff_depth = 1,
+        base = nil,
+        size_by_churn = false,
+        churn_commits = 200,
     },
     edge_action = {
         multiple = "picker",
