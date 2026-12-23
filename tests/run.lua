@@ -1593,6 +1593,137 @@ test("lsp calls fall back to references without call hierarchy", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("project.scan resolves Rust braces, Python blocks, tsconfig", function()
+    local project = require("graph.providers.project")
+    local cfg = require("graph.config").merge({
+        project = { use_git = false },
+    })
+    local dir = vim.fn.tempname()
+
+    -- Rust multi-line nested brace groups & super::{...}.
+    write_file(dir .. "/src/lib.rs", table.concat({
+        "use crate::{",
+        "    app::App,",
+        "    sub::{alpha, beta as b},",
+        "};",
+    }, "\n"))
+    write_file(dir .. "/src/app.rs", "pub struct App;")
+    write_file(dir .. "/src/sub/mod.rs", "use super::{app};")
+    write_file(dir .. "/src/sub/alpha.rs", "pub fn a() {}")
+    write_file(dir .. "/src/sub/beta.rs", "pub fn b() {}")
+
+    -- TypeScript tsconfig.json with JSONC comments, baseUrl, and paths.
+    write_file(dir .. "/tsconfig.base.json", table.concat({
+        "{",
+        "    // shared baseUrl",
+        "    \"compilerOptions\": {",
+        "        \"baseUrl\": \"web\",",
+        "        \"paths\": {",
+        "            \"@ui/*\": [\"components/*\"],",
+        "        },",
+        "    },",
+        "}",
+    }, "\n"))
+    write_file(dir .. "/tsconfig.json", table.concat({
+        "{",
+        "    \"extends\": \"./tsconfig.base.json\",",
+        "    /* local alias */",
+        "    \"compilerOptions\": {",
+        "        \"paths\": {",
+        "            \"@/*\": [\"*\"],",
+        "            \"@ui/*\": [\"components/*\"],",
+        "            \"@config\": [\"config/env\"],",
+        "        },",
+        "    },",
+        "}",
+    }, "\n"))
+    write_file(dir .. "/web/main.ts", table.concat({
+        "import { Button } from \"@ui/button\";",
+        "import { api } from \"@/lib/api\";",
+        "import env from \"@config\";",
+        "import { helper } from \"shared/helper\";",
+        "import React from \"react\";",
+    }, "\n"))
+    write_file(dir .. "/web/components/button.tsx", "export const Button = 1;")
+    write_file(dir .. "/web/lib/api.ts", "export const api = 1;")
+    write_file(dir .. "/web/config/env.ts", "export default {};")
+    write_file(dir .. "/web/shared/helper/index.ts", "export const helper = 1;")
+
+    -- Python multi-line parenthesized imports and submodule imports.
+    write_file(dir .. "/py/main.py", table.concat({
+        "from pkg.services import (",
+        "    auth, # comment",
+        "    billing as b,",
+        ")",
+        "import pkg.extra, pkg.other as o",
+    }, "\n"))
+    write_file(dir .. "/py/pkg/__init__.py", "")
+    write_file(dir .. "/py/pkg/services/__init__.py", "from . import auth")
+    write_file(dir .. "/py/pkg/services/auth.py", "pass")
+    write_file(dir .. "/py/pkg/services/billing.py", "pass")
+    write_file(dir .. "/py/pkg/extra.py", "pass")
+    write_file(dir .. "/py/pkg/other.py", "pass")
+
+    local g = project.scan({ root = dir, config = cfg })
+    assert(has_directed_edge(g.edges, "src/lib.rs", "src/app.rs", "import"))
+    assert(
+        has_directed_edge(g.edges, "src/lib.rs", "src/sub/alpha.rs", "import")
+    )
+    assert(
+        has_directed_edge(g.edges, "src/lib.rs", "src/sub/beta.rs", "import")
+    )
+    assert(has_directed_edge(g.edges, "src/sub/mod.rs", "src/app.rs", "import"))
+
+    assert(has_directed_edge(
+        g.edges,
+        "web/main.ts",
+        "web/components/button.tsx",
+        "import"
+    ))
+    assert(
+        has_directed_edge(g.edges, "web/main.ts", "web/lib/api.ts", "import")
+    )
+    assert(has_directed_edge(
+        g.edges,
+        "web/main.ts",
+        "web/config/env.ts",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        "web/main.ts",
+        "web/shared/helper/index.ts",
+        "import"
+    ))
+
+    assert(has_directed_edge(
+        g.edges,
+        "py/main.py",
+        "py/pkg/services/auth.py",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        "py/main.py",
+        "py/pkg/services/billing.py",
+        "import"
+    ))
+    assert(
+        has_directed_edge(g.edges, "py/main.py", "py/pkg/extra.py", "import")
+    )
+    assert(
+        has_directed_edge(g.edges, "py/main.py", "py/pkg/other.py", "import")
+    )
+    assert(has_directed_edge(
+        g.edges,
+        "py/pkg/services/__init__.py",
+        "py/pkg/services/auth.py",
+        "import"
+    ))
+
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

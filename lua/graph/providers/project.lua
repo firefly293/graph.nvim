@@ -270,6 +270,115 @@ local function read_go_module(root)
         or text:match("\n%s*module%s+([^%s]+)")
 end
 
+--- Strips `//` and `/* */` comments and trailing commas from JSONC text.
+---@param raw string
+---@return string
+local function strip_jsonc(raw)
+    local out = {}
+    local i = 1
+    local n = #raw
+    local in_str = false
+    while i <= n do
+        local c = raw:sub(i, i)
+        if in_str then
+            table.insert(out, c)
+            if c == "\\" and i < n then
+                i = i + 1
+                table.insert(out, raw:sub(i, i))
+            elseif c == "\"" then
+                in_str = false
+            end
+            i = i + 1
+        elseif c == "\"" then
+            in_str = true
+            table.insert(out, c)
+            i = i + 1
+        elseif c == "/" and raw:sub(i + 1, i + 1) == "/" then
+            local nl = raw:find("\n", i + 2, true)
+            i = nl or (n + 1)
+        elseif c == "/" and raw:sub(i + 1, i + 1) == "*" then
+            local close = raw:find("*/", i + 2, true)
+            i = close and (close + 2) or (n + 1)
+        else
+            table.insert(out, c)
+            i = i + 1
+        end
+    end
+    local clean = table.concat(out)
+    return (clean:gsub(",(%s*[}%]])", "%1"))
+end
+
+--- Reads `compilerOptions.baseUrl` and `paths` from `tsconfig.json` or
+--- `jsconfig.json` (following a single relative `extends` chain if present).
+---@param root string
+---@return { base_url: string|nil, paths: table[] }|nil
+local function read_ts_config(root)
+    local function decode_file(abs)
+        local raw = read_head(abs, 65536)
+        if raw == "" then
+            return nil
+        end
+        local ok, data = pcall(vim.json.decode, strip_jsonc(raw))
+        return (ok and type(data) == "table") and data or nil
+    end
+
+    local cfg = decode_file(root .. "/tsconfig.json")
+        or decode_file(root .. "/jsconfig.json")
+    if not cfg then
+        return nil
+    end
+
+    local opts = {}
+    if type(cfg.extends) == "string" and cfg.extends:sub(1, 1) == "." then
+        local ext_path = root .. "/" .. normalize_path(cfg.extends)
+        if not ext_path:match("%.json$") then
+            ext_path = ext_path .. ".json"
+        end
+        local parent = decode_file(ext_path)
+        if parent and type(parent.compilerOptions) == "table" then
+            opts = vim.deepcopy(parent.compilerOptions)
+        end
+    end
+    if type(cfg.compilerOptions) == "table" then
+        opts = vim.tbl_deep_extend("force", opts, cfg.compilerOptions)
+    end
+
+    local base_url = nil
+    if type(opts.baseUrl) == "string" then
+        base_url = normalize_path(opts.baseUrl)
+    end
+
+    local paths = {}
+    if type(opts.paths) == "table" then
+        for pat, targets in pairs(opts.paths) do
+            if type(pat) == "string" and type(targets) == "table" then
+                local star = pat:find("*", 1, true)
+                local prefix = star and pat:sub(1, star - 1) or pat
+                local suffix = star and pat:sub(star + 1) or ""
+                table.insert(paths, {
+                    pattern = pat,
+                    wildcard = star ~= nil,
+                    prefix = prefix,
+                    suffix = suffix,
+                    targets = targets,
+                })
+            end
+        end
+        -- Longer prefixes win first (e.g. `@/ui/*` before `@/*`).
+        table.sort(paths, function(a, b)
+            if #a.prefix ~= #b.prefix then
+                return #a.prefix > #b.prefix
+            end
+            return a.pattern < b.pattern
+        end)
+    end
+
+    if base_url == nil and #paths == 0 then
+        return nil
+    end
+    return { base_url = base_url, paths = paths }
+end
+
 --- Builds fast lookup indices over scanned `files`.
 ---@param root string
 ---@param files string[]
@@ -311,6 +420,7 @@ local function build_index(root, files)
         by_dir = by_dir,
         rust_crates = rust_crates,
         go_module = read_go_module(root),
+        ts_config = read_ts_config(root),
     }
 end
 
@@ -325,6 +435,119 @@ local function first_existing(index, candidates)
         end
     end
     return nil
+end
+
+--- Recursively expands a Rust `use` brace body into slash-joined module paths.
+---@param body string
+---@param prefix string
+---@param out string[]
+local function expand_rust_braces(body, prefix, out)
+    local i = 1
+    local n = #body
+    local depth = 0
+    local start = 1
+
+    local function flush(seg)
+        local clean = seg:gsub("//[^\r\n]*", "")
+            :match("^%s*(.-)%s*$")
+        if clean == "" or clean == "self" or clean == "*" then
+            return
+        end
+        local brace = clean:find("{", 1, true)
+        if brace then
+            local head = clean:sub(1, brace - 1)
+                :gsub("::%s*$", "")
+                :match("^%s*(.-)%s*$")
+            local inner = clean:sub(brace + 1):match("^(.*)}%s*$") or ""
+            local sub = head ~= "" and head:gsub("::", "/") or ""
+            local next_prefix = prefix ~= ""
+                and (sub ~= "" and (prefix .. "/" .. sub) or prefix)
+                or sub
+            if next_prefix ~= "" then
+                table.insert(out, next_prefix)
+            end
+            expand_rust_braces(inner, next_prefix, out)
+            return
+        end
+        -- Strip ` as Alias` and resolve segment prefixes (`a`, `a/b`).
+        clean = clean:gsub("%s+as%s+[%w_]+$", "")
+        local parts = {}
+        for part in clean:gmatch("([%w_]+)") do
+            if part ~= "self" then
+                table.insert(parts, part)
+            end
+        end
+        local cur = prefix
+        for _, part in ipairs(parts) do
+            cur = cur ~= "" and (cur .. "/" .. part) or part
+            table.insert(out, cur)
+        end
+    end
+
+    while i <= n do
+        local c = body:sub(i, i)
+        if c == "{" then
+            depth = depth + 1
+        elseif c == "}" then
+            depth = math.max(0, depth - 1)
+        elseif c == "," and depth == 0 then
+            flush(body:sub(start, i - 1))
+            start = i + 1
+        end
+        i = i + 1
+    end
+    flush(body:sub(start, n))
+end
+
+--- Finds all balanced `<root_kw>::...{ ... }` brace import groups in `text`.
+---@param text string
+---@param root_kw string `"crate"` or `"super"`.
+---@return string[]
+local function rust_brace_paths(text, root_kw)
+    local paths = {}
+    local pat = root_kw .. "::([%w_:]*)%s*{"
+    local pos = 1
+    while pos <= #text do
+        local s, e, mid = text:find(pat, pos)
+        if not s then
+            break
+        end
+        local depth = 1
+        local i = e + 1
+        while i <= #text and depth > 0 do
+            local c = text:sub(i, i)
+            if c == "{" then
+                depth = depth + 1
+            elseif c == "}" then
+                depth = depth - 1
+            end
+            i = i + 1
+        end
+        if depth == 0 then
+            local inner = text:sub(e + 1, i - 2)
+            local prefix = mid:gsub("::$", ""):gsub("::", "/")
+            if prefix ~= "" then
+                table.insert(paths, prefix)
+            end
+            expand_rust_braces(inner, prefix, paths)
+            pos = i
+        else
+            pos = e + 1
+        end
+    end
+    return paths
+end
+
+--- Resolves a slash-joined Rust module path under `base_dir`.
+---@param base_dir string
+---@param mod_rel string
+---@param index table
+---@return string|nil
+local function resolve_rust_mod(base_dir, mod_rel, index)
+    return first_existing(index, {
+        join_rel(base_dir, mod_rel .. ".rs"),
+        join_rel(base_dir, mod_rel .. "/mod.rs"),
+    })
 end
 
 --- Extracts Rust module, `crate::`, `super::`, and workspace crate links.
@@ -354,23 +577,41 @@ local function rust_links(rel, text, index)
 
     local src_dir = rel:match("^(.*src)/")
     if src_dir then
+        for path in text:gmatch("crate::([%w_]+::[%w_]+)") do
+            local hit = resolve_rust_mod(src_dir, path:gsub("::", "/"), index)
+            if hit then
+                table.insert(links, hit)
+            end
+        end
         for name in text:gmatch("crate::([%w_]+)") do
-            local hit = first_existing(index, {
-                join_rel(src_dir, name .. ".rs"),
-                join_rel(src_dir, name .. "/mod.rs"),
-            })
+            local hit = resolve_rust_mod(src_dir, name, index)
+            if hit then
+                table.insert(links, hit)
+            end
+        end
+        for _, mpath in ipairs(rust_brace_paths(text, "crate")) do
+            local hit = resolve_rust_mod(src_dir, mpath, index)
             if hit then
                 table.insert(links, hit)
             end
         end
     end
 
+    local parent = is_root and dirname(dir) or dir
+    for path in text:gmatch("super::([%w_]+::[%w_]+)") do
+        local hit = resolve_rust_mod(parent, path:gsub("::", "/"), index)
+        if hit then
+            table.insert(links, hit)
+        end
+    end
     for name in text:gmatch("super::([%w_]+)") do
-        local parent = is_root and dirname(dir) or dir
-        local hit = first_existing(index, {
-            join_rel(parent, name .. ".rs"),
-            join_rel(parent, name .. "/mod.rs"),
-        })
+        local hit = resolve_rust_mod(parent, name, index)
+        if hit then
+            table.insert(links, hit)
+        end
+    end
+    for _, mpath in ipairs(rust_brace_paths(text, "super")) do
+        local hit = resolve_rust_mod(parent, mpath, index)
         if hit then
             table.insert(links, hit)
         end
@@ -421,7 +662,72 @@ local function lua_links(rel, text, index)
     return links
 end
 
---- Extracts relative JS/TS `import` / `from` / `require` module links.
+--- Resolves a JS/TS candidate base path across script extensions and indices.
+---@param index table
+---@param base string
+---@return string|nil
+local function resolve_script_base(index, base)
+    local cands = { base }
+    for _, ext in ipairs(SCRIPT_EXTS) do
+        table.insert(cands, base .. "." .. ext)
+        table.insert(cands, base .. "/index." .. ext)
+    end
+    return first_existing(index, cands)
+end
+
+--- Resolves a non-relative JS/TS specifier via `tsconfig.json` `paths` and
+--- `baseUrl`.
+---@param spec string
+---@param index table
+---@return string|nil
+local function resolve_ts_alias(spec, index)
+    local ts = index.ts_config
+    if not ts then
+        return nil
+    end
+    local base_dir = ts.base_url or ""
+    for _, rule in ipairs(ts.paths) do
+        local matched = nil
+        if rule.wildcard then
+            local p = rule.prefix
+            local s = rule.suffix
+            if
+                #spec >= #p + #s
+                and spec:sub(1, #p) == p
+                and (s == "" or spec:sub(-#s) == s)
+            then
+                local end_idx = s == "" and #spec or (#spec - #s)
+                matched = spec:sub(#p + 1, end_idx)
+            end
+        elseif spec == rule.pattern then
+            matched = ""
+        end
+        if matched ~= nil then
+            for _, target in ipairs(rule.targets) do
+                if type(target) == "string" then
+                    local rep = target
+                    if rule.wildcard then
+                        local safe = matched:gsub("%%", "%%%%")
+                        rep = target:gsub("%*", safe, 1)
+                    end
+                    local hit = resolve_script_base(
+                        index,
+                        join_rel(base_dir, rep)
+                    )
+                    if hit then
+                        return hit
+                    end
+                end
+            end
+        end
+    end
+    if ts.base_url ~= nil then
+        return resolve_script_base(index, join_rel(ts.base_url, spec))
+    end
+    return nil
+end
+
+--- Extracts relative and `tsconfig.json`-aliased JS/TS module links.
 ---@param rel string
 ---@param text string
 ---@param index table
@@ -439,20 +745,17 @@ local function script_links(rel, text, index)
     }
     for _, pat in ipairs(patterns) do
         for spec in text:gmatch(pat) do
-            if spec:sub(1, 1) == "." then
-                table.insert(specs, spec)
-            end
+            table.insert(specs, spec)
         end
     end
 
     for _, spec in ipairs(specs) do
-        local base = join_rel(dir, spec)
-        local cands = { base }
-        for _, ext in ipairs(SCRIPT_EXTS) do
-            table.insert(cands, base .. "." .. ext)
-            table.insert(cands, base .. "/index." .. ext)
+        local hit
+        if spec:sub(1, 1) == "." then
+            hit = resolve_script_base(index, join_rel(dir, spec))
+        else
+            hit = resolve_ts_alias(spec, index)
         end
-        local hit = first_existing(index, cands)
         if hit then
             table.insert(links, hit)
         end
@@ -461,7 +764,30 @@ local function script_links(rel, text, index)
     return links
 end
 
---- Extracts Python `from` / `import` links (relative and root-relative).
+--- Resolves a Python module path under `base_dir` (and `dir` when unanchored).
+---@param base_dir string
+---@param dir string
+---@param dots string
+---@param mod_path string
+---@param index table
+---@return string|nil
+local function resolve_py_mod(base_dir, dir, dots, mod_path, index)
+    local cands = {}
+    if mod_path ~= "" then
+        table.insert(cands, join_rel(base_dir, mod_path .. ".py"))
+        table.insert(cands, join_rel(base_dir, mod_path .. "/__init__.py"))
+        if #dots == 0 and dir ~= "" then
+            table.insert(cands, join_rel(dir, mod_path .. ".py"))
+            table.insert(cands, join_rel(dir, mod_path .. "/__init__.py"))
+        end
+    elseif #dots > 0 then
+        table.insert(cands, join_rel(base_dir, "__init__.py"))
+    end
+    return first_existing(index, cands)
+end
+
+--- Extracts Python `from` / `import` links, including multi-line `(...)`
+--- blocks and imported submodule files.
 ---@param rel string
 ---@param text string
 ---@param index table
@@ -469,46 +795,96 @@ end
 local function python_links(rel, text, index)
     local links = {}
     local dir = dirname(rel)
-
+    local lines = {}
     for line in text:gmatch("[^\r\n]+") do
-        local trimmed = line:match("^%s*(.-)%s*$")
-        local mod_spec = trimmed:match("^from%s+([%w_%.]+)%s+import")
-            or trimmed:match("^import%s+([%w_%.]+)")
-        if mod_spec then
-            local dots, rest = mod_spec:match("^(%.*)(.*)$")
-            local mod_path = rest:gsub("%.", "/")
-            local base_dir = dir
-            if #dots > 1 then
-                for _ = 2, #dots do
-                    base_dir = dirname(base_dir)
-                end
-            elseif #dots == 0 then
-                base_dir = ""
-            end
+        table.insert(lines, line)
+    end
 
-            local cands = {}
-            if mod_path ~= "" then
-                table.insert(cands, join_rel(base_dir, mod_path .. ".py"))
-                table.insert(
-                    cands,
-                    join_rel(base_dir, mod_path .. "/__init__.py")
-                )
-                if #dots == 0 and dir ~= "" then
-                    table.insert(cands, join_rel(dir, mod_path .. ".py"))
-                    table.insert(
-                        cands,
-                        join_rel(dir, mod_path .. "/__init__.py")
+    local function resolve_from(mod_spec, items_text)
+        local dots, rest = mod_spec:match("^(%.*)(.*)$")
+        local mod_path = rest:gsub("%.", "/")
+        local base_dir = dir
+        if #dots > 1 then
+            for _ = 2, #dots do
+                base_dir = dirname(base_dir)
+            end
+        elseif #dots == 0 then
+            base_dir = ""
+        end
+        local hit = resolve_py_mod(base_dir, dir, dots, mod_path, index)
+        if hit then
+            table.insert(links, hit)
+        end
+        if items_text and items_text ~= "" then
+            for item in items_text:gmatch("[^,]+") do
+                local name = item:match("^%s*([%w_]+)")
+                if name then
+                    local sub_path = mod_path ~= ""
+                        and (mod_path .. "/" .. name)
+                        or name
+                    local sub_hit = resolve_py_mod(
+                        base_dir,
+                        dir,
+                        dots,
+                        sub_path,
+                        index
                     )
+                    if sub_hit then
+                        table.insert(links, sub_hit)
+                    end
                 end
-            elseif #dots > 0 then
-                table.insert(cands, join_rel(base_dir, "__init__.py"))
-            end
-
-            local hit = first_existing(index, cands)
-            if hit then
-                table.insert(links, hit)
             end
         end
+    end
+
+    local i = 1
+    while i <= #lines do
+        local stripped = (lines[i]:gsub("#.*$", ""))
+        local trimmed = stripped:match("^%s*(.-)%s*$")
+        local mod_spec, after = trimmed:match(
+            "^from%s+([%w_%.]+)%s+import%s+(.*)$"
+        )
+        if mod_spec then
+            if after:sub(1, 1) == "(" then
+                local parts = { after:sub(2) }
+                local closed = after:find(")", 2, true) ~= nil
+                while not closed and i < #lines do
+                    i = i + 1
+                    local next_s = (lines[i]:gsub("#.*$", ""))
+                    local close_pos = next_s:find(")", 1, true)
+                    if close_pos then
+                        table.insert(parts, next_s:sub(1, close_pos - 1))
+                        closed = true
+                    else
+                        table.insert(parts, next_s)
+                    end
+                end
+                local joined = table.concat(parts, " "):gsub("%).*$", "")
+                resolve_from(mod_spec, joined)
+            else
+                resolve_from(mod_spec, after)
+            end
+        else
+            local imp_rest = trimmed:match("^import%s+(.+)$")
+            if imp_rest then
+                for item in imp_rest:gmatch("[^,]+") do
+                    local spec = item:match("^%s*([%w_%.]+)")
+                    if spec then
+                        local hit = resolve_py_mod(
+                            "",
+                            dir,
+                            "",
+                            spec:gsub("%.", "/"),
+                            index
+                        )
+                        if hit then
+                            table.insert(links, hit)
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
     end
 
     return links
