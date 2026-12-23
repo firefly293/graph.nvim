@@ -966,6 +966,271 @@ local function go_links(text, index)
     return links
 end
 
+--- Checks whether `path` ends with `suffix` on a path-segment boundary.
+---@param path string
+---@param suffix string
+---@return boolean
+local function ends_with_path(path, suffix)
+    if path == suffix then
+        return true
+    end
+    local tail = "/" .. suffix
+    return #path > #tail and path:sub(-#tail) == tail
+end
+
+--- Finds files in `index.by_stem` matching `stem` and a path suffix.
+---@param index table
+---@param stem string
+---@param suffixes string[]
+---@param exts table<string, boolean>
+---@return string|nil
+local function find_by_suffix(index, stem, suffixes, exts)
+    local matches = index.by_stem[stem:lower()]
+    if not matches then
+        return nil
+    end
+    for _, suffix in ipairs(suffixes) do
+        local low_suf = suffix:lower()
+        for _, cand in ipairs(matches) do
+            local ext = split_ext_stem(cand)
+            if exts[ext] and ends_with_path(cand:lower(), low_suf) then
+                return cand
+            end
+        end
+    end
+    return nil
+end
+
+--- Appends files of `exts` from any directory whose path ends with `dir_suf`.
+---@param index table
+---@param dir_suf string
+---@param exts table<string, boolean>
+---@param out string[]
+local function add_dir_suffix_files(index, dir_suf, exts, out)
+    local low_suf = dir_suf:lower()
+    for dir, dir_files in pairs(index.by_dir) do
+        if dir ~= "" and ends_with_path(dir:lower(), low_suf) then
+            for _, cand in ipairs(dir_files) do
+                if exts[split_ext_stem(cand)] then
+                    table.insert(out, cand)
+                end
+            end
+        end
+    end
+end
+
+local JVM_EXTS = { java = true, kt = true, kts = true }
+
+--- Extracts Java and Kotlin `import` links matching package paths.
+---@param text string
+---@param index table
+---@return string[]
+local function jvm_links(text, index)
+    local links = {}
+    for line in text:gmatch("[^\r\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        local spec = trimmed:match("^import%s+static%s+([%w_%.%*]+)")
+            or trimmed:match("^import%s+([%w_%.%*]+)")
+        if spec then
+            local wildcard = spec:match("^(.+)%.%*$")
+            if wildcard then
+                add_dir_suffix_files(
+                    index,
+                    wildcard:gsub("%.", "/"),
+                    JVM_EXTS,
+                    links
+                )
+            else
+                local slash = spec:gsub("%.", "/")
+                local cls = spec:match("([^%.]+)$")
+                local hit = find_by_suffix(index, cls, {
+                    slash .. ".java",
+                    slash .. ".kt",
+                    slash .. ".kts",
+                }, JVM_EXTS)
+                if not hit then
+                    -- Static member import (`pkg.ClassName.method`).
+                    local parent = spec:match("^(.+)%.[^%.]+$")
+                    if parent then
+                        local p_cls = parent:match("([^%.]+)$")
+                        local p_slash = parent:gsub("%.", "/")
+                        hit = find_by_suffix(index, p_cls, {
+                            p_slash .. ".java",
+                            p_slash .. ".kt",
+                            p_slash .. ".kts",
+                        }, JVM_EXTS)
+                    end
+                end
+                if hit then
+                    table.insert(links, hit)
+                end
+            end
+        end
+    end
+    return links
+end
+
+--- Extracts relative Zig `@import("...")` file links.
+---@param rel string
+---@param text string
+---@param index table
+---@return string[]
+local function zig_links(rel, text, index)
+    local links = {}
+    local dir = dirname(rel)
+    for target in text:gmatch("@import%s*%(%s*\"([^\"]+)\"%s*%)") do
+        if target:match("%.zig$") then
+            local cand = join_rel(dir, target)
+            if index.by_path[cand] then
+                table.insert(links, cand)
+            end
+        end
+    end
+    return links
+end
+
+--- Converts an Elixir CamelCase segment to snake_case.
+---@param seg string
+---@return string
+local function to_snake(seg)
+    local s = seg:gsub("(%u+)(%u%l)", "%1_%2")
+    s = s:gsub("(%l)(%u)", "%1_%2")
+    return s:lower()
+end
+
+local ELIXIR_EXTS = { ex = true, exs = true }
+
+--- Extracts Elixir `alias` / `import` / `use` / `require` module links.
+---@param text string
+---@param index table
+---@return string[]
+local function elixir_links(text, index)
+    local links = {}
+    local mods = {}
+
+    local function push_mod(name)
+        if name and name ~= "" then
+            table.insert(mods, name)
+        end
+    end
+
+    for line in text:gmatch("[^\r\n]+") do
+        local stripped = (line:gsub("#.*$", ""))
+        local kw, rest = stripped:match("^%s*(%a+)%s+(.+)$")
+        if
+            kw == "alias"
+            or kw == "import"
+            or kw == "use"
+            or kw == "require"
+        then
+            local prefix, body = rest:match("^([%u][%w_%.]*)%.{(.-)}")
+            if prefix and body then
+                for item in body:gmatch("[^,]+") do
+                    local sub = item:match("^%s*([%u][%w_%.]*)")
+                    if sub then
+                        push_mod(prefix .. "." .. sub)
+                    end
+                end
+            else
+                local mod = rest:match("^([%u][%w_%.]*)")
+                push_mod(mod)
+            end
+        end
+    end
+
+    for _, mod in ipairs(mods) do
+        local segs = {}
+        for seg in mod:gmatch("[^%.]+") do
+            table.insert(segs, to_snake(seg))
+        end
+        if #segs > 0 then
+            local last = segs[#segs]
+            local full = table.concat(segs, "/")
+            local suffixes = { full .. ".ex", full .. ".exs" }
+            if #segs > 1 then
+                local without_app = table.concat(segs, "/", 2)
+                table.insert(suffixes, without_app .. ".ex")
+                table.insert(suffixes, without_app .. ".exs")
+            end
+            local hit = find_by_suffix(index, last, suffixes, ELIXIR_EXTS)
+            if hit then
+                table.insert(links, hit)
+            end
+        end
+    end
+    return links
+end
+
+local CSHARP_EXTS = { cs = true }
+
+--- Extracts C# `using` namespace and static type links.
+---@param text string
+---@param index table
+---@return string[]
+local function csharp_links(text, index)
+    local links = {}
+    for line in text:gmatch("[^\r\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        local spec = trimmed:match("^global%s+using%s+static%s+([%w_%.]+)%s*;")
+            or trimmed:match("^global%s+using%s+[%w_]+%s*=%s*([%w_%.]+)%s*;")
+            or trimmed:match("^global%s+using%s+([%w_%.]+)%s*;")
+            or trimmed:match("^using%s+static%s+([%w_%.]+)%s*;")
+            or trimmed:match("^using%s+[%w_]+%s*=%s*([%w_%.]+)%s*;")
+            or trimmed:match("^using%s+([%w_%.]+)%s*;")
+        if spec then
+            local slash = spec:gsub("%.", "/")
+            local trimmed_ns = slash:match("^[^/]+/(.+)$")
+            local last = spec:match("([^%.]+)$")
+            local suffixes = { slash .. ".cs" }
+            if trimmed_ns then
+                table.insert(suffixes, trimmed_ns .. ".cs")
+            end
+            local hit = find_by_suffix(index, last, suffixes, CSHARP_EXTS)
+            if hit then
+                table.insert(links, hit)
+            else
+                local before = #links
+                add_dir_suffix_files(index, slash, CSHARP_EXTS, links)
+                if #links == before and trimmed_ns then
+                    add_dir_suffix_files(index, trimmed_ns, CSHARP_EXTS, links)
+                end
+            end
+        end
+    end
+    return links
+end
+
+--- Extracts Ruby `require_relative` and local `require` links.
+---@param rel string
+---@param text string
+---@param index table
+---@return string[]
+local function ruby_links(rel, text, index)
+    local links = {}
+    local dir = dirname(rel)
+    for spec in text:gmatch("require_relative%s*%(?%s*[\"']([^\"']+)[\"']") do
+        local base = join_rel(dir, spec)
+        local hit = first_existing(index, { base, base .. ".rb" })
+        if hit then
+            table.insert(links, hit)
+        end
+    end
+    for spec in text:gmatch("%f[%w_]require%s*%(?%s*[\"']([^\"']+)[\"']") do
+        local clean = normalize_path(spec)
+        local hit = first_existing(index, {
+            normalize_path("lib/" .. clean .. ".rb"),
+            normalize_path("lib/" .. clean),
+            clean .. ".rb",
+            clean,
+            join_rel(dir, clean .. ".rb"),
+        })
+        if hit then
+            table.insert(links, hit)
+        end
+    end
+    return links
+end
+
 --- Extracts outgoing relative-path links for `rel` based on its extension.
 ---@param rel string
 ---@param ext string
@@ -1000,6 +1265,16 @@ local function extract_links(rel, ext, text, index)
         return markdown_links(rel, text, index)
     elseif ext == "go" then
         return go_links(text, index)
+    elseif ext == "java" or ext == "kt" or ext == "kts" then
+        return jvm_links(text, index)
+    elseif ext == "zig" then
+        return zig_links(rel, text, index)
+    elseif ext == "ex" or ext == "exs" then
+        return elixir_links(text, index)
+    elseif ext == "cs" then
+        return csharp_links(text, index)
+    elseif ext == "rb" then
+        return ruby_links(rel, text, index)
     end
     return {}
 end

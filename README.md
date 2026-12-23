@@ -91,8 +91,8 @@ full Neovim manual via `:help graph`.
 ## Built-In Providers
 
 - **`project`**: Multi-language code graph (Rust, Lua, JS/TS, Python, C/C++,
-  Markdown, Go) classifying nodes as `source`, `test`, `doc`, or `config` with
-  directed `import` edges.
+  Markdown, Go, Java, Kotlin, Zig, Elixir, C#, Ruby) classifying nodes as
+  `source`, `test`, `doc`, or `config` with directed `import` edges.
 - **`obsidian`**: Auto-detected whenever `.obsidian/` exists. Imports
   `.obsidian/graph.json` (`colorGroups`, `showOrphans`, `showAttachments`,
   `showTags`, `hideUnresolved`, `search`), links notes/attachments/tags/unresolved

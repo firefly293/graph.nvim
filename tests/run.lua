@@ -1724,6 +1724,121 @@ test("project.scan resolves Rust braces, Python blocks, tsconfig", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("project.scan resolves Java, Kotlin, Zig, Elixir, C#, Ruby", function()
+    local project = require("graph.providers.project")
+    local cfg = require("graph.config").merge({
+        project = { use_git = false },
+    })
+    local dir = vim.fn.tempname()
+
+    -- Java & Kotlin
+    write_file(dir .. "/src/main/java/com/acme/App.java", table.concat({
+        "import com.acme.util.Helper;",
+        "import static com.acme.util.MathOps.add;",
+        "import com.acme.models.*;",
+    }, "\n"))
+    write_file(dir .. "/src/main/java/com/acme/util/Helper.java", "class H {}")
+    write_file(dir .. "/src/main/java/com/acme/util/MathOps.java", "class M {}")
+    write_file(dir .. "/src/main/java/com/acme/models/User.kt", "class User")
+
+    -- Zig
+    write_file(dir .. "/zig/main.zig", table.concat({
+        "const std = @import(\"std\");",
+        "const util = @import(\"./util.zig\");",
+    }, "\n"))
+    write_file(dir .. "/zig/util.zig", "pub const x = 1;")
+
+    -- Elixir
+    write_file(dir .. "/lib/my_app/web.ex", table.concat({
+        "alias MyApp.Accounts.{User, Token}",
+        "import MyApp.Helpers",
+    }, "\n"))
+    write_file(dir .. "/lib/my_app/accounts/user.ex", "defmodule U do end")
+    write_file(dir .. "/lib/my_app/accounts/token.ex", "defmodule T do end")
+    write_file(dir .. "/lib/my_app/helpers.ex", "defmodule H do end")
+
+    -- C#
+    write_file(dir .. "/cs/Program.cs", table.concat({
+        "using MyApp.Services;",
+        "using static MyApp.Util.Clock;",
+    }, "\n"))
+    write_file(dir .. "/cs/Services/Auth.cs", "class Auth {}")
+    write_file(dir .. "/cs/Util/Clock.cs", "class Clock {}")
+
+    -- Ruby
+    write_file(dir .. "/app/main.rb", table.concat({
+        "require_relative \"helper\"",
+        "require \"core/engine\"",
+    }, "\n"))
+    write_file(dir .. "/app/helper.rb", "module Helper; end")
+    write_file(dir .. "/lib/core/engine.rb", "module Engine; end")
+
+    local g = project.scan({ root = dir, config = cfg })
+    local app_java = "src/main/java/com/acme/App.java"
+    assert(has_directed_edge(
+        g.edges,
+        app_java,
+        "src/main/java/com/acme/util/Helper.java",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        app_java,
+        "src/main/java/com/acme/util/MathOps.java",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        app_java,
+        "src/main/java/com/acme/models/User.kt",
+        "import"
+    ))
+    assert(
+        has_directed_edge(g.edges, "zig/main.zig", "zig/util.zig", "import")
+    )
+    assert(has_directed_edge(
+        g.edges,
+        "lib/my_app/web.ex",
+        "lib/my_app/accounts/user.ex",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        "lib/my_app/web.ex",
+        "lib/my_app/accounts/token.ex",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        "lib/my_app/web.ex",
+        "lib/my_app/helpers.ex",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        "cs/Program.cs",
+        "cs/Services/Auth.cs",
+        "import"
+    ))
+    assert(has_directed_edge(
+        g.edges,
+        "cs/Program.cs",
+        "cs/Util/Clock.cs",
+        "import"
+    ))
+    assert(
+        has_directed_edge(g.edges, "app/main.rb", "app/helper.rb", "import")
+    )
+    assert(has_directed_edge(
+        g.edges,
+        "app/main.rb",
+        "lib/core/engine.rb",
+        "import"
+    ))
+
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

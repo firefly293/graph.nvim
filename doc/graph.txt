@@ -165,9 +165,10 @@ Built-in providers registered under |graph-providers|:
 
 `project`
     Scans workspace files (`git ls-files` with pure `vim.uv` fallback) and
-    extracts links across Rust, Lua, JS/TS, Python, C/C++, Markdown, and Go.
-    Classifies `kind` as `source`, `test`, `doc`, or `config` with directed
-    `import` edges and runtime option `use_git`.
+    extracts links across Rust, Lua, JS/TS, Python, C/C++, Markdown, Go, Java,
+    Kotlin, Zig, Elixir, C#, and Ruby. Classifies `kind` as `source`, `test`,
+    `doc`, or `config` with directed `import` edges and runtime option
+    `use_git`.
 
 `obsidian`
     Auto-imports `.obsidian/graph.json` (`colorGroups`, `showOrphans`,
