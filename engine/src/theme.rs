@@ -52,6 +52,14 @@ pub struct ThemeConfig {
     pub error: Option<String>,
     /// Warning diagnostic ring hex color.
     pub warn: Option<String>,
+    /// Git modified badge hex color.
+    pub git_modified: Option<String>,
+    /// Git staged badge hex color.
+    pub git_staged: Option<String>,
+    /// Git untracked badge hex color.
+    pub git_untracked: Option<String>,
+    /// Git merge-conflict badge hex color.
+    pub git_conflict: Option<String>,
     /// Focused node's outgoing directed edge hex color.
     pub edge_out: Option<String>,
     /// Focused node's incoming directed edge hex color.
@@ -120,6 +128,14 @@ pub struct Theme {
     pub error: Color,
     /// Warning diagnostic ring color.
     pub warn: Color,
+    /// Git modified badge color.
+    pub git_modified: Color,
+    /// Git staged badge color.
+    pub git_staged: Color,
+    /// Git untracked badge color.
+    pub git_untracked: Color,
+    /// Git merge-conflict badge color.
+    pub git_conflict: Color,
     /// Focused node's outgoing directed edge color.
     pub edge_out: Color,
     /// Focused node's incoming directed edge color.
@@ -173,6 +189,8 @@ impl Default for Theme {
         let border = Color::Rgb(41, 46, 66);
         let grid = mix(bg, fg, DEFAULT_GRID_MIX);
         let halo = mix(accent, bg, DEFAULT_HALO_MIX);
+        let error = Color::Rgb(247, 118, 142);
+        let warn = Color::Rgb(224, 175, 104);
 
         Self {
             bg,
@@ -183,8 +201,12 @@ impl Default for Theme {
             accent2,
             edge,
             edge_active: accent,
-            error: Color::Rgb(247, 118, 142),
-            warn: Color::Rgb(224, 175, 104),
+            error,
+            warn,
+            git_modified: warn,
+            git_staged: Color::Rgb(158, 206, 106),
+            git_untracked: Color::Rgb(125, 207, 255),
+            git_conflict: error,
             edge_out: accent,
             edge_in: accent2,
             path: accent2,
@@ -236,6 +258,14 @@ impl Theme {
         let error =
             parse_opt(config.error.as_deref()).unwrap_or(defaults.error);
         let warn = parse_opt(config.warn.as_deref()).unwrap_or(defaults.warn);
+        let git_modified = parse_opt(config.git_modified.as_deref())
+            .unwrap_or(defaults.git_modified);
+        let git_staged = parse_opt(config.git_staged.as_deref())
+            .unwrap_or(defaults.git_staged);
+        let git_untracked = parse_opt(config.git_untracked.as_deref())
+            .unwrap_or(defaults.git_untracked);
+        let git_conflict =
+            parse_opt(config.git_conflict.as_deref()).unwrap_or(error);
         let edge_out =
             parse_opt(config.edge_out.as_deref()).unwrap_or(edge_active);
         let edge_in = parse_opt(config.edge_in.as_deref()).unwrap_or(accent2);
@@ -296,6 +326,10 @@ impl Theme {
             edge_active,
             error,
             warn,
+            git_modified,
+            git_staged,
+            git_untracked,
+            git_conflict,
             edge_out,
             edge_in,
             path,

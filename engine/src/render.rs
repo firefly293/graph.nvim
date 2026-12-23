@@ -453,6 +453,24 @@ fn build_bottom_left_line(
                 ));
             }
         }
+        let git = node.git_status;
+        if app.ui.show_git_status && git.is_changed() {
+            let (tag, color) = if git.conflict {
+                ("conflict", app.theme.git_conflict)
+            } else if git.staged && git.modified {
+                ("staged+mod", app.theme.git_modified)
+            } else if git.modified {
+                ("modified", app.theme.git_modified)
+            } else if git.staged {
+                ("staged", app.theme.git_staged)
+            } else {
+                ("untracked", app.theme.git_untracked)
+            };
+            spans.push(Span::styled(
+                format!("● {tag} "),
+                Style::new().fg(color).bg(bg),
+            ));
+        }
         Line::from(spans)
     } else if app.graph.nodes.is_empty() {
         Line::from(Span::styled(
@@ -1075,41 +1093,71 @@ impl<'a> Frame<'a> {
         true
     }
 
-    /// Draws diagnostic badges just outside each node. Returns `true` if
-    /// any were drawn.
+    /// Draws diagnostic (top-right) and git status (top-left) badges just
+    /// outside each node. Returns `true` if any were drawn.
     fn draw_badges<D: DotPainter>(&self, d: &mut D) -> bool {
         let app = self.app;
-        if !app.ui.show_diagnostics {
+        if !app.ui.show_diagnostics && !app.ui.show_git_status {
             return false;
         }
         let mut any = false;
+        let dot = dot_size(app);
         for (i, node) in app.graph.nodes.iter().enumerate() {
-            let diag = node.diagnostics;
-            if !app.is_visible(i)
-                || diag.errors + diag.warnings == 0
-                || !self.near_view(i, app.node_visual_radius(i))
-            {
+            if !app.is_visible(i) {
                 continue;
             }
-            let color = if diag.errors > 0 {
-                app.theme.error
-            } else {
-                app.theme.warn
-            };
-            let (x, y) = app.sim.pos(i);
-            let r = app.node_visual_radius(i);
-            let dot = dot_size(app);
-            let off = r + dot * DIAG_BADGE_GAP_DOTS;
-            Disc {
-                x: f64::from(x + off * 0.8),
-                y: f64::from(y + off * 0.8),
-                outer: f64::from(dot * DIAG_BADGE_RADIUS_DOTS),
-                inner: 0.0,
-                color,
-                res: self.dot_res,
+            let diag = node.diagnostics;
+            let show_diag =
+                app.ui.show_diagnostics && diag.errors + diag.warnings > 0;
+            let git = node.git_status;
+            let show_git = app.ui.show_git_status && git.is_changed();
+            if !show_diag && !show_git {
+                continue;
             }
-            .raster(d);
-            any = true;
+            let r = app.node_visual_radius(i);
+            if !self.near_view(i, r) {
+                continue;
+            }
+            let (x, y) = app.sim.pos(i);
+            let off = r + dot * DIAG_BADGE_GAP_DOTS;
+            if show_diag {
+                let color = if diag.errors > 0 {
+                    app.theme.error
+                } else {
+                    app.theme.warn
+                };
+                Disc {
+                    x: f64::from(x + off * 0.8),
+                    y: f64::from(y + off * 0.8),
+                    outer: f64::from(dot * DIAG_BADGE_RADIUS_DOTS),
+                    inner: 0.0,
+                    color,
+                    res: self.dot_res,
+                }
+                .raster(d);
+                any = true;
+            }
+            if show_git {
+                let color = if git.conflict {
+                    app.theme.git_conflict
+                } else if git.modified {
+                    app.theme.git_modified
+                } else if git.staged {
+                    app.theme.git_staged
+                } else {
+                    app.theme.git_untracked
+                };
+                Disc {
+                    x: f64::from(x - off * 0.8),
+                    y: f64::from(y + off * 0.8),
+                    outer: f64::from(dot * DIAG_BADGE_RADIUS_DOTS),
+                    inner: 0.0,
+                    color,
+                    res: self.dot_res,
+                }
+                .raster(d);
+                any = true;
+            }
         }
         any
     }
@@ -3006,6 +3054,45 @@ mod tests {
         app.ui.show_diagnostics = false;
         let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
         assert!(!colors.contains(&warn));
+    }
+
+    /// Verifies `set_git_status` badges nodes, shows status in the footer,
+    /// clears unlisted nodes, and honors `ui.show_git_status`.
+    #[test]
+    fn git_status_badges_nodes_and_footer() {
+        let ui = serde_json::json!({ "show_grid": false });
+        let mut app = directed_line_app(ui);
+        let modified = crate::data::GitStatus {
+            modified: true,
+            ..Default::default()
+        };
+        let staged = crate::data::GitStatus {
+            staged: true,
+            ..Default::default()
+        };
+        app.apply_command(crate::data::EngineCommand::SetGitStatus {
+            statuses: [("a".to_string(), modified)].into_iter().collect(),
+        });
+        app.apply_command(crate::data::EngineCommand::FocusNode {
+            id: "a".to_string(),
+            center: false,
+        });
+        let (c_mod, c_staged) = (app.theme.git_modified, app.theme.git_staged);
+        let buf = render_to_buffer(&mut app, 100, 20);
+        assert!(braille_colors(&buf).contains(&c_mod));
+        assert!(all_text(&buf).contains("modified"));
+
+        app.apply_command(crate::data::EngineCommand::SetGitStatus {
+            statuses: [("b".to_string(), staged)].into_iter().collect(),
+        });
+        let a = app.graph.id_to_index["a"];
+        assert!(!app.graph.nodes[a].git_status.is_changed());
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(colors.contains(&c_staged) && !colors.contains(&c_mod));
+
+        app.ui.show_git_status = false;
+        let colors = braille_colors(&render_to_buffer(&mut app, 100, 20));
+        assert!(!colors.contains(&c_staged));
     }
 
     /// Verifies a hovered edge is highlighted, everything else dims, and the

@@ -450,6 +450,8 @@ pub struct UiConfig {
     pub flow_speed: f32,
     /// Show host diagnostics as error/warning rings and footer counts.
     pub show_diagnostics: bool,
+    /// Show host git status badges beside nodes and in the footer.
+    pub show_git_status: bool,
     /// Show autocomplete suggestions and live match counts while editing
     /// drawer queries.
     pub query_hints: bool,
@@ -512,6 +514,7 @@ impl Default for UiConfig {
             flow_speed: 8.0,
             lod: true,
             show_diagnostics: true,
+            show_git_status: true,
             query_hints: true,
             render_threads: 0,
             path_direction: PathDirection::Auto,
@@ -748,6 +751,8 @@ pub struct Node {
     pub edge_kinds: Vec<String>,
     /// Host-reported diagnostics for this node (see `set_diagnostics`).
     pub diagnostics: DiagnosticCounts,
+    /// Host-reported git working-tree status (see `set_git_status`).
+    pub git_status: GitStatus,
 }
 
 /// Error and warning counts attached to a node by the host.
@@ -760,6 +765,29 @@ pub struct DiagnosticCounts {
     pub errors: u32,
     /// Number of warning diagnostics.
     pub warnings: u32,
+}
+
+/// Git working-tree status flags attached to a node by the host.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(default)]
+pub struct GitStatus {
+    /// File has staged changes in the git index.
+    pub staged: bool,
+    /// File has unstaged modifications in the working tree.
+    pub modified: bool,
+    /// File is untracked by git.
+    pub untracked: bool,
+    /// File has unresolved merge conflicts.
+    pub conflict: bool,
+}
+
+impl GitStatus {
+    /// Returns `true` when any git status flag is set.
+    pub fn is_changed(self) -> bool {
+        self.staged || self.modified || self.untracked || self.conflict
+    }
 }
 
 /// Runtime edge referencing node indices in [`Graph::nodes`].
@@ -953,6 +981,7 @@ impl Graph {
             component: 0,
             edge_kinds: Vec::new(),
             diagnostics: DiagnosticCounts::default(),
+            git_status: GitStatus::default(),
         }
     }
 
@@ -1332,6 +1361,11 @@ pub enum EngineCommand {
     SetDiagnostics {
         /// Counts keyed by node ID.
         counts: HashMap<String, DiagnosticCounts>,
+    },
+    /// Replaces every node's git working-tree status; unlisted nodes clear.
+    SetGitStatus {
+        /// Git status flags keyed by node ID.
+        statuses: HashMap<String, GitStatus>,
     },
     /// Requests a clean engine shutdown.
     Quit,

@@ -1357,6 +1357,14 @@ impl App {
                 // `has:` filters depend on diagnostics.
                 self.recompute_visibility();
             }
+            EngineCommand::SetGitStatus { statuses } => {
+                for node in &mut self.graph.nodes {
+                    node.git_status =
+                        statuses.get(&node.id).copied().unwrap_or_default();
+                }
+                // `has:` filters depend on git status.
+                self.recompute_visibility();
+            }
             EngineCommand::Quit => self.quit(),
         }
     }
@@ -2145,6 +2153,33 @@ mod tests {
         assert!(app.is_visible(app.graph.id_to_index["b"]));
         app.apply_command(EngineCommand::SetDiagnostics {
             counts: HashMap::new(),
+        });
+        assert_eq!(app.visible_count(), 0);
+    }
+
+    /// Verifies a `has:changed` filter re-applies when git status changes.
+    #[test]
+    fn has_changed_filter_tracks_git_status() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [{ "id": "a" }, { "id": "b" }],
+                "edges": [{ "source": "a", "target": "b" }],
+                "config": { "filters": { "query": "has:changed" } }
+            }),
+            true,
+        );
+        assert_eq!(app.visible_count(), 0);
+        let modified = crate::data::GitStatus {
+            modified: true,
+            ..Default::default()
+        };
+        app.apply_command(EngineCommand::SetGitStatus {
+            statuses: [("a".to_string(), modified)].into_iter().collect(),
+        });
+        assert_eq!(app.visible_count(), 1);
+        assert!(app.is_visible(app.graph.id_to_index["a"]));
+        app.apply_command(EngineCommand::SetGitStatus {
+            statuses: HashMap::new(),
         });
         assert_eq!(app.visible_count(), 0);
     }

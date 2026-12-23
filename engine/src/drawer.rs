@@ -190,7 +190,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 22,
+        DrawerTab::Display => 23,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -819,6 +819,7 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
             app.ui.path_direction =
                 cycle_value(&DIRS, app.ui.path_direction, dir);
         }
+        22 => app.ui.show_git_status = !app.ui.show_git_status,
         _ => {}
     }
 }
@@ -1497,6 +1498,10 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 dim,
                 accent,
             ));
+            out.push(Line::from(vec![
+                check(app.ui.show_git_status),
+                Span::styled("Git status", fg),
+            ]));
         }
         DrawerTab::Forces => {
             let p = app.sim.config();

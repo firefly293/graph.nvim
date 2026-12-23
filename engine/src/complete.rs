@@ -24,7 +24,16 @@ const FIELDS: [&str; 11] = [
 ];
 
 /// Values accepted by `has:`.
-const HAS_VALUES: [&str; 3] = ["error", "warning", "diagnostics"];
+const HAS_VALUES: [&str; 8] = [
+    "error",
+    "warning",
+    "diagnostics",
+    "changed",
+    "modified",
+    "staged",
+    "untracked",
+    "conflict",
+];
 
 /// Suggested numeric predicates for `degree:`.
 const DEGREE_VALUES: [&str; 5] = ["0", ">0", ">=2", ">=5", ">=10"];
@@ -143,7 +152,7 @@ fn field_syntax(field: Option<&str>) -> &'static str {
         Some("tag") => "tag:name (# optional)",
         Some("group") => "group:name",
         Some("kind") => "kind:name",
-        Some("has") => "has:error|warning|diagnostics",
+        Some("has") => "has:error|warn|changed|staged...",
         Some("degree" | "deg") => "degree:N · >N · >=N · A..B",
         Some("in") => "in:0 (entries) · >N · >=N",
         Some("out") => "out:0 (leaves) · >N · >=N",

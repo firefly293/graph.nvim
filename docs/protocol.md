@@ -198,6 +198,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `edge_flow` | `string` | `"off"` | Animated particles flowing source -> target: `"off"`, `"focus"` (focused node's directed edges), or `"all"`. Redraws at up to 30 FPS while active. |
 | `flow_speed` | `number` | `8.0` | Flow particle speed in terminal columns per second. |
 | `show_diagnostics` | `boolean` | `true` | Draw error (red) / warning (yellow) badges beside nodes with `set_diagnostics` counts, and list counts in the footer. |
+| `show_git_status` | `boolean` | `true` | Draw git working-tree status badges (modified, staged, untracked, conflict) beside nodes updated via `set_git_status`, and show status in the footer. |
 | `query_hints` | `boolean` | `true` | While editing a drawer query, suggest field prefixes and graph values (kinds, tags, groups, file names, parents, `has:` states) for the token being typed, plus a live match count. `Tab` (or a click) fills the highlighted suggestion, `↑`/`↓` (or `Ctrl-n`/`Ctrl-p`) pick. |
 | `render_threads` | `integer` | `0` | Threads painting large edge layers (`0` = all available cores, `1` = single-threaded). Only frames with thousands of visible edges split the work; the output is identical either way. |
 | `path_direction` | `string` | `"auto"` | How the `P` path view treats directed edges: `"auto"` (follow direction, falling back to ignoring it when no directed path exists), `"directed"`, or `"any"`. |
@@ -214,6 +215,7 @@ All color fields accept `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` hex strings.
 | `accent`, `accent2` | `string?` | Active node accent and focused/selected highlight accent. |
 | `edge`, `edge_active` | `string?` | Resting edge color and focused-edge highlight color. |
 | `error`, `warn` | `string?` | Diagnostic badge colors (Neovim fills them from `DiagnosticError` / `DiagnosticWarn`). |
+| `git_modified`, `git_staged`, `git_untracked`, `git_conflict` | `string?` | Git working-tree badge colors (Neovim derives them from `GitSigns*` / `Diff*` / diagnostic highlight groups). |
 | `edge_out`, `edge_in` | `string?` | Focused node's outgoing / incoming directed edge colors (default `edge_active` / `accent2`). |
 | `path` | `string?` | `P` path view node and edge color (default `accent2`). |
 | `border`, `grid`, `halo` | `string?` | Outer border, background dot grid, and active-node halo colors. |
@@ -257,6 +259,9 @@ is matched as plain text. All matching is case-insensitive substring matching:
 - `has:error` / `has:warning` / `has:diagnostics` — nodes whose diagnostics
   (from `set_diagnostics`) include errors, warnings, or either; e.g.
   `kind:test has:error`, `-has:diagnostics`
+- `has:changed` (`dirty`, `git`) / `has:modified` / `has:staged` /
+  `has:untracked` / `has:conflict` — nodes with matching git working-tree
+  status (from `set_git_status`); e.g. `has:changed`, `-has:untracked`
 - `degree:<op><N>` (`deg:`), `in:<op><N>`, `out:<op><N>` — total, incoming,
   or outgoing edge counts with `N`, `=N`, `>N`, `>=N`, `<N`, `<=N`, or
   `A..B` (undirected edges count toward both `in` and `out`); e.g.
@@ -312,6 +317,7 @@ if disconnected) and gently reheat physics for smooth morphing.
 | `"update_config"` | `config: object` | Deep-merges partial `GraphConfig` overrides live. |
 | `"fit"` | — | Fits the camera viewport to current graph bounds. |
 | `"set_diagnostics"` | `counts: { [id]: { errors, warnings } }` | Replaces per-node diagnostic counts (unlisted nodes are cleared); shown as badges and footer counts when `ui.show_diagnostics`. |
+| `"set_git_status"` | `statuses: { [id]: { staged?, modified?, untracked?, conflict? } }` | Replaces per-node git working-tree flags (unlisted nodes are cleared); shown as badges and footer pills when `ui.show_git_status`. |
 | `"quit"` | — | Emits `quit` and exits cleanly. |
 
 Example live updates appended by a Neovim wrapper:

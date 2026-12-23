@@ -268,12 +268,18 @@ impl Term {
             Field::Has if self.regex.is_some() => false,
             Field::Has => {
                 let d = node.diagnostics;
+                let g = node.git_status;
                 match n {
                     "error" | "errors" => d.errors > 0,
                     "warning" | "warnings" | "warn" => d.warnings > 0,
                     "diagnostic" | "diagnostics" | "problem" | "problems" => {
                         d.errors + d.warnings > 0
                     }
+                    "changed" | "dirty" | "git" => g.is_changed(),
+                    "modified" => g.modified,
+                    "staged" => g.staged,
+                    "untracked" => g.untracked,
+                    "conflict" | "conflicts" => g.conflict,
                     _ => false,
                 }
             }
@@ -654,6 +660,34 @@ mod tests {
         assert!(matches_query(png, "-has:diagnostics"));
         assert!(matches_query(life, "has:error OR has:warning"));
         assert!(!matches_query(own, "has:nonsense"));
+    }
+
+    /// Verifies `has:` matches nodes by their git working-tree status.
+    #[test]
+    fn matches_has_git_status() {
+        let mut g = sample_graph();
+        g.nodes[0].git_status.modified = true;
+        g.nodes[1].git_status.staged = true;
+        g.nodes[2].git_status.untracked = true;
+        g.nodes[3].git_status.conflict = true;
+        let (own, png, life, orphan) =
+            (&g.nodes[0], &g.nodes[1], &g.nodes[2], &g.nodes[3]);
+
+        assert!(matches_query(own, "has:modified"));
+        assert!(matches_query(own, "has:changed"));
+        assert!(matches_query(own, "has:dirty"));
+        assert!(matches_query(own, "has:git"));
+        assert!(!matches_query(own, "has:staged"));
+
+        assert!(matches_query(png, "has:staged"));
+        assert!(matches_query(png, "has:changed"));
+        assert!(matches_query(life, "has:untracked"));
+        assert!(matches_query(orphan, "has:conflict"));
+        assert!(matches_query(orphan, "has:conflicts"));
+
+        g.nodes[0].git_status = crate::data::GitStatus::default();
+        assert!(!matches_query(&g.nodes[0], "has:changed"));
+        assert!(matches_query(&g.nodes[0], "-has:changed"));
     }
 
     /// Verifies ordered `GroupRule` evaluation and disabled rule skipping.
