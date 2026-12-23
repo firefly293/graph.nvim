@@ -4,7 +4,8 @@
 //! [`Graph`], [`Node`], and [`Edge`] types, recursive JSON merging, and a
 //! built-in multi-cluster [`demo_graph`] for standalone previews.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use ratatui::style::Color;
 use ratatui::symbols::Marker;
@@ -737,6 +738,14 @@ pub struct Node {
     pub metadata: Value,
     /// Number of incident deduplicated edges.
     pub degree: usize,
+    /// Incoming directed edges plus incident undirected edges.
+    pub in_degree: usize,
+    /// Outgoing directed edges plus incident undirected edges.
+    pub out_degree: usize,
+    /// 1-based connected component rank (1 = largest component).
+    pub component: usize,
+    /// Distinct non-empty semantic kinds of incident edges on this node.
+    pub edge_kinds: Vec<String>,
     /// Host-reported diagnostics for this node (see `set_diagnostics`).
     pub diagnostics: DiagnosticCounts,
 }
@@ -787,6 +796,10 @@ pub struct Graph {
     pub id_to_index: HashMap<String, usize>,
     /// Sorted unique node `kind` values present in [`Self::nodes`].
     pub kinds: Vec<String>,
+    /// Sorted unique non-empty edge `kind` values present in [`Self::edges`].
+    pub edge_kinds: Vec<String>,
+    /// Number of connected components in the graph.
+    pub component_count: usize,
     /// Maximum incident degree across all nodes.
     pub max_degree: usize,
     /// Degree threshold at or above which a node is treated as a label hub.
@@ -883,6 +896,8 @@ impl Graph {
             neighbors: Vec::new(),
             id_to_index: HashMap::new(),
             kinds: Vec::new(),
+            edge_kinds: Vec::new(),
+            component_count: 0,
             max_degree: 0,
             hub_threshold: 0,
         };
@@ -933,6 +948,10 @@ impl Graph {
             tags: raw.tags,
             metadata: raw.metadata,
             degree: 0,
+            in_degree: 0,
+            out_degree: 0,
+            component: 0,
+            edge_kinds: Vec::new(),
             diagnostics: DiagnosticCounts::default(),
         }
     }
@@ -957,13 +976,17 @@ impl Graph {
     }
 
     /// Re-sorts edges by `(a, b)` and recomputes adjacency lists, degrees,
-    /// and the hub threshold, reusing existing allocations. Use when only
-    /// edges changed, or nodes were appended with [`Self::id_to_index`]
-    /// already updated.
+    /// incident edge kinds, connected components, and the hub threshold,
+    /// reusing existing allocations. Use when only edges changed, or nodes
+    /// were appended with [`Self::id_to_index`] already updated.
     pub fn rebuild_adjacency(&mut self, hub_min_degree: usize) {
         let len = self.nodes.len();
         for node in &mut self.nodes {
             node.degree = 0;
+            node.in_degree = 0;
+            node.out_degree = 0;
+            node.component = 0;
+            node.edge_kinds.clear();
         }
         self.edges.sort_unstable_by_key(|edge| (edge.a, edge.b));
         self.neighbors.truncate(len);
@@ -971,12 +994,77 @@ impl Graph {
             list.clear();
         }
         self.neighbors.resize_with(len, Vec::new);
+
+        let mut all_edge_kinds: BTreeSet<&str> = BTreeSet::new();
         for edge in &self.edges {
             if edge.a < len && edge.b < len && edge.a != edge.b {
                 self.nodes[edge.a].degree += 1;
                 self.nodes[edge.b].degree += 1;
+                if edge.directed && edge.dir_from == Some(edge.a) {
+                    self.nodes[edge.a].out_degree += 1;
+                    self.nodes[edge.b].in_degree += 1;
+                } else if edge.directed && edge.dir_from == Some(edge.b) {
+                    self.nodes[edge.b].out_degree += 1;
+                    self.nodes[edge.a].in_degree += 1;
+                } else {
+                    self.nodes[edge.a].in_degree += 1;
+                    self.nodes[edge.a].out_degree += 1;
+                    self.nodes[edge.b].in_degree += 1;
+                    self.nodes[edge.b].out_degree += 1;
+                }
+                if let Some(kind) = edge
+                    .kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                {
+                    all_edge_kinds.insert(kind);
+                    for idx in [edge.a, edge.b] {
+                        let list = &mut self.nodes[idx].edge_kinds;
+                        if !list.iter().any(|k| k.eq_ignore_ascii_case(kind)) {
+                            list.push(kind.to_ascii_lowercase());
+                        }
+                    }
+                }
                 self.neighbors[edge.a].push(edge.b);
                 self.neighbors[edge.b].push(edge.a);
+            }
+        }
+        self.edge_kinds = all_edge_kinds
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        // Assign 1-based component ranks ordered by descending size.
+        let mut visited = vec![false; len];
+        let mut queue = VecDeque::new();
+        let mut components: Vec<Vec<usize>> = Vec::new();
+        for start in 0..len {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            queue.push_back(start);
+            let mut members = Vec::new();
+            while let Some(u) = queue.pop_front() {
+                members.push(u);
+                for &v in &self.neighbors[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            components.push(members);
+        }
+        components.sort_by_key(|c| (Reverse(c.len()), c[0]));
+        self.component_count = components.len();
+        for (rank, members) in components.into_iter().enumerate() {
+            let id = rank + 1;
+            for idx in members {
+                self.nodes[idx].component = id;
             }
         }
 

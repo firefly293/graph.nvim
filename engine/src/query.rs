@@ -85,8 +85,84 @@ enum Field {
     Kind,
     /// `has:` — node state (`error`, `warning`, `diagnostics`).
     Has,
+    /// `degree:` — total incident edge count.
+    Degree,
+    /// `in:` — incoming (and undirected) edge count.
+    InDegree,
+    /// `out:` — outgoing (and undirected) edge count.
+    OutDegree,
+    /// `edge:` — semantic kind of any incident edge.
+    Edge,
+    /// `component:` — 1-based connected component rank (largest first).
+    Component,
     /// Bare token — any searchable field.
     Any,
+}
+
+/// Numeric comparison predicate for topology fields (`degree:`, `in:`,
+/// `out:`, `component:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumFilter {
+    /// Exact equality (`N` or `=N`).
+    Eq(usize),
+    /// Strictly greater (`>N`).
+    Gt(usize),
+    /// Greater or equal (`>=N`).
+    Ge(usize),
+    /// Strictly less (`<N`).
+    Lt(usize),
+    /// Less or equal (`<=N`).
+    Le(usize),
+    /// Inclusive range (`A..B` or `A..=B`).
+    Range(usize, usize),
+}
+
+impl NumFilter {
+    /// Parses a comparison like `0`, `=3`, `>5`, `>=2`, `<4`, `<=1`, `2..5`.
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix(">=") {
+            return rest.parse().ok().map(Self::Ge);
+        }
+        if let Some(rest) = s.strip_prefix("<=") {
+            return rest.parse().ok().map(Self::Le);
+        }
+        if let Some(rest) = s.strip_prefix('>') {
+            return rest.parse().ok().map(Self::Gt);
+        }
+        if let Some(rest) = s.strip_prefix('<') {
+            return rest.parse().ok().map(Self::Lt);
+        }
+        if let Some(rest) = s.strip_prefix('=') {
+            return rest.parse().ok().map(Self::Eq);
+        }
+        if let Some((lo, hi)) = s.split_once("..=") {
+            let a = lo.parse().ok()?;
+            let b = hi.parse().ok()?;
+            return Some(Self::Range(a, b));
+        }
+        if let Some((lo, hi)) = s.split_once("..") {
+            let a = lo.parse().ok()?;
+            let b = hi.parse().ok()?;
+            return Some(Self::Range(a, b));
+        }
+        s.parse().ok().map(Self::Eq)
+    }
+
+    /// Returns `true` when `value` satisfies this numeric predicate.
+    fn matches(self, value: usize) -> bool {
+        match self {
+            Self::Eq(n) => value == n,
+            Self::Gt(n) => value > n,
+            Self::Ge(n) => value >= n,
+            Self::Lt(n) => value < n,
+            Self::Le(n) => value <= n,
+            Self::Range(lo, hi) => value >= lo && value <= hi,
+        }
+    }
 }
 
 /// One parsed query token.
@@ -100,6 +176,8 @@ struct Term {
     needle: String,
     /// Compiled pattern for `/regex/` values (matched instead of `needle`).
     regex: Option<Regex>,
+    /// Parsed numeric predicate for topology count fields.
+    num: Option<NumFilter>,
 }
 
 /// Splits an unquoted `/pattern/` or `/pattern/c` value into its pattern
@@ -124,6 +202,11 @@ impl Term {
             "group" => Some(Field::Group),
             "kind" => Some(Field::Kind),
             "has" => Some(Field::Has),
+            "degree" | "deg" => Some(Field::Degree),
+            "in" => Some(Field::InDegree),
+            "out" => Some(Field::OutDegree),
+            "edge" => Some(Field::Edge),
+            "component" | "comp" => Some(Field::Component),
             _ => None,
         };
         let (field, raw) = token
@@ -141,6 +224,15 @@ impl Term {
             ),
             None => None,
         };
+        let num = matches!(
+            field,
+            Field::Degree
+                | Field::InDegree
+                | Field::OutDegree
+                | Field::Component
+        )
+        .then(|| NumFilter::parse(raw))
+        .flatten();
         let mut needle = raw.to_ascii_lowercase();
         if field == Field::Tag {
             needle = needle.trim_start_matches('#').to_string();
@@ -150,6 +242,7 @@ impl Term {
             field,
             needle,
             regex,
+            num,
         })
     }
 
@@ -184,6 +277,17 @@ impl Term {
                     _ => false,
                 }
             }
+            Field::Degree => self.num.is_some_and(|f| f.matches(node.degree)),
+            Field::InDegree => {
+                self.num.is_some_and(|f| f.matches(node.in_degree))
+            }
+            Field::OutDegree => {
+                self.num.is_some_and(|f| f.matches(node.out_degree))
+            }
+            Field::Edge => node.edge_kinds.iter().any(|k| hit(k, n)),
+            Field::Component => {
+                self.num.is_some_and(|f| f.matches(node.component))
+            }
             Field::Any => {
                 hit(&node.id, n)
                     || hit(&node.label, n)
@@ -199,12 +303,12 @@ impl Term {
 /// A query parsed once and evaluated against many nodes.
 ///
 /// Supports `path:`, `file:`, `tag:`, `group:`, `kind:`, `has:` (`error`,
-/// `warning`, `diagnostics`), unquoted `/regex/` (case-insensitive) or
-/// `/regex/c` (case-sensitive) values for any field, bare substring
-/// tokens, double-quoted values, and `-` negation prefixes. Space-separated
-/// tokens must all match (negated tokens must not); a standalone, unquoted,
-/// uppercase `OR` separates alternatives, binding looser than AND, so
-/// `a b OR c` means `(a AND b) OR c`.
+/// `warning`, `diagnostics`), topology predicates (`degree:`, `in:`, `out:`,
+/// `edge:`, `component:`), unquoted `/regex/` (case-insensitive) or `/regex/c`
+/// (case-sensitive) values, bare substring tokens, double-quoted values, and
+/// `-` negation prefixes. Space-separated tokens must all match (negated tokens
+/// must not); a standalone, unquoted, uppercase `OR` separates alternatives,
+/// binding looser than AND, so `a b OR c` means `(a AND b) OR c`.
 #[derive(Debug, Clone, Default)]
 pub struct Query {
     /// `OR`-separated alternatives, each a list of AND-ed terms.
@@ -606,5 +710,71 @@ mod tests {
         filters.local_depth = 1;
         let local_vis = compute_visibility(&g, &filters, Some(2));
         assert_eq!(local_vis, vec![true, false, true, false]);
+    }
+
+    /// Verifies `degree:`, `in:`, `out:`, `edge:`, and `component:` predicates.
+    #[test]
+    fn matches_topology_predicates() {
+        let input: GraphInput = serde_json::from_value(json!({
+            "nodes": [
+                { "id": "entry" },
+                { "id": "mid" },
+                { "id": "leaf" },
+                { "id": "solo" }
+            ],
+            "edges": [
+                {
+                    "source": "entry",
+                    "target": "mid",
+                    "kind": "import",
+                    "directed": true
+                },
+                {
+                    "source": "mid",
+                    "target": "leaf",
+                    "kind": "calls",
+                    "directed": true
+                }
+            ]
+        }))
+        .expect("valid graph");
+        let g = Graph::from_input(input).0;
+        let (entry, mid, leaf, solo) =
+            (&g.nodes[0], &g.nodes[1], &g.nodes[2], &g.nodes[3]);
+
+        // Degree comparisons and ranges.
+        assert!(matches_query(mid, "degree:2"));
+        assert!(matches_query(mid, "degree:=2"));
+        assert!(matches_query(mid, "degree:>1"));
+        assert!(!matches_query(entry, "degree:>1"));
+        assert!(matches_query(entry, "deg:>=1 deg:<=2"));
+        assert!(matches_query(solo, "degree:0"));
+        assert!(matches_query(entry, "degree:1..2"));
+        assert!(!matches_query(solo, "degree:1..2"));
+
+        // Directed in/out degree: entry has in=0 out=1, leaf has in=1 out=0.
+        assert!(matches_query(entry, "in:0 out:>0"));
+        assert!(!matches_query(mid, "in:0"));
+        assert!(matches_query(leaf, "out:0 in:1"));
+        assert!(matches_query(solo, "in:0 out:0"));
+
+        // Incident edge kinds (substring and regex).
+        assert!(matches_query(entry, "edge:import -edge:calls"));
+        assert!(matches_query(mid, "edge:import edge:calls"));
+        assert!(matches_query(leaf, "edge:/^call/"));
+        assert!(!matches_query(solo, "edge:import"));
+
+        // Connected components ranked largest-first: {entry, mid, leaf} = 1.
+        assert_eq!(g.component_count, 2);
+        assert!(matches_query(entry, "component:1"));
+        assert!(matches_query(mid, "comp:1"));
+        assert!(matches_query(solo, "component:2"));
+        assert!(!matches_query(solo, "component:1"));
+        assert!(matches_query(solo, "component:>1"));
+
+        // Incomplete numeric token matches nothing without flagging regex err.
+        let partial = Query::parse("degree:>");
+        assert!(partial.error().is_none());
+        assert!(!partial.matches(mid));
     }
 }
