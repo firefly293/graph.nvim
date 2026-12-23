@@ -72,6 +72,23 @@ function M.calls(opts)
     return session.start(merged)
 end
 
+--- Opens the git diff blast-radius graph around changed files.
+---@param opts? table `depth` (0..6), `base` (git ref), plus `open()` options.
+---@return GraphSession|nil
+function M.diff(opts)
+    opts = opts or {}
+    local git_cfg = {
+        diff_depth = opts.depth,
+        base = opts.base,
+    }
+    local merged = vim.tbl_deep_extend("force", {
+        provider = "diff",
+        config = { git = git_cfg },
+    }, opts)
+    merged.depth, merged.base = nil, nil
+    return session.start(merged)
+end
+
 --- Opens the built-in multi-cluster demo graph in a floating window.
 ---@param opts? table
 ---@return GraphSession|nil

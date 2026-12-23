@@ -1940,6 +1940,106 @@ test("git status, churn sizing, and theme git colors", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("diff provider filters blast radius and delegates refs", function()
+    local diff_prov = require("graph.providers.diff")
+    local providers = require("graph.providers")
+    assert(providers.get("diff") == diff_prov)
+
+    local dir = vim.fn.tempname()
+    local function gcmd(args)
+        local cmd = { "git", "-C", dir }
+        for _, a in ipairs(args) do
+            table.insert(cmd, a)
+        end
+        local res = vim.system(cmd):wait(4000)
+        assert(res.code == 0, "git failed: " .. (res.stderr or ""))
+    end
+
+    -- Chain: app.lua -> svc.lua -> core.lua; far.lua is isolated.
+    write_file(dir .. "/lua/core.lua", "return { x = 1 }\n")
+    write_file(dir .. "/lua/svc.lua", "local c = require('core')\nreturn c\n")
+    write_file(dir .. "/lua/app.lua", "local s = require('svc')\nreturn s\n")
+    write_file(dir .. "/lua/far.lua", "return {}\n")
+    gcmd({ "init", "-q" })
+    gcmd({ "config", "user.email", "test@example.com" })
+    gcmd({ "config", "user.name", "Tester" })
+    gcmd({ "add", "." })
+    gcmd({ "commit", "-q", "-m", "init" })
+
+    -- Modify core.lua only.
+    write_file(dir .. "/lua/core.lua", "return { x = 2 }\n")
+
+    local function id_set(g)
+        local s = {}
+        for _, n in ipairs(g.nodes) do
+            s[n.id] = n
+        end
+        return s
+    end
+
+    -- Depth 0: only changed file, tagged git:changed.
+    local cfg0 = require("graph.config").merge({
+        project = { use_git = false },
+        git = { diff_depth = 0 },
+    })
+    local g0 = diff_prov.scan({ root = dir, config = cfg0 })
+    local s0 = id_set(g0)
+    assert(#g0.nodes == 1 and s0["lua/core.lua"] ~= nil)
+    assert(vim.tbl_contains(s0["lua/core.lua"].tags, "git:changed"))
+    assert(g0.initial_focus == "lua/core.lua")
+
+    -- Depth 1: core.lua + direct dependent svc.lua.
+    local cfg1 = require("graph.config").merge({
+        project = { use_git = false },
+        git = { diff_depth = 1 },
+    })
+    local g1 = diff_prov.scan({ root = dir, config = cfg1 })
+    local s1 = id_set(g1)
+    assert(#g1.nodes == 2 and s1["lua/core.lua"] and s1["lua/svc.lua"])
+    assert(s1["lua/app.lua"] == nil and s1["lua/far.lua"] == nil)
+    assert(#g1.edges == 1)
+
+    -- Depth 2: reaches app.lua, still excludes unrelated far.lua.
+    local cfg2 = require("graph.config").merge({
+        project = { use_git = false },
+        git = { diff_depth = 2 },
+    })
+    local g2 = diff_prov.scan({ root = dir, config = cfg2 })
+    local s2 = id_set(g2)
+    assert(#g2.nodes == 3 and s2["lua/app.lua"] and s2["lua/far.lua"] == nil)
+
+    -- Diff against HEAD~1 after committing picks up committed changes too.
+    gcmd({ "add", "lua/core.lua" })
+    gcmd({ "commit", "-q", "-m", "update core" })
+    local g_clean = diff_prov.scan({ root = dir, config = cfg1 })
+    assert(#g_clean.nodes == 0)
+    local cfg_base = require("graph.config").merge({
+        project = { use_git = false },
+        git = { diff_depth = 1, base = "HEAD~1" },
+    })
+    local g_base = diff_prov.scan({ root = dir, config = cfg_base })
+    local sb = id_set(g_base)
+    assert(#g_base.nodes == 2 and sb["lua/core.lua"] and sb["lua/svc.lua"])
+
+    -- find_references delegates cleanly to project.
+    local refs = diff_prov.find_references({
+        root = dir,
+        source = "lua/svc.lua",
+        target = "lua/core.lua",
+        source_meta = { path = dir .. "/lua/svc.lua" },
+        read_lines = function(p)
+            return vim.fn.readfile(p)
+        end,
+    })
+    assert(#refs == 1 and refs[1].lnum == 1)
+
+    -- get_options reflects diff_depth for drawer Provider tab.
+    local opts = diff_prov.get_options(cfg2)
+    assert(#opts == 1 and opts[1].key == "diff_depth" and opts[1].value == "2")
+
+    vim.fn.delete(dir, "rf")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

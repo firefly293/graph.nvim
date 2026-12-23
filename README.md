@@ -56,6 +56,7 @@ Requires **Neovim >= 0.10** and **Rust/Cargo** to build `graph-engine`:
         "GraphToggle",
         "GraphSidebar",
         "GraphCalls",
+        "GraphDiff",
         "GraphPath",
         "GraphRefresh",
         "GraphPreset",
@@ -80,6 +81,7 @@ full Neovim manual via `:help graph`.
 | `:GraphSidebar [provider]` | Open a persistent, live-updating vertical split sidebar.                        |
 | `:GraphToggle [provider]`  | Toggle the graph window open or closed.                                         |
 | `:GraphCalls [depth] [dir]` | LSP call graph from the function under the cursor (`dir`: `both`/`incoming`/`outgoing`). |
+| `:GraphDiff [depth] [base]` | Blast-radius graph of git-changed files plus their N-hop import neighbors (`base`: optional git ref). |
 | `:GraphPath [from] {to}`   | Show the shortest path from the current file (or `from`) to `to` in the open graph; no args clears. Also `require("graph").path(to, { from, fit })`. |
 | `:GraphRefresh`            | Re-scan the workspace and update the active live graph.                         |
 | `:GraphPreset <name>`      | Launch the graph using a named preset from `.graph.nvim.json` or global config. |
@@ -93,6 +95,9 @@ full Neovim manual via `:help graph`.
 - **`project`**: Multi-language code graph (Rust, Lua, JS/TS, Python, C/C++,
   Markdown, Go, Java, Kotlin, Zig, Elixir, C#, Ruby) classifying nodes as
   `source`, `test`, `doc`, or `config` with directed `import` edges.
+- **`diff`** (`:GraphDiff`): Git working-tree / ref blast-radius subgraph —
+  changed files plus all nodes within `git.diff_depth` import hops (tagged
+  `git:changed`, with configurable hop depth in the drawer's Source tab).
 - **`obsidian`**: Auto-detected whenever `.obsidian/` exists. Imports
   `.obsidian/graph.json` (`colorGroups`, `showOrphans`, `showAttachments`,
   `showTags`, `hideUnresolved`, `search`), links notes/attachments/tags/unresolved
@@ -173,6 +178,13 @@ require("graph").setup({
         sync_colorscheme = true,
         async_scan = true,
         incremental_updates = true,
+        diagnostics = true,
+        git_status = true,
+    },
+    git = {
+        diff_depth = 1, -- blast-radius hops for :GraphDiff (0-6)
+        size_by_churn = false, -- scale project nodes by recent commit churn
+        churn_commits = 200,
     },
     engine = {
         filters = {
@@ -246,6 +258,24 @@ require("graph").setup({
     symbols = { lsp_symbols = true, lsp_refs = true },
 })
 ```
+
+## Git Overlays & Diff Blast Radius
+
+- **Live status badges**: modified, staged, untracked, and conflicted files get
+  a top-left git badge and footer pill (updating on `BufWritePost` and
+  `FocusGained`), styled from `GitSigns*` / `Diff*` highlight groups or
+  `engine.theme.git_{modified,staged,untracked,conflict}`. Toggle badges with
+  Display → Git status (`engine.ui.show_git_status`) or disable collection via
+  `live.git_status = false`.
+- **Git query predicates**: filter or color nodes with `has:changed` (`dirty`,
+  `git`), `has:modified`, `has:staged`, `has:untracked`, or `has:conflict`
+  (e.g. `has:changed OR degree:>6`).
+- **`:GraphDiff [depth] [base]`** (`diff` provider): isolates changed files and
+  their `depth`-hop import neighborhood (`base` optionally diffs against a git
+  ref like `main` or `HEAD~1`).
+- **Churn sizing**: enable `git.size_by_churn = true` (or toggle *Size by git
+  churn* in the drawer's Source tab) to size project nodes by recent commit
+  frequency across `git.churn_commits` commits.
 
 ## Edge Navigation
 

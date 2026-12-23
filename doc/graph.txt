@@ -42,6 +42,7 @@ Installation with `lazy.nvim`: >lua
             "GraphToggle",
             "GraphSidebar",
             "GraphCalls",
+            "GraphDiff",
             "GraphPath",
             "GraphRefresh",
             "GraphPreset",
@@ -60,7 +61,8 @@ mouse support, and registered providers.
                                                                       *:Graph*
 :Graph [provider]       Open the graph in the configured default window mode
                         (`float` by default). Optional `[provider]` overrides
-                        `provider` (`project`, `obsidian`, `symbols`, etc.).
+                        `provider` (`project`, `diff`, `obsidian`, `symbols`,
+                        `lsp`, etc.).
 
                                                                *:GraphSidebar*
 :GraphSidebar [provider]
@@ -76,6 +78,13 @@ mouse support, and registered providers.
                         Uses call hierarchy; servers without it fall back to
                         references (callers only). `direction` is `both`,
                         `incoming`, or `outgoing`.
+
+                                                                  *:GraphDiff*
+:GraphDiff [depth] [base]
+                        Blast-radius graph of git-changed files plus their
+                        `depth`-hop import neighbors (default `git.diff_depth`,
+                        `1`). Optional `base` diffs against a git ref (e.g.
+                        `main` or `HEAD~1`) in addition to the working tree.
 
                                                                *:GraphRefresh*
 :GraphRefresh           Re-scan the workspace and push updated nodes/edges to
@@ -167,8 +176,14 @@ Built-in providers registered under |graph-providers|:
     Scans workspace files (`git ls-files` with pure `vim.uv` fallback) and
     extracts links across Rust, Lua, JS/TS, Python, C/C++, Markdown, Go, Java,
     Kotlin, Zig, Elixir, C#, and Ruby. Classifies `kind` as `source`, `test`,
-    `doc`, or `config` with directed `import` edges and runtime option
-    `use_git`.
+    `doc`, or `config` with directed `import` edges and runtime options
+    `use_git` and `size_by_churn`.
+
+`diff`
+    Builds a blast-radius subgraph from `project`: git-changed files (working
+    tree plus optional `git.base` ref) and all nodes within `git.diff_depth`
+    import hops. Directly changed files are tagged `git:changed`; hop depth is
+    adjustable in the drawer's Source tab (`diff_depth`).
 
 `obsidian`
     Auto-imports `.obsidian/graph.json` (`colorGroups`, `showOrphans`,
@@ -209,6 +224,13 @@ Defaults passed to `require("graph").setup(opts)`: >lua
             async_scan = true,
             incremental_updates = true,
             diagnostics = true, -- node error/warning badges
+            git_status = true, -- node git working-tree badges
+        },
+        git = {
+            diff_depth = 1, -- blast-radius hops for :GraphDiff (0-6)
+            base = nil, -- optional git ref to diff against
+            size_by_churn = false, -- scale node size by recent commit churn
+            churn_commits = 200,
         },
         lsp = { direction = "both", depth = 2, max_nodes = 200 },
         project = {
@@ -251,6 +273,9 @@ Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
   `kind:`. Bare text searches id, label, subtitle, kind, group, and tags.
 - `has:error`, `has:warning`, `has:diagnostics` match nodes by their live
   LSP diagnostics (e.g. `has:error OR has:warning`).
+- `has:changed` (`dirty`, `git`), `has:modified`, `has:staged`,
+  `has:untracked`, `has:conflict` match nodes by their git working-tree status
+  (toggle badges with Display -> Git status / `engine.ui.show_git_status`).
 - Topology predicates: `degree:<op><N>` (`deg:`), `in:<op><N>` (e.g. `in:0`
   for entrypoints), `out:<op><N>` (e.g. `out:0` for leaves), `edge:<kind>`
   (incident edge kind), and `component:<op><N>` (`comp:`, 1 = largest).
@@ -279,6 +304,10 @@ Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
 
 `require("graph").sidebar(opts)`                     *graph.sidebar()*
     Open persistent right-hand `vsplit` graph session.
+
+`require("graph").diff(opts)`                           *graph.diff()*
+    Open git diff blast-radius graph (`provider = "diff"`). Accepts `depth`
+    (0..6), `base` (optional git ref), plus any `open()` options.
 
 `require("graph").demo(opts)`                           *graph.demo()*
     Open built-in demo graph in a float.

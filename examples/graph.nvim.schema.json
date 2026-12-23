@@ -11,7 +11,7 @@
         },
         "provider": {
             "type": "string",
-            "description": "Default provider ('auto', 'project', 'obsidian', 'symbols', or custom)."
+            "description": "Default provider ('auto', 'project', 'diff', 'obsidian', 'symbols', 'lsp', or custom)."
         },
         "binary_path": {
             "type": ["string", "null"]
