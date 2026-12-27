@@ -112,20 +112,52 @@ function M.parse_porcelain_z(stdout)
     return out
 end
 
---- Returns working-tree git status keyed by normalized repo-relative path.
+--- `git status` arguments, limited to files under the `-C` directory.
+local STATUS_ARGS = {
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--",
+    ".",
+}
+
+--- `git rev-parse` arguments printing the `-C` directory's path inside its
+--- repository (`sub/dir/`, or empty at the top level).
+local PREFIX_ARGS = { "rev-parse", "--show-prefix" }
+
+--- Rebases repo-relative `statuses` onto the directory `prefix_out` (from
+--- `PREFIX_ARGS`) names. Porcelain paths are always relative to the
+--- repository, while node IDs are relative to a root that may be nested.
+---@param statuses table<string, GraphGitStatus>
+---@param prefix_out string|nil
+---@return table<string, GraphGitStatus>
+local function rebase(statuses, prefix_out)
+    local prefix = (prefix_out or ""):gsub("\r?\n$", "")
+    if prefix == "" then
+        return statuses
+    end
+    local out = {}
+    for rel, status in pairs(statuses) do
+        if rel:sub(1, #prefix) == prefix then
+            out[rel:sub(#prefix + 1)] = status
+        end
+    end
+    return out
+end
+
+--- Returns working-tree git status keyed by normalized `root`-relative path.
 ---@param root string|nil
 ---@return table<string, GraphGitStatus>
 function M.status(root)
     if type(root) ~= "string" or root == "" then
         return {}
     end
-    local stdout = run_git(root, {
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-    })
-    return M.parse_porcelain_z(stdout)
+    local statuses = M.parse_porcelain_z(run_git(root, STATUS_ARGS))
+    if next(statuses) == nil then
+        return statuses
+    end
+    return rebase(statuses, run_git(root, PREFIX_ARGS))
 end
 
 --- Runs `git status` asynchronously and invokes `cb(statuses)` on the main
@@ -141,30 +173,36 @@ function M.status_async(root, cb)
         cb({})
         return
     end
-    local cmd = git_argv(root, {
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-    })
-    local ok = pcall(
-        vim.system,
-        cmd,
-        { text = false },
-        vim.schedule_wrap(function(res)
-            if type(res) ~= "table" or res.code ~= 0 then
-                cb({})
-                return
-            end
-            cb(M.parse_porcelain_z(res.stdout))
-        end)
-    )
-    if not ok then
-        cb({})
+    local function run(args, on_stdout)
+        local ok = pcall(
+            vim.system,
+            git_argv(root, args),
+            { text = false },
+            vim.schedule_wrap(function(res)
+                if type(res) ~= "table" or res.code ~= 0 then
+                    cb({})
+                    return
+                end
+                on_stdout(res.stdout)
+            end)
+        )
+        if not ok then
+            cb({})
+        end
     end
+    run(STATUS_ARGS, function(stdout)
+        local statuses = M.parse_porcelain_z(stdout)
+        if next(statuses) == nil then
+            cb(statuses)
+            return
+        end
+        run(PREFIX_ARGS, function(prefix)
+            cb(rebase(statuses, prefix))
+        end)
+    end)
 end
 
---- Returns the set of repo-relative paths differing from `base` (e.g. `HEAD`,
+--- Returns the set of `root`-relative paths differing from `base` (e.g. `HEAD`,
 --- `main`, `HEAD~3`).
 ---@param root string|nil
 ---@param base string|nil
@@ -179,7 +217,13 @@ function M.diff_files(root, base)
     then
         return out
     end
-    local stdout = run_git(root, { "diff", "--name-only", "-z", base })
+    local stdout = run_git(root, {
+        "diff",
+        "--name-only",
+        "--relative",
+        "-z",
+        base,
+    })
     if not stdout or stdout == "" then
         return out
     end
@@ -275,7 +319,8 @@ function M.node_statuses(root, graph, by_rel)
     return out
 end
 
---- Counts per-file touches across the last `commits` commits in `root`.
+--- Counts per-file (`root`-relative) touches across the last `commits` commits
+--- in `root`.
 ---@param root string|nil
 ---@param commits? integer
 ---@return table<string, integer>
@@ -288,6 +333,7 @@ function M.churn(root, commits)
     local stdout = run_git(root, {
         "log",
         "--name-only",
+        "--relative",
         "--pretty=format:",
         "-n",
         tostring(limit),

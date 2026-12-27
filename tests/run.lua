@@ -1940,6 +1940,63 @@ test("git status, churn sizing, and theme git colors", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("git features work for a project nested inside a repository", function()
+    local git = require("graph.git")
+    local repo = vim.fn.tempname()
+    local root = repo .. "/my pkgs/app"
+    local function gcmd(...)
+        local res = vim.system({ "git", "-C", repo, ... }):wait(4000)
+        assert(res.code == 0, "git failed: " .. (res.stderr or ""))
+    end
+    local function keys(tbl)
+        local out = vim.tbl_keys(tbl)
+        table.sort(out)
+        return table.concat(out, ",")
+    end
+    write_file(root .. "/src/a.lua", 'require("src.b")\n')
+    write_file(root .. "/src/b.lua", "return 1\n")
+    -- Same relative path at the repository top level: must never match.
+    write_file(repo .. "/src/b.lua", "return 1\n")
+    gcmd("init", "-q")
+    gcmd("config", "user.email", "test@example.com")
+    gcmd("config", "user.name", "Tester")
+    gcmd("add", ".")
+    gcmd("commit", "-q", "-m", "init")
+    write_file(repo .. "/src/b.lua", "return 2\n")
+    gcmd("commit", "-q", "-a", "-m", "outside")
+    write_file(repo .. "/src/b.lua", "return 3\n")
+    assert(keys(git.status(root)) == "", "outside changes are ignored")
+
+    write_file(root .. "/src/a.lua", 'require("src.b")\n-- edit\n')
+    write_file(root .. "/new.lua", "return 0\n")
+    assert(keys(git.status(root)) == "new.lua,src/a.lua")
+    local async
+    git.status_async(root, function(st)
+        async = st
+    end)
+    assert(vim.wait(4000, function()
+        return async ~= nil
+    end))
+    assert(vim.deep_equal(async, git.status(root)), vim.inspect(async))
+
+    assert(keys(git.diff_files(root, "HEAD~1")) == "src/a.lua")
+    local churn = git.churn(root, 10)
+    assert(keys(churn) == "src/a.lua,src/b.lua", vim.inspect(churn))
+    assert(churn["src/b.lua"] == 1, "outside commits are not counted")
+
+    local cfg = require("graph.config").merge({ git = { diff_depth = 0 } })
+    local g = require("graph.providers.diff").scan({
+        root = root,
+        config = cfg,
+    })
+    local ids = {}
+    for _, n in ipairs(g.nodes) do
+        ids[n.id] = true
+    end
+    assert(keys(ids) == "new.lua,src/a.lua", vim.inspect(ids))
+    vim.fn.delete(repo, "rf")
+end)
+
 test("diff provider filters blast radius and delegates refs", function()
     local diff_prov = require("graph.providers.diff")
     local providers = require("graph.providers")
