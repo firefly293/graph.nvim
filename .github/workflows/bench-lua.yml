@@ -1,0 +1,55 @@
+name: Bench Lua
+
+# Workspace scan timings and editor freezes for a generated project. PRs
+# compare base and head on the same runner. Results never fail the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      compare_ref:
+        description: "Branch, tag, or SHA to compare against"
+        required: false
+        default: "main"
+        type: string
+  pull_request:
+    paths:
+      - "lua/graph/**"
+      - "tests/bench.lua"
+      - ".github/workflows/bench-lua.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-lua-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Scan benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BASE_REF: >-
+        ${{ github.event.pull_request.base.sha || inputs.compare_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+
+      - name: Compare scans
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --verify -q "${BASE_REF}^{commit}" \
+            || git rev-parse --verify "origin/${BASE_REF}^{commit}")"
+          base="${RUNNER_TEMP}/base"
+          git worktree add --detach "${base}" "${sha}"
+          bench() { nvim --headless -u NONE -l tests/bench.lua "$@"; }
+          bench "${base}" "${RUNNER_TEMP}/base.json"
+          bench "${PWD}" "${RUNNER_TEMP}/head.json" \
+            "${RUNNER_TEMP}/base.json" | tee -a "${GITHUB_STEP_SUMMARY}"
