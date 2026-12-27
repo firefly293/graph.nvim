@@ -54,6 +54,65 @@ impl DotPainter for Painter<'_, '_> {
     }
 }
 
+/// Dot coordinates `(x, y)` from the top left.
+pub type Dot = (usize, usize);
+
+/// Set of dots, for layers where everything has one color. With no colors
+/// or bits to combine, painting a dot is a single byte store, which matters
+/// when dense graphs paint every dot a hundred times over.
+pub struct DotMask {
+    /// Width in dots.
+    width: usize,
+    /// `1` per painted dot, row by row.
+    dots: Vec<u8>,
+}
+
+impl DotMask {
+    /// Adds the Bresenham line from `a` to `b`: the same dots as
+    /// [`for_each_line_point`], computed without branching per dot.
+    #[inline]
+    pub fn line(&mut self, (x1, y1): Dot, (x2, y2): Dot) {
+        let (dx, dy) = (x2.abs_diff(x1), y2.abs_diff(y1));
+        let shallow = dy < dx;
+        // Walk along the longer axis in increasing order, stepping sideways
+        // by wrapping addition so it can go either way.
+        let swap = if shallow { x1 > x2 } else { y1 > y2 };
+        let ((x1, y1), (x2, y2)) = if swap {
+            ((x2, y2), (x1, y1))
+        } else {
+            ((x1, y1), (x2, y2))
+        };
+        let (long, short, ahead, aside) = if shallow {
+            let down = y2 >= y1;
+            let row = self.width;
+            (dx, dy, 1, if down { row } else { row.wrapping_neg() })
+        } else {
+            let right = x2 >= x1;
+            (dy, dx, self.width, if right { 1 } else { usize::MAX })
+        };
+        let (add, sub) = (2 * short as isize, 2 * long as isize);
+        let mut d = add - long as isize;
+        let mut at = y1 * self.width + x1;
+        for _ in 0..=long {
+            if let Some(dot) = self.dots.get_mut(at) {
+                *dot = 1;
+            }
+            let sideways = -isize::from(d > 0);
+            at = at
+                .wrapping_add(ahead)
+                .wrapping_add(aside & sideways as usize);
+            d += add - (sub & sideways);
+        }
+    }
+
+    /// Adds every dot of `other`.
+    pub fn merge(&mut self, other: &Self) {
+        for (dot, &more) in self.dots.iter_mut().zip(&other.dots) {
+            *dot |= more;
+        }
+    }
+}
+
 /// One Braille cell: row-major 2x4 dot bits and the last painted color.
 #[derive(Clone, Copy)]
 struct DotCell {
@@ -117,6 +176,68 @@ impl BrailleRaster {
             current: vec![EMPTY; self.current.len()],
             composite: Vec::new(),
             dirty: false,
+        }
+    }
+
+    /// Clips and projects a world-space line to its end dots, or `None`
+    /// when it misses the view.
+    #[inline]
+    pub fn project_line(
+        &self,
+        (x1, y1): (f64, f64),
+        (x2, y2): (f64, f64),
+    ) -> Option<(Dot, Dot)> {
+        let [xmin, xmax] = self.x_bounds;
+        let [ymin, ymax] = self.y_bounds;
+        let inside = |x: f64, y: f64| {
+            (xmin..=xmax).contains(&x) && (ymin..=ymax).contains(&y)
+        };
+        let mut line = LineSegment::new(Point::new(x1, y1), Point::new(x2, y2));
+        // Most lines need no clipping when the whole graph is in view.
+        if !(inside(x1, y1) && inside(x2, y2)) {
+            line = cohen_sutherland::clip_line(
+                line,
+                Window::new(xmin, xmax, ymin, ymax),
+            )?;
+        }
+        Some((
+            self.get_point(line.p1.x, line.p1.y)?,
+            self.get_point(line.p2.x, line.p2.y)?,
+        ))
+    }
+
+    /// An empty mask covering this raster's dots.
+    pub fn mask(&self) -> DotMask {
+        DotMask {
+            width: self.width * 2,
+            dots: vec![0; self.current.len() * 8],
+        }
+    }
+
+    /// Paints every dot of `mask` with `color`.
+    pub fn paint_mask(&mut self, mask: &DotMask, color: Color) {
+        if self.width == 0 {
+            return;
+        }
+        let mut patterns = vec![0u8; self.width];
+        let cell_rows = self.current.chunks_exact_mut(self.width);
+        for (cells, rows) in
+            cell_rows.zip(mask.dots.chunks_exact(self.width * 8))
+        {
+            patterns.fill(0);
+            for (r, row) in rows.chunks_exact(self.width * 2).enumerate() {
+                for (p, pair) in patterns.iter_mut().zip(row.as_chunks::<2>().0)
+                {
+                    *p |= (pair[0] | (pair[1] << 1)) << (2 * r);
+                }
+            }
+            for (cell, &pattern) in cells.iter_mut().zip(&patterns) {
+                if pattern != 0 {
+                    cell.pattern |= pattern;
+                    cell.color = color;
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -207,27 +328,7 @@ impl DotPainter for BrailleRaster {
     }
 
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, color: Color) {
-        let [xmin, xmax] = self.x_bounds;
-        let [ymin, ymax] = self.y_bounds;
-        let inside = |x: f64, y: f64| {
-            (xmin..=xmax).contains(&x) && (ymin..=ymax).contains(&y)
-        };
-        let whole = LineSegment::new(Point::new(x1, y1), Point::new(x2, y2));
-        // Most lines need no clipping when the whole graph is in view.
-        let segment = if inside(x1, y1) && inside(x2, y2) {
-            whole
-        } else if let Some(clipped) = cohen_sutherland::clip_line(
-            whole,
-            Window::new(xmin, xmax, ymin, ymax),
-        ) {
-            clipped
-        } else {
-            return;
-        };
-        let (p, q) = (segment.p1, segment.p2);
-        let (Some(a), Some(b)) =
-            (self.get_point(p.x, p.y), self.get_point(q.x, q.y))
-        else {
+        let Some((a, b)) = self.project_line((x1, y1), (x2, y2)) else {
             return;
         };
         let width = self.width;
@@ -312,6 +413,57 @@ mod tests {
     use ratatui::widgets::canvas::Canvas;
 
     use super::*;
+
+    /// Verifies single-color masks paint exactly the dots and colors of
+    /// individually painted lines, in every direction and when clipped.
+    #[test]
+    fn mask_matches_painted_lines() {
+        let area = Rect::new(0, 0, 31, 17);
+        let (xb, yb) = ([0.0, 61.0], [0.0, 67.0]);
+        let mut rng = crate::rng::Rng::seeded(9);
+        let mut lines: Vec<_> = (0..400)
+            .map(|_| {
+                let mut p = || {
+                    (
+                        f64::from(rng.range(-8.0, 70.0)),
+                        f64::from(rng.range(-8.0, 76.0)),
+                    )
+                };
+                (p(), p())
+            })
+            .collect();
+        // Every slope around a point, plus edges, corners, and single dots.
+        for k in -12..=12 {
+            let k = f64::from(k);
+            for end in [(12.0, k), (-12.0, k), (k, 12.0), (k, -12.0)] {
+                lines.push(((30.0, 33.0), (30.0 + end.0, 33.0 + end.1)));
+            }
+        }
+        lines.push(((0.0, 0.0), (61.0, 67.0)));
+        lines.push(((61.0, 0.0), (0.0, 67.0)));
+        lines.push(((0.0, 67.0), (61.0, 67.0)));
+        lines.push(((61.0, 0.0), (61.0, 0.0)));
+
+        for batch in lines.chunks(1).chain(lines.chunks(60)) {
+            let mut painted = BrailleRaster::new(area, xb, yb);
+            let mut masked = BrailleRaster::new(area, xb, yb);
+            let (mut mask, mut second) = (masked.mask(), masked.mask());
+            for (i, &(p, q)) in batch.iter().enumerate() {
+                painted.line(p.0, p.1, q.0, q.1, Color::Red);
+                if let Some((a, b)) = masked.project_line(p, q) {
+                    let half = if i % 2 == 0 { &mut mask } else { &mut second };
+                    half.line(a, b);
+                }
+            }
+            mask.merge(&second);
+            masked.paint_mask(&mask, Color::Red);
+            let mut expected = Buffer::empty(area);
+            let mut actual = Buffer::empty(area);
+            painted.flush(area, &mut expected);
+            masked.flush(area, &mut actual);
+            assert_eq!(actual, expected, "{batch:?}");
+        }
+    }
 
     /// Verifies lines, dots, and layer replacement match ratatui's Braille
     /// canvas cell for cell, including clipped and steep lines.

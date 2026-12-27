@@ -107,6 +107,9 @@ const FLOW_BOOST: f32 = 0.45;
 /// Minimum edges per thread before an edge layer is painted in parallel.
 const PAR_EDGES_PER_THREAD: usize = 4096;
 
+/// Lines needed before a [`DotMask`] is worth allocating and converting.
+const MASK_MIN_LINES: usize = 256;
+
 /// Edge classification and disc nodes need this many times
 /// [`PAR_EDGES_PER_THREAD`] items per thread before running in parallel:
 /// their per-item work is small (and mostly culled when zoomed in), so
@@ -616,6 +619,7 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
         flow_t: app.flow_seconds(),
         threads: app.ui.render_threads,
         par_min: PAR_EDGES_PER_THREAD,
+        mask_min: MASK_MIN_LINES,
     };
     render_canvas_with(app, canvas_area, buf, opts);
 }
@@ -633,6 +637,8 @@ struct CanvasOpts {
     threads: usize,
     /// Minimum edges per thread for parallel line painting.
     par_min: usize,
+    /// Minimum lines before a single-color tier goes through a [`DotMask`].
+    mask_min: usize,
 }
 
 /// One dot-painted canvas layer, drawable on any [`DotPainter`].
@@ -1081,18 +1087,73 @@ impl<'a> Frame<'a> {
         };
         let per_thread = opts.par_min.max(1) * per_thread;
         let threads = worker_threads(opts.threads, len / per_thread);
+        if let Pass::Lines(tier) = pass
+            && len >= opts.mask_min
+            && let Some(color) = self.single_color(tier)
+        {
+            self.mask_lines(tier, color, raster, threads);
+            return true;
+        }
         if threads < 2 {
             return self.run(pass, raster);
         }
-        paint_parallel(raster, len, threads, |part, range| match pass {
-            Pass::Lines(tier) => {
-                for item in &self.tiers.get(tier)[range] {
-                    draw_edge_line(part, app, item);
+        let blank = || raster.blank();
+        let parts =
+            paint_chunks(len, threads, blank, |part, range| match pass {
+                Pass::Lines(tier) => {
+                    for item in &self.tiers.get(tier)[range] {
+                        draw_edge_line(part, app, item);
+                    }
                 }
-            }
-            _ => self.disc_nodes(part, range),
-        });
+                _ => self.disc_nodes(part, range),
+            });
+        for part in &parts {
+            raster.merge(part);
+        }
         true
+    }
+
+    /// The color every line of `tier` is drawn in, if there is just one.
+    fn single_color(&self, tier: Tier) -> Option<Color> {
+        let items = self.tiers.get(tier);
+        let color = items.first()?.color;
+        let taper = self.app.ui.edge_taper;
+        items
+            .iter()
+            .all(|e| e.color == color && !(taper && e.geom.directed))
+            .then_some(color)
+    }
+
+    /// Paints `tier`'s lines in `color` through a [`DotMask`].
+    fn mask_lines(
+        &self,
+        tier: Tier,
+        color: Color,
+        raster: &mut BrailleRaster,
+        threads: usize,
+    ) {
+        let items = self.tiers.get(tier);
+        let view = &*raster;
+        let to64 = |(x, y): (f32, f32)| (f64::from(x), f64::from(y));
+        let mut parts = paint_chunks(
+            items.len(),
+            threads,
+            || view.mask(),
+            |mask, range| {
+                for item in &items[range] {
+                    let (p, q) = (to64(item.geom.start), to64(item.geom.end));
+                    if let Some((a, b)) = view.project_line(p, q) {
+                        mask.line(a, b);
+                    }
+                }
+            },
+        );
+        if let Some(mut mask) = parts.pop() {
+            for part in &parts {
+                mask.merge(part);
+            }
+            raster.paint_mask(&mask, color);
+        }
     }
 
     /// Draws diagnostic (top-right) and git status (top-left) badges just
@@ -1269,40 +1330,43 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Paints `0..len` split into `threads` ordered chunks, each into its own
-/// raster on a scoped thread, then merges the chunks in order, which is
-/// identical to painting the whole range sequentially.
-fn paint_parallel<F>(
-    raster: &mut BrailleRaster,
+/// Paints `0..len` split into `threads` ordered chunks, each onto its own
+/// `blank()` canvas on a scoped thread (the last on this one), and returns
+/// the canvases in order.
+fn paint_chunks<T, F>(
     len: usize,
     threads: usize,
+    blank: impl Fn() -> T,
     paint: F,
-) where
-    F: Fn(&mut BrailleRaster, Range<usize>) + Sync,
+) -> Vec<T>
+where
+    T: Send,
+    F: Fn(&mut T, Range<usize>) + Sync,
 {
-    let chunk = len.div_ceil(threads.max(1)).max(1);
-    let template = raster.blank();
+    let threads = threads.max(1);
     let paint = &paint;
-    let parts: Vec<BrailleRaster> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..len)
-            .step_by(chunk)
-            .map(|start| {
-                let mut part = template.blank();
-                let range = start..(start + chunk).min(len);
-                scope.spawn(move || {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        let mut last = blank();
+        for t in 0..threads {
+            let range = len * t / threads..len * (t + 1) / threads;
+            if t + 1 == threads {
+                paint(&mut last, range);
+            } else {
+                let mut part = blank();
+                handles.push(scope.spawn(move || {
                     paint(&mut part, range);
                     part
-                })
-            })
-            .collect();
-        handles
+                }));
+            }
+        }
+        let mut parts: Vec<T> = handles
             .into_iter()
             .map(|h| h.join().expect("paint thread panicked"))
-            .collect()
-    });
-    for part in &parts {
-        raster.merge(part);
-    }
+            .collect();
+        parts.push(last);
+        parts
+    })
 }
 
 /// Adapts a closure to a ratatui [`Shape`] so a [`Pass`] can paint through
@@ -2495,6 +2559,7 @@ mod tests {
                 flow_t: 1.25,
                 threads,
                 par_min: 1,
+                mask_min: 1,
             };
             render_canvas_with(app, area, &mut fast, opts(true, true, 3));
             render_canvas_with(app, area, &mut slow, opts(false, false, 1));
@@ -2553,6 +2618,14 @@ mod tests {
                         app.hovered_edge = Some((a.min(b), a.max(b)));
                     }
                     check(&app, &format!("{style:?} zoom {zoom} opts {opts}"));
+                    // Again with one edge color, which takes the mask path.
+                    let colored = app.graph.edges.clone();
+                    for edge in &mut app.graph.edges {
+                        edge.color = None;
+                    }
+                    let what = format!("{style:?} zoom {zoom} opts {opts}");
+                    check(&app, &format!("{what} single color"));
+                    app.graph.edges = colored;
                 }
             }
         }
