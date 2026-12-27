@@ -598,6 +598,8 @@ end
 ---@return table
 function M.scan(ctx)
     ctx = ctx or {}
+    local scanner = require("graph.scanner")
+    local yield = ctx.yield or function() end
     local cfg = ctx.config or require("graph.config").get()
     local sym_cfg = cfg.symbols or {}
     local proj_cfg = cfg.project or {}
@@ -609,7 +611,7 @@ function M.scan(ctx)
     local max_files = sym_cfg.max_files or 120
     local max_read = proj_cfg.max_read_bytes or 65536
     local use_lsp = sym_cfg.lsp_symbols ~= false
-    local lsp_started = uv.hrtime()
+    local lsp_spent_ms = 0
 
     local file_cache = type(ctx.file_cache) == "table"
         and ctx.file_cache
@@ -649,6 +651,7 @@ function M.scan(ctx)
     end
 
     for _, rel in ipairs(target_files) do
+        yield()
         local ext = ext_of(rel)
         local ts_lang = CODE_EXTS[ext]
         local abs_path = root .. "/" .. rel
@@ -657,26 +660,33 @@ function M.scan(ctx)
             text = read_file(abs_path, max_read)
         end
         if text and text ~= "" then
-            local lines = split_lines(text)
-            local syms
+            local lines, syms
             if use_lsp then
-                local spent = (uv.hrtime() - lsp_started) / 1e6
-                local budget = LSP_SYMBOL_BUDGET_MS - spent
+                local started = uv.hrtime()
+                local budget = LSP_SYMBOL_BUDGET_MS - lsp_spent_ms
                 local lsp_syms, buf_lines = extract_lsp(
                     abs_path,
                     math.min(LSP_SYMBOL_TIMEOUT_MS, math.floor(budget))
                 )
-                if lsp_syms then
+                lsp_spent_ms = lsp_spent_ms
+                    + (uv.hrtime() - started) / 1e6
+                if lsp_syms and #lsp_syms > 0 then
                     syms, lines = lsp_syms, buf_lines
+                    fill_end_lines(syms, #lines)
                 end
             end
             if not syms then
-                syms = extract_treesitter(text, ts_lang)
+                local parsed = scanner.memo(ctx, rel, text, function()
+                    local split = split_lines(text)
+                    local found = extract_treesitter(text, ts_lang)
+                    if not found or #found == 0 then
+                        found = extract_regex(split, ext)
+                    end
+                    fill_end_lines(found, #split)
+                    return { syms = found, lines = split }
+                end)
+                syms, lines = parsed.syms, parsed.lines
             end
-            if not syms or #syms == 0 then
-                syms = extract_regex(lines, ext)
-            end
-            fill_end_lines(syms, #lines)
 
             if #syms > 0 then
                 local file_id = "file:" .. rel
@@ -754,6 +764,7 @@ function M.scan(ctx)
 
     local call_seen = {}
     for _, fdata in ipairs(parsed_files) do
+        yield()
         for _, sym in ipairs(fdata.syms) do
             if sym.kind == "function" or sym.kind == "method" then
                 for lno = sym.line, math.min(sym.end_line, #fdata.lines) do

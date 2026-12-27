@@ -819,6 +819,142 @@ test("scanner.scan_async caches mtimes and detects dirty edits", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("incremental scans equal fresh ones and reparse only edits", function()
+    local scanner = require("graph.scanner")
+    local config = require("graph.config")
+    local dir = vim.fn.tempname()
+    local cfg = config.merge({ project = { use_git = false } })
+    vim.fn.mkdir(dir .. "/.obsidian", "p")
+    write_file(dir .. "/lua/a.lua", 'require("b")\nlocal function one() end\n')
+    write_file(dir .. "/lua/b.lua", "local function two() end\n")
+    write_file(dir .. "/src/x.ts", 'import y from "@/y"\n')
+    write_file(dir .. "/lib/y.ts", "export const y = 1\n")
+    write_file(dir .. "/One.md", "[[Two]] #tag\n")
+    write_file(dir .. "/Two.md", "text\n")
+
+    local parses = 0
+    local memo = scanner.memo
+    scanner.memo = function(ctx, key, text, parse)
+        return memo(ctx, key, text, function()
+            parses = parses + 1
+            return parse()
+        end)
+    end
+    local function scan(provider, cache, dirty)
+        local result
+        parses = 0
+        scanner.scan_async(
+            provider,
+            { root = dir, config = cfg },
+            cache,
+            { dirty_paths = dirty },
+            function(res)
+                result = res
+            end
+        )
+        assert(vim.wait(3000, function()
+            return result ~= nil
+        end, 5))
+        return result, parses
+    end
+
+    for _, name in ipairs({ "project", "symbols", "obsidian" }) do
+        local provider = require("graph.providers." .. name)
+        local cache = scanner.new_cache()
+        --- Rescans after a change and compares with a fresh scan.
+        local function check(what, dirty)
+            local got, count = scan(provider, cache, dirty)
+            local fresh = scan(provider, scanner.new_cache(), nil)
+            assert(vim.deep_equal(got, fresh), name .. ": " .. what)
+            return got, count
+        end
+        check("first scan", nil)
+        local _, count = check("nothing changed", {})
+        assert(count == 0, name .. " reparsed " .. count .. " files")
+
+        local edited = name == "obsidian" and "One.md" or "lua/a.lua"
+        local before = table.concat(vim.fn.readfile(dir .. "/" .. edited), "\n")
+        write_file(
+            dir .. "/" .. edited,
+            name == "obsidian" and "[[Two]] [[Three]] #other\n"
+                or 'require("c")\nlocal function uno() one() end\n'
+        )
+        _, count = check("edited file", { [edited] = true })
+        assert(count == 1, name .. " reparsed " .. count .. " files")
+
+        -- A new file can become the target of links in unchanged files.
+        local added = name == "obsidian" and "Three.md" or "lua/c.lua"
+        write_file(dir .. "/" .. added, "local function three() end\n")
+        local got = check("added file", { [added] = true })
+        if name == "project" then
+            assert(has_edge(got.edges, "lua/a.lua", "lua/c.lua"))
+            assert(not has_edge(got.edges, "src/x.ts", "lib/y.ts"))
+            write_file(
+                dir .. "/tsconfig.json",
+                '{ "compilerOptions": { "paths": { "@/*": ["lib/*"] } } }'
+            )
+            got = check("new path alias", { ["tsconfig.json"] = true })
+            assert(has_edge(got.edges, "src/x.ts", "lib/y.ts"))
+            write_file(
+                dir .. "/tsconfig.json",
+                '{ "compilerOptions": { "paths": { "@/*": ["src/*"] } } }'
+            )
+            got = check("edited path alias", { ["tsconfig.json"] = true })
+            assert(not has_edge(got.edges, "src/x.ts", "lib/y.ts"))
+        end
+        write_file(dir .. "/" .. edited, before .. "\n")
+        vim.fn.delete(dir .. "/" .. added)
+        check("removed file", nil)
+    end
+    scanner.memo = memo
+    vim.fn.delete(dir, "rf")
+end)
+
+test("long scans pause for the editor and stop when cancelled", function()
+    local scanner = require("graph.scanner")
+    local function busy(ms)
+        local stop = (vim.uv or vim.loop).hrtime() + ms * 1e6
+        while (vim.uv or vim.loop).hrtime() < stop do
+        end
+    end
+    local function work(yield)
+        for _ = 1, 12 do
+            busy(5)
+            yield()
+        end
+        return "done"
+    end
+
+    local result
+    scanner.run_sliced(work, function()
+        return false
+    end, function(res)
+        result = res
+    end)
+    assert(result == nil, "control returns before the work is finished")
+    local ticks = 0
+    local timer = (vim.uv or vim.loop).new_timer()
+    timer:start(0, 1, function()
+        ticks = ticks + (result and 0 or 1)
+    end)
+    assert(vim.wait(3000, function()
+        return result ~= nil
+    end, 1))
+    timer:stop()
+    timer:close()
+    assert(result == "done" and ticks >= 3, "other work ran: " .. ticks)
+
+    local cancelled, called = false, false
+    scanner.run_sliced(work, function()
+        return cancelled
+    end, function()
+        called = true
+    end)
+    cancelled = true
+    vim.wait(100)
+    assert(not called, "cancelled scans never report")
+end)
+
 test("edge references resolve per provider and navigate", function()
     -- Earlier tests leave buffers for deleted temp files; drop them so
     -- opening files here doesn't warn (E211).

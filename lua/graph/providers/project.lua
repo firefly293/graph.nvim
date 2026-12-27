@@ -1279,6 +1279,37 @@ local function extract_links(rel, ext, text, index)
     return {}
 end
 
+--- Drops links remembered in `parsed` unless they were resolved against the
+--- same file list, Go module, and tsconfig aliases.
+---@param parsed table<any, table>
+---@param files string[]
+---@param index table
+local function reset_stale_links(parsed, files, index)
+    local prev = parsed[1]
+    local same = prev
+        and prev.go_module == index.go_module
+        and #prev.files == #files
+        and vim.deep_equal(prev.ts_config, index.ts_config)
+    if same and prev.files ~= files then
+        for i, rel in ipairs(files) do
+            if prev.files[i] ~= rel then
+                same = false
+                break
+            end
+        end
+    end
+    if not same then
+        for key in pairs(parsed) do
+            parsed[key] = nil
+        end
+    end
+    parsed[1] = {
+        files = files,
+        go_module = index.go_module,
+        ts_config = index.ts_config,
+    }
+end
+
 --- Converts an absolute path inside `root` into a normalized relative path.
 ---@param root string
 ---@param abs_path string|nil
@@ -1409,6 +1440,8 @@ end
 ---@return table
 function M.scan(ctx)
     ctx = ctx or {}
+    local scanner = require("graph.scanner")
+    local yield = ctx.yield or function() end
     local cfg = ctx.config or require("graph.config").get()
     local proj_cfg = cfg.project or {}
     local git_cfg = cfg.git or {}
@@ -1422,6 +1455,9 @@ function M.scan(ctx)
     local index = build_index(root, files)
     -- Kept for `find_references`, so edge clicks resolve without rescanning.
     M._last = { root = root, index = index }
+    if ctx.parsed then
+        reset_stale_links(ctx.parsed, files, index)
+    end
     local max_read = proj_cfg.max_read_bytes or 65536
 
     local size_by_churn = git_cfg.size_by_churn == true
@@ -1452,6 +1488,7 @@ function M.scan(ctx)
     local edges = {}
 
     for _, rel in ipairs(files) do
+        yield()
         local ext = split_ext_stem(rel)
         local abs_path = root .. "/" .. rel
         local size = nil
@@ -1474,7 +1511,10 @@ function M.scan(ctx)
         if text == nil then
             text = read_head(abs_path, max_read)
         end
-        for _, target in ipairs(extract_links(rel, ext, text, index)) do
+        local links = scanner.memo(ctx, rel, text, function()
+            return extract_links(rel, ext, text, index)
+        end)
+        for _, target in ipairs(links) do
             if target ~= rel and index.by_path[target] then
                 local key = rel .. "\0" .. target
                 if not edge_seen[key] then
