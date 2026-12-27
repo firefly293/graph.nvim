@@ -5,7 +5,8 @@
 //! built-in multi-cluster [`demo_graph`] for standalone previews.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use ratatui::style::Color;
 use ratatui::symbols::Marker;
@@ -747,8 +748,9 @@ pub struct Node {
     pub out_degree: usize,
     /// 1-based connected component rank (1 = largest component).
     pub component: usize,
-    /// Distinct non-empty semantic kinds of incident edges on this node.
-    pub edge_kinds: Vec<String>,
+    /// Distinct non-empty semantic kinds of incident edges on this node
+    /// (shared between nodes with the same set).
+    pub edge_kinds: Arc<[String]>,
     /// Host-reported diagnostics for this node (see `set_diagnostics`).
     pub diagnostics: DiagnosticCounts,
     /// Host-reported git working-tree status (see `set_git_status`).
@@ -863,73 +865,80 @@ impl Graph {
             nodes[idx].active = true;
         }
 
-        let mut edge_map: HashMap<(usize, usize), Edge> =
-            HashMap::with_capacity(input.edges.len());
+        // Order links by endpoints through small keys (ties keep input
+        // order), so duplicates are adjacent and full records move once.
+        let mut keys: Vec<((usize, usize), usize)> = input
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, raw)| {
+                let src = *id_to_index.get(&raw.source)?;
+                let dst = *id_to_index.get(&raw.target)?;
+                (src != dst).then_some(((src.min(dst), src.max(dst)), i))
+            })
+            .collect();
+        keys.sort_unstable();
+        let mut raw_edges: Vec<Option<EdgeInput>> =
+            input.edges.into_iter().map(Some).collect();
 
-        for raw_edge in input.edges {
-            let Some(&src) = id_to_index.get(&raw_edge.source) else {
+        let mut edges: Vec<Edge> = Vec::with_capacity(keys.len());
+        for ((a, b), i) in keys {
+            let Some(raw) = raw_edges[i].take() else {
                 continue;
             };
-            let Some(&dst) = id_to_index.get(&raw_edge.target) else {
-                continue;
-            };
-            if src == dst {
-                continue;
-            }
-            let key = (src.min(dst), src.max(dst));
-            let weight = raw_edge
+            let weight = raw
                 .weight
                 .filter(|w| w.is_finite())
                 .unwrap_or(1.0)
                 .clamp(0.1, 10.0);
-            let color = raw_edge.color.as_deref().and_then(parse_hex_color);
-            let dir_from = raw_edge.directed.then_some(src);
+            let color = raw.color.as_deref().and_then(parse_hex_color);
+            let dir_from = raw.directed.then(|| {
+                let from_a = nodes[a].id == raw.source;
+                if from_a { a } else { b }
+            });
 
-            edge_map
-                .entry(key)
-                .and_modify(|existing| {
-                    if weight > existing.weight {
-                        existing.weight = weight;
-                    }
-                    if existing.color.is_none() {
-                        existing.color = color;
-                    }
-                    if existing.label.is_none() {
-                        existing.label = raw_edge.label.clone();
-                    }
-                    if existing.kind.is_none() {
-                        existing.kind = raw_edge.kind.clone();
-                    }
-                    if !existing.directed && raw_edge.directed {
-                        existing.directed = true;
-                        existing.dir_from = dir_from;
-                    }
-                })
-                .or_insert_with(|| Edge {
-                    a: key.0,
-                    b: key.1,
+            if let Some(existing) =
+                edges.last_mut().filter(|e| (e.a, e.b) == (a, b))
+            {
+                existing.weight = existing.weight.max(weight);
+                existing.color = existing.color.or(color);
+                if existing.label.is_none() {
+                    existing.label = raw.label;
+                }
+                if existing.kind.is_none() {
+                    existing.kind = raw.kind;
+                }
+                if !existing.directed && raw.directed {
+                    existing.directed = true;
+                    existing.dir_from = dir_from;
+                }
+            } else {
+                edges.push(Edge {
+                    a,
+                    b,
                     weight,
                     color,
-                    label: raw_edge.label,
-                    kind: raw_edge.kind,
-                    directed: raw_edge.directed,
+                    label: raw.label,
+                    kind: raw.kind,
+                    directed: raw.directed,
                     dir_from,
                 });
+            }
         }
 
-        let edges: Vec<Edge> = edge_map.into_values().collect();
         let mut graph = Self {
             nodes,
             edges,
             neighbors: Vec::new(),
-            id_to_index: HashMap::new(),
+            id_to_index,
             kinds: Vec::new(),
             edge_kinds: Vec::new(),
             component_count: 0,
             max_degree: 0,
             hub_threshold: 0,
         };
-        graph.rebuild_topology(input.config.ui.hub_min_degree);
+        graph.rebuild_kinds();
+        graph.rebuild_adjacency(input.config.ui.hub_min_degree);
         (graph, input.config)
     }
 
@@ -979,28 +988,23 @@ impl Graph {
             in_degree: 0,
             out_degree: 0,
             component: 0,
-            edge_kinds: Vec::new(),
+            edge_kinds: Arc::default(),
             diagnostics: DiagnosticCounts::default(),
             git_status: GitStatus::default(),
         }
     }
 
-    /// Rebuilds lookup indices, adjacency lists, degrees, kinds, and hub
-    /// threshold from [`Self::nodes`] and [`Self::edges`].
-    pub fn rebuild_topology(&mut self, hub_min_degree: usize) {
-        self.id_to_index.clear();
-        self.id_to_index.reserve(self.nodes.len());
-        for (idx, node) in self.nodes.iter().enumerate() {
-            self.id_to_index.insert(node.id.clone(), idx);
-        }
-        self.rebuild_kinds();
-        self.rebuild_adjacency(hub_min_degree);
-    }
-
     /// Recomputes the sorted distinct node kinds.
     pub fn rebuild_kinds(&mut self) {
-        let kinds: BTreeSet<&str> =
-            self.nodes.iter().map(|n| n.kind.as_str()).collect();
+        let mut kinds: BTreeSet<&str> = BTreeSet::new();
+        let mut last = None;
+        for node in &self.nodes {
+            // Neighboring nodes usually share a kind.
+            if last != Some(node.kind.as_str()) {
+                last = Some(node.kind.as_str());
+                kinds.insert(&node.kind);
+            }
+        }
         self.kinds = kinds.into_iter().map(str::to_owned).collect();
     }
 
@@ -1010,95 +1014,70 @@ impl Graph {
     /// were appended with [`Self::id_to_index`] already updated.
     pub fn rebuild_adjacency(&mut self, hub_min_degree: usize) {
         let len = self.nodes.len();
-        for node in &mut self.nodes {
-            node.degree = 0;
-            node.in_degree = 0;
-            node.out_degree = 0;
-            node.component = 0;
-            node.edge_kinds.clear();
-        }
-        self.edges.sort_unstable_by_key(|edge| (edge.a, edge.b));
+        // Stable sorting merges the already sorted runs live updates leave.
+        self.edges.sort_by_key(|edge| (edge.a, edge.b));
         self.neighbors.truncate(len);
         for list in &mut self.neighbors {
             list.clear();
         }
         self.neighbors.resize_with(len, Vec::new);
 
-        let mut all_edge_kinds: BTreeSet<&str> = BTreeSet::new();
+        // Per-edge work happens in this compact table, so the much larger
+        // nodes are only visited once at the end.
+        let mut table: Vec<Topology> =
+            (0..len).map(Topology::isolated).collect();
+        let mut kinds = KindSets::new();
         for edge in &self.edges {
-            if edge.a < len && edge.b < len && edge.a != edge.b {
-                self.nodes[edge.a].degree += 1;
-                self.nodes[edge.b].degree += 1;
-                if edge.directed && edge.dir_from == Some(edge.a) {
-                    self.nodes[edge.a].out_degree += 1;
-                    self.nodes[edge.b].in_degree += 1;
-                } else if edge.directed && edge.dir_from == Some(edge.b) {
-                    self.nodes[edge.b].out_degree += 1;
-                    self.nodes[edge.a].in_degree += 1;
-                } else {
-                    self.nodes[edge.a].in_degree += 1;
-                    self.nodes[edge.a].out_degree += 1;
-                    self.nodes[edge.b].in_degree += 1;
-                    self.nodes[edge.b].out_degree += 1;
-                }
-                if let Some(kind) = edge
-                    .kind
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                {
-                    all_edge_kinds.insert(kind);
-                    for idx in [edge.a, edge.b] {
-                        let list = &mut self.nodes[idx].edge_kinds;
-                        if !list.iter().any(|k| k.eq_ignore_ascii_case(kind)) {
-                            list.push(kind.to_ascii_lowercase());
-                        }
-                    }
-                }
-                self.neighbors[edge.a].push(edge.b);
-                self.neighbors[edge.b].push(edge.a);
-            }
-        }
-        self.edge_kinds = all_edge_kinds
-            .into_iter()
-            .map(str::to_ascii_lowercase)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-
-        // Assign 1-based component ranks ordered by descending size.
-        let mut visited = vec![false; len];
-        let mut queue = VecDeque::new();
-        let mut components: Vec<Vec<usize>> = Vec::new();
-        for start in 0..len {
-            if visited[start] {
+            let (a, b) = (edge.a, edge.b);
+            if a >= len || b >= len || a == b {
                 continue;
             }
-            visited[start] = true;
-            queue.push_back(start);
-            let mut members = Vec::new();
-            while let Some(u) = queue.pop_front() {
-                members.push(u);
-                for &v in &self.neighbors[u] {
-                    if !visited[v] {
-                        visited[v] = true;
-                        queue.push_back(v);
-                    }
-                }
+            let from = edge.dir_from.filter(|_| edge.directed);
+            table[a].degree += 1;
+            table[b].degree += 1;
+            table[a].outgoing += usize::from(from != Some(b));
+            table[a].incoming += usize::from(from != Some(a));
+            table[b].outgoing += usize::from(from != Some(a));
+            table[b].incoming += usize::from(from != Some(b));
+            if let Some(kind) =
+                edge.kind.as_deref().and_then(|k| kinds.kind_id(k))
+            {
+                table[a].kinds = kinds.with(table[a].kinds, kind);
+                table[b].kinds = kinds.with(table[b].kinds, kind);
             }
-            components.push(members);
-        }
-        components.sort_by_key(|c| (Reverse(c.len()), c[0]));
-        self.component_count = components.len();
-        for (rank, members) in components.into_iter().enumerate() {
-            let id = rank + 1;
-            for idx in members {
-                self.nodes[idx].component = id;
-            }
+            join_components(&mut table, a, b);
+            self.neighbors[a].push(b);
+            self.neighbors[b].push(a);
         }
 
-        self.max_degree =
-            self.nodes.iter().map(|n| n.degree).max().unwrap_or(0);
+        // Rank components 1-based by descending size. Roots are always the
+        // lowest index of their component, which breaks ties.
+        let mut sizes = vec![0usize; len];
+        for i in 0..len {
+            let root = find_root(&mut table, i);
+            table[i].root = root;
+            sizes[root] += 1;
+        }
+        let mut roots: Vec<usize> =
+            (0..len).filter(|&i| table[i].root == i).collect();
+        roots.sort_by_key(|&r| Reverse(sizes[r]));
+        self.component_count = roots.len();
+        let mut ranks = sizes;
+        for (i, &root) in roots.iter().enumerate() {
+            ranks[root] = i + 1;
+        }
+
+        let kind_sets = kinds.shared_sets();
+        self.max_degree = 0;
+        for (node, row) in self.nodes.iter_mut().zip(&table) {
+            node.degree = row.degree;
+            node.in_degree = row.incoming;
+            node.out_degree = row.outgoing;
+            node.component = ranks[row.root];
+            node.edge_kinds = Arc::clone(&kind_sets[row.kinds]);
+            self.max_degree = self.max_degree.max(row.degree);
+        }
+        self.edge_kinds = kinds.sorted_names();
         let hub_min = hub_min_degree.max(1);
         self.hub_threshold = self.max_degree.max(hub_min) / 2;
     }
@@ -1122,6 +1101,141 @@ impl Graph {
         } else {
             lb.contains(&a)
         }
+    }
+}
+
+/// Per-node counters gathered while [`Graph::rebuild_adjacency`] walks edges.
+#[derive(Debug, Clone, Copy)]
+struct Topology {
+    /// Incident edges.
+    degree: usize,
+    /// Incoming directed plus undirected edges.
+    incoming: usize,
+    /// Outgoing directed plus undirected edges.
+    outgoing: usize,
+    /// Incident edge kinds as a [`KindSets`] set index.
+    kinds: usize,
+    /// Union-find parent; a component's root is its lowest node index.
+    root: usize,
+}
+
+impl Topology {
+    /// A node without edges, alone in its component.
+    fn isolated(idx: usize) -> Self {
+        Self {
+            degree: 0,
+            incoming: 0,
+            outgoing: 0,
+            kinds: 0,
+            root: idx,
+        }
+    }
+}
+
+/// Finds the root of `i`'s component, shortening the path on the way.
+fn find_root(table: &mut [Topology], mut i: usize) -> usize {
+    while table[i].root != i {
+        table[i].root = table[table[i].root].root;
+        i = table[i].root;
+    }
+    i
+}
+
+/// Merges the components of `a` and `b` under the lower root.
+fn join_components(table: &mut [Topology], a: usize, b: usize) {
+    let (ra, rb) = (find_root(table, a), find_root(table, b));
+    table[ra.max(rb)].root = ra.min(rb);
+}
+
+/// Interned sets of edge kinds. Graphs have few distinct sets, so nodes
+/// share them instead of owning a list of strings each.
+struct KindSets<'a> {
+    /// Lowercased kind names by kind ID.
+    names: Vec<String>,
+    /// Kind IDs by lowercased name.
+    ids: HashMap<String, usize>,
+    /// Last raw kind looked up, since runs of equal kinds are common.
+    last: Option<(&'a str, Option<usize>)>,
+    /// Kind IDs in each set; set `0` is empty.
+    sets: Vec<Vec<usize>>,
+    /// Set reached by adding a kind to a set, by `(set, kind)`.
+    unions: HashMap<(usize, usize), usize>,
+    /// Set index by sorted kind IDs.
+    by_members: HashMap<Vec<usize>, usize>,
+}
+
+impl<'a> KindSets<'a> {
+    /// Starts with only the empty set.
+    fn new() -> Self {
+        Self {
+            names: Vec::new(),
+            ids: HashMap::new(),
+            last: None,
+            sets: vec![Vec::new()],
+            unions: HashMap::new(),
+            by_members: HashMap::from([(Vec::new(), 0)]),
+        }
+    }
+
+    /// Returns the ID of `raw` (trimmed, ASCII case-insensitive), or `None`
+    /// when blank.
+    fn kind_id(&mut self, raw: &'a str) -> Option<usize> {
+        if let Some((last, id)) = self.last
+            && last == raw
+        {
+            return id;
+        }
+        let name = raw.trim().to_ascii_lowercase();
+        let id = if name.is_empty() {
+            None
+        } else if let Some(&id) = self.ids.get(&name) {
+            Some(id)
+        } else {
+            let id = self.names.len();
+            self.names.push(name.clone());
+            self.ids.insert(name, id);
+            Some(id)
+        };
+        self.last = Some((raw, id));
+        id
+    }
+
+    /// Returns the set holding `set`'s kinds plus `kind`.
+    fn with(&mut self, set: usize, kind: usize) -> usize {
+        if self.sets[set].contains(&kind) {
+            return set;
+        }
+        if let Some(&next) = self.unions.get(&(set, kind)) {
+            return next;
+        }
+        let mut members = self.sets[set].clone();
+        members.push(kind);
+        members.sort_unstable();
+        let next = match self.by_members.get(&members) {
+            Some(&existing) => existing,
+            None => {
+                self.sets.push(members.clone());
+                self.by_members.insert(members, self.sets.len() - 1);
+                self.sets.len() - 1
+            }
+        };
+        self.unions.insert((set, kind), next);
+        next
+    }
+
+    /// Kind names of every set, ready to share between nodes.
+    fn shared_sets(&self) -> Vec<Arc<[String]>> {
+        self.sets
+            .iter()
+            .map(|set| set.iter().map(|&k| self.names[k].clone()).collect())
+            .collect()
+    }
+
+    /// Every kind name, sorted.
+    fn sorted_names(self) -> Vec<String> {
+        let mut names = self.names;
+        names.sort_unstable();
+        names
     }
 }
 

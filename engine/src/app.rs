@@ -367,7 +367,8 @@ impl App {
             if self.is_visible(edge.a) && self.is_visible(edge.b) {
                 let (ax, ay) = self.sim.pos(edge.a);
                 let (bx, by) = self.sim.pos(edge.b);
-                total += f64::from((bx - ax).hypot(by - ay));
+                let (dx, dy) = (bx - ax, by - ay);
+                total += f64::from((dx * dx + dy * dy).sqrt());
                 count += 1;
             }
         }
@@ -1950,6 +1951,110 @@ mod tests {
         assert_eq!(app.graph.id_to_index["e"], 3);
         assert_eq!(app.graph.nodes[a].degree, 1, "degrees survive upsert");
         assert_eq!(pos_of(&app, "c"), c_pos);
+    }
+
+    /// Verifies degrees, edge kinds, and component ranks against a naive
+    /// recount on random graphs, and that adding then removing nodes and
+    /// edges live leaves the same topology as loading the graph fresh.
+    #[test]
+    fn topology_matches_naive_recount_and_survives_live_updates() {
+        let mut rng = Rng::seeded(21);
+        let mut pick = |n: usize| rng.range(0.0, n as f32) as usize % n;
+        let kinds = [Some("import"), Some(" Calls "), Some("import"), None];
+        for round in 0..20 {
+            let n = 2 + pick(60);
+            let nodes: Vec<_> =
+                (0..n).map(|i| json!({ "id": format!("n{i}") })).collect();
+            let edges: Vec<_> = (0..pick(90))
+                .map(|_| {
+                    json!({
+                        "source": format!("n{}", pick(n)),
+                        "target": format!("n{}", pick(n)),
+                        "directed": pick(2) == 0,
+                        "kind": kinds[pick(kinds.len())],
+                    })
+                })
+                .collect();
+            let mut app =
+                app_from_json(json!({ "nodes": nodes, "edges": edges }), true);
+            let g = &app.graph;
+            assert!(
+                g.edges
+                    .windows(2)
+                    .all(|w| (w[0].a, w[0].b) < (w[1].a, w[1].b)),
+                "round {round}: edges sorted and unique"
+            );
+
+            // Label propagation: slow but obviously correct components.
+            let mut label: Vec<usize> = (0..n).collect();
+            for _ in 0..n {
+                for e in &g.edges {
+                    let low = label[e.a].min(label[e.b]);
+                    (label[e.a], label[e.b]) = (low, low);
+                }
+            }
+            let size = |l: usize| label.iter().filter(|&&x| x == l).count();
+            let mut roots: Vec<usize> =
+                (0..n).filter(|&i| label[i] == i).collect();
+            roots.sort_by_key(|&r| (n - size(r), r));
+            assert_eq!(g.component_count, roots.len());
+
+            for (i, node) in g.nodes.iter().enumerate() {
+                let touching: Vec<&Edge> =
+                    g.edges.iter().filter(|e| e.a == i || e.b == i).collect();
+                let count = |skip_from_me: bool| {
+                    touching
+                        .iter()
+                        .filter(|e| {
+                            !e.directed
+                                || (e.dir_from == Some(i)) != skip_from_me
+                        })
+                        .count()
+                };
+                assert_eq!(node.degree, touching.len());
+                assert_eq!(node.in_degree, count(true));
+                assert_eq!(node.out_degree, count(false));
+                let want: std::collections::BTreeSet<String> = touching
+                    .iter()
+                    .filter_map(|e| e.kind.as_deref())
+                    .map(|k| k.trim().to_lowercase())
+                    .collect();
+                let got = node.edge_kinds.iter().cloned().collect();
+                assert_eq!(want, got, "round {round} node {i}");
+                assert_eq!(node.edge_kinds.len(), want.len());
+                let rank = roots.iter().position(|&r| r == label[i]);
+                assert_eq!(Some(node.component), rank.map(|r| r + 1));
+            }
+
+            let topology = |app: &App| {
+                let rows: Vec<_> = app
+                    .graph
+                    .nodes
+                    .iter()
+                    .map(|v| {
+                        (
+                            v.id.clone(),
+                            (v.degree, v.in_degree, v.out_degree),
+                            v.component,
+                            v.edge_kinds.clone(),
+                        )
+                    })
+                    .collect();
+                (rows, app.graph.neighbors.clone(), app.graph.kinds.clone())
+            };
+            let before = topology(&app);
+            for raw in [
+                json!({ "cmd": "upsert_nodes", "nodes": [{ "id": "new" }] }),
+                json!({ "cmd": "upsert_edges", "edges": [
+                    { "source": "new", "target": "n0", "kind": "extra" },
+                    { "source": "n1", "target": "new", "directed": true },
+                ] }),
+                json!({ "cmd": "remove_nodes", "ids": ["new"] }),
+            ] {
+                app.apply_command(serde_json::from_value(raw).expect("cmd"));
+            }
+            assert_eq!(topology(&app), before, "round {round}");
+        }
     }
 
     /// Advances `app` one simulated 60 Hz frame of pointer easing.
