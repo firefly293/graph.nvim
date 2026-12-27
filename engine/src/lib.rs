@@ -15,6 +15,7 @@ pub mod physics;
 pub mod query;
 pub mod raster;
 pub mod render;
+pub mod repulsion;
 pub mod rng;
 pub mod search;
 pub mod terminal;

@@ -3,70 +3,8 @@
 use std::sync::OnceLock;
 
 use crate::data::{Graph, PhysicsConfig};
+use crate::repulsion::{Params, Tree, overlap_dir};
 use crate::rng::Rng;
-
-/// Maximum quadtree subdivision depth before coincident bodies share a leaf.
-const MAX_QUAD_DEPTH: usize = 32;
-
-/// Axis-aligned quadtree node stored in a flat contiguous arena.
-#[derive(Debug, Clone)]
-struct QuadNode {
-    /// Horizontal cell center in world units.
-    cx: f32,
-    /// Vertical cell center in world units.
-    cy: f32,
-    /// Half side length of this square cell.
-    half: f32,
-    /// Total number of bodies inside this cell and its descendants.
-    mass: usize,
-    /// Horizontal center of mass coordinate in world units.
-    com_x: f32,
-    /// Vertical center of mass coordinate in world units.
-    com_y: f32,
-    /// Primary body index when this node is a populated leaf.
-    body: Option<usize>,
-    /// Additional coincident body indices when max tree depth is reached.
-    extra: Vec<usize>,
-    /// Child arena indices ordered as `[SW, SE, NW, NE]`.
-    children: [Option<usize>; 4],
-}
-
-impl QuadNode {
-    /// Creates an empty quadtree cell centered at `(cx, cy)` with `half`.
-    fn empty(cx: f32, cy: f32, half: f32) -> Self {
-        Self {
-            cx,
-            cy,
-            half,
-            mass: 0,
-            com_x: 0.0,
-            com_y: 0.0,
-            body: None,
-            extra: Vec::new(),
-            children: [None; 4],
-        }
-    }
-
-    /// Returns `true` when `(px, py)` lies inside this cell's closed bounds.
-    fn contains(&self, px: f32, py: f32) -> bool {
-        (px - self.cx).abs() <= self.half && (py - self.cy).abs() <= self.half
-    }
-
-    /// Returns the child quadrant index (`0=SW`, `1=SE`, `2=NW`, `3=NE`).
-    fn quadrant(&self, px: f32, py: f32) -> usize {
-        let east = usize::from(px >= self.cx);
-        let north = usize::from(py >= self.cy);
-        (north << 1) | east
-    }
-
-    /// Returns the center and half-extent for child quadrant `q`.
-    fn child_bounds(&self, q: usize) -> (f32, f32, f32) {
-        let child_half = self.half * 0.5;
-        let dx = if q & 1 == 1 { child_half } else { -child_half };
-        let dy = if q & 2 == 2 { child_half } else { -child_half };
-        (self.cx + dx, self.cy + dy, child_half)
-    }
-}
 
 /// Minimum bodies per repulsion worker thread; smaller graphs stay
 /// single-threaded since spawning would cost more than it saves.
@@ -92,186 +30,6 @@ pub fn worker_threads(configured: usize, chunks: usize) -> usize {
     cores.min(chunks).max(1)
 }
 
-/// 2D Barnes-Hut spatial quadtree accelerating long-range repulsion forces.
-struct QuadTree {
-    /// Contiguous node arena; index `0` is always the root cell.
-    nodes: Vec<QuadNode>,
-}
-
-impl QuadTree {
-    /// Builds a quadtree indexing all positions in `pos`.
-    fn build(pos: &[(f32, f32)]) -> Self {
-        let (mut min_x, mut min_y, mut max_x, mut max_y) =
-            (pos[0].0, pos[0].1, pos[0].0, pos[0].1);
-        for &(x, y) in &pos[1..] {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-        }
-        let cx = (min_x + max_x) * 0.5;
-        let cy = (min_y + max_y) * 0.5;
-        let span = (max_x - min_x).max(max_y - min_y) * 0.5;
-        let half = span.max(1.0) + 1e-3;
-
-        let mut tree = Self {
-            nodes: Vec::with_capacity(pos.len().saturating_mul(2).max(4)),
-        };
-        tree.nodes.push(QuadNode::empty(cx, cy, half));
-        for body in 0..pos.len() {
-            tree.insert(0, body, pos, 0);
-        }
-        tree.finalize_com(pos);
-        tree
-    }
-
-    /// Returns child index for quadrant `q`, allocating it if absent.
-    fn get_or_create_child(&mut self, node_idx: usize, q: usize) -> usize {
-        if let Some(child) = self.nodes[node_idx].children[q] {
-            return child;
-        }
-        let (cx, cy, half) = self.nodes[node_idx].child_bounds(q);
-        let child_idx = self.nodes.len();
-        self.nodes.push(QuadNode::empty(cx, cy, half));
-        self.nodes[node_idx].children[q] = Some(child_idx);
-        child_idx
-    }
-
-    /// Inserts `body` into `node_idx` recursively up to `MAX_QUAD_DEPTH`.
-    fn insert(
-        &mut self,
-        node_idx: usize,
-        body: usize,
-        pos: &[(f32, f32)],
-        depth: usize,
-    ) {
-        if self.nodes[node_idx].mass == 0 {
-            self.nodes[node_idx].body = Some(body);
-            self.nodes[node_idx].mass = 1;
-            return;
-        }
-
-        let is_leaf = self.nodes[node_idx].children.iter().all(Option::is_none);
-        if is_leaf {
-            if depth >= MAX_QUAD_DEPTH {
-                self.nodes[node_idx].extra.push(body);
-                self.nodes[node_idx].mass += 1;
-                return;
-            }
-            if let Some(existing) = self.nodes[node_idx].body.take() {
-                let (ex, ey) = pos[existing];
-                let q_old = self.nodes[node_idx].quadrant(ex, ey);
-                let c_old = self.get_or_create_child(node_idx, q_old);
-                self.insert(c_old, existing, pos, depth + 1);
-            }
-        }
-
-        let q_new = self.nodes[node_idx].quadrant(pos[body].0, pos[body].1);
-        let c_new = self.get_or_create_child(node_idx, q_new);
-        self.insert(c_new, body, pos, depth + 1);
-        self.nodes[node_idx].mass += 1;
-    }
-
-    /// Computes exact masses and centers of mass bottom-up across the arena.
-    fn finalize_com(&mut self, pos: &[(f32, f32)]) {
-        for idx in (0..self.nodes.len()).rev() {
-            let children = self.nodes[idx].children;
-            if children.iter().any(Option::is_some) {
-                let mut total_mass = 0usize;
-                let mut sx = 0.0_f32;
-                let mut sy = 0.0_f32;
-                for c in children.into_iter().flatten() {
-                    let m = self.nodes[c].mass;
-                    if m > 0 {
-                        total_mass += m;
-                        sx += self.nodes[c].com_x * m as f32;
-                        sy += self.nodes[c].com_y * m as f32;
-                    }
-                }
-                self.nodes[idx].mass = total_mass;
-                if total_mass > 0 {
-                    let inv = 1.0 / total_mass as f32;
-                    self.nodes[idx].com_x = sx * inv;
-                    self.nodes[idx].com_y = sy * inv;
-                }
-            } else if let Some(first) = self.nodes[idx].body {
-                let total_mass = 1usize + self.nodes[idx].extra.len();
-                let mut sx = pos[first].0;
-                let mut sy = pos[first].1;
-                for &b in &self.nodes[idx].extra {
-                    sx += pos[b].0;
-                    sy += pos[b].1;
-                }
-                let inv = 1.0 / total_mass as f32;
-                self.nodes[idx].mass = total_mass;
-                self.nodes[idx].com_x = sx * inv;
-                self.nodes[idx].com_y = sy * inv;
-            }
-        }
-    }
-
-    /// Evaluates Barnes-Hut repulsion on body `i` using reusable DFS `stack`.
-    fn accumulate_repulsion(
-        &self,
-        i: usize,
-        pos: &[(f32, f32)],
-        repulsion: f32,
-        min_dist2: f32,
-        theta2: f32,
-        stack: &mut Vec<usize>,
-    ) -> (f32, f32) {
-        let (px, py) = pos[i];
-        let mut fx = 0.0_f32;
-        let mut fy = 0.0_f32;
-        stack.clear();
-        stack.push(0);
-
-        while let Some(idx) = stack.pop() {
-            let node = &self.nodes[idx];
-            if node.mass == 0 {
-                continue;
-            }
-            let is_leaf = node.children.iter().all(Option::is_none);
-            if is_leaf {
-                let bodies =
-                    node.body.into_iter().chain(node.extra.iter().copied());
-                for b in bodies {
-                    if b == i {
-                        continue;
-                    }
-                    let (ux, uy, eff2) = pair_dir_and_dist2(i, b, pos);
-                    let push = repulsion / eff2.max(min_dist2);
-                    fx += ux * push;
-                    fy += uy * push;
-                }
-                continue;
-            }
-
-            let dx = px - node.com_x;
-            let dy = py - node.com_y;
-            let dist2 = dx * dx + dy * dy;
-            let size = node.half * 2.0;
-            if dist2 > 1e-8
-                && size * size < theta2 * dist2
-                && !node.contains(px, py)
-            {
-                let dist = dist2.sqrt();
-                let push =
-                    (node.mass as f32) * repulsion / dist2.max(min_dist2);
-                fx += (dx / dist) * push;
-                fy += (dy / dist) * push;
-            } else {
-                for c in node.children.into_iter().flatten() {
-                    if self.nodes[c].mass > 0 {
-                        stack.push(c);
-                    }
-                }
-            }
-        }
-        (fx, fy)
-    }
-}
-
 /// Computes unit repulsion vector `(ux, uy)` from `j` to `i` and squared
 /// distance, breaking zero-distance overlaps deterministically and
 /// symmetrically.
@@ -284,13 +42,8 @@ fn pair_dir_and_dist2(
     let dy = pos[i].1 - pos[j].1;
     let raw_dist2 = dx * dx + dy * dy;
     if raw_dist2 < 1e-4 {
-        let (lo, hi, sign) = if i < j {
-            (i, j, 1.0_f32)
-        } else {
-            (j, i, -1.0_f32)
-        };
-        let angle = ((lo * 7 + hi * 13 + 1) as f32) * 2.399_963_2;
-        (angle.cos() * sign, angle.sin() * sign, 1e-4_f32)
+        let (ux, uy) = overlap_dir(i, j);
+        (ux, uy, 1e-4_f32)
     } else {
         let dist = raw_dist2.sqrt();
         (dx / dist, dy / dist, raw_dist2)
@@ -539,38 +292,12 @@ impl Simulation {
             && n >= self.config.barnes_hut_threshold
             && self.config.barnes_hut_theta > 0.0;
         if use_bh {
-            let tree = QuadTree::build(&self.pos);
-            let theta2 =
-                self.config.barnes_hut_theta * self.config.barnes_hut_theta;
-            let repulsion = self.config.repulsion;
-            let pos = &self.pos;
-            // Each body's force only reads the shared tree, so chunks run
-            // independently and results don't depend on the thread count.
-            let fill = |start: usize, out: &mut [(f32, f32)]| {
-                let mut stack = Vec::with_capacity(64);
-                for (k, force) in out.iter_mut().enumerate() {
-                    *force = tree.accumulate_repulsion(
-                        start + k,
-                        pos,
-                        repulsion,
-                        min_dist2,
-                        theta2,
-                        &mut stack,
-                    );
-                }
+            let params = Params {
+                repulsion: self.config.repulsion,
+                min_dist2,
+                theta2: self.config.barnes_hut_theta.powi(2),
             };
-            let threads = repulsion_threads(n, self.config.threads);
-            if threads > 1 {
-                let chunk = n.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for (ci, out) in forces.chunks_mut(chunk).enumerate() {
-                        let fill = &fill;
-                        scope.spawn(move || fill(ci * chunk, out));
-                    }
-                });
-            } else {
-                fill(0, &mut forces);
-            }
+            self.tree_repulsion(params, &mut forces);
         } else {
             for i in 0..n {
                 for j in (i + 1)..n {
@@ -639,6 +366,37 @@ impl Simulation {
         if dragged.is_some() {
             let floor = self.config.drag_min_temperature.clamp(0.0, 1.0);
             self.temperature = self.temperature.max(floor);
+        }
+    }
+
+    /// Fills `forces` with Barnes-Hut repulsion, across threads on large
+    /// graphs. Results don't depend on the thread count.
+    fn tree_repulsion(&self, params: Params, forces: &mut [(f32, f32)]) {
+        let n = self.pos.len();
+        let tree = Tree::build(&self.pos);
+        let groups = tree.group_count();
+        let threads = repulsion_threads(n, self.config.threads);
+        let mut sorted = vec![(0.0_f32, 0.0_f32); n];
+        std::thread::scope(|scope| {
+            let mut rest = sorted.as_mut_slice();
+            for t in 0..threads {
+                let range = groups * t / threads..groups * (t + 1) / threads;
+                let len =
+                    tree.group_start(range.end) - tree.group_start(range.start);
+                let (part, tail) = std::mem::take(&mut rest).split_at_mut(len);
+                rest = tail;
+                let tree = &tree;
+                let work = move || tree.forces(range, params, part);
+                // The calling thread takes the last share itself.
+                if t + 1 < threads {
+                    scope.spawn(work);
+                } else {
+                    work();
+                }
+            }
+        });
+        for (&body, force) in tree.order().iter().zip(sorted) {
+            forces[body as usize] = force;
         }
     }
 
