@@ -95,7 +95,64 @@ function M.new_cache()
         files = nil,
         files_set = {},
         entries = {},
+        parsed = {},
     }
+end
+
+--- Longest stretch a sliced scan holds the main loop before pausing.
+local SLICE_NS = 8e6
+
+--- Runs `fn(yield)` in slices so the editor stays responsive: whenever it
+--- calls `yield()` after its time slice is used up, it pauses and resumes on
+--- a later main-loop tick. Stops silently once `is_cancelled()`.
+---@param fn fun(yield: fun()): any
+---@param is_cancelled fun(): boolean
+---@param cb fun(result: any)
+function M.run_sliced(fn, is_cancelled, cb)
+    local started = 0
+    local co = coroutine.create(fn)
+    local function yield()
+        if uv.hrtime() - started > SLICE_NS then
+            coroutine.yield()
+        end
+    end
+    local function step()
+        if is_cancelled() then
+            return
+        end
+        started = uv.hrtime()
+        local ok, result = coroutine.resume(co, yield)
+        if not ok then
+            error(debug.traceback(co, result), 0)
+        elseif coroutine.status(co) == "dead" then
+            cb(result)
+        else
+            -- A timer, unlike `vim.schedule`, lets pending input run first.
+            vim.defer_fn(step, 1)
+        end
+    end
+    step()
+end
+
+--- Returns `parse()` for `key`, reusing the result stored in `ctx.parsed`
+--- while the text it came from is unchanged. Results must not be modified.
+---@generic T
+---@param ctx table Scan context.
+---@param key string
+---@param text string
+---@param parse fun(): T
+---@return T
+function M.memo(ctx, key, text, parse)
+    local store = ctx.parsed
+    if type(store) ~= "table" then
+        return parse()
+    end
+    local hit = store[key]
+    if not hit or hit.text ~= text then
+        hit = { text = text, value = parse() }
+        store[key] = hit
+    end
+    return hit.value
 end
 
 --- Walks `root` asynchronously using chunked `uv.fs_scandir` batches.
@@ -498,6 +555,7 @@ function M.scan_async(provider, ctx, cache, opts, cb)
         provider.name ~= "project"
         and provider.name ~= "obsidian"
         and provider.name ~= "symbols"
+        and provider.name ~= "diff"
     then
         vim.schedule(function()
             if not is_cancelled() then
@@ -533,14 +591,17 @@ function M.scan_async(provider, ctx, cache, opts, cb)
                 if is_cancelled() then
                     return
                 end
-                local result = provider.scan({
-                    root = root,
-                    active_path = ctx.active_path,
-                    config = cfg,
-                    files = files,
-                    file_cache = file_cache,
-                })
-                cb(result)
+                M.run_sliced(function(yield)
+                    return provider.scan({
+                        root = root,
+                        active_path = ctx.active_path,
+                        config = cfg,
+                        files = files,
+                        file_cache = file_cache,
+                        parsed = cache.parsed,
+                        yield = yield,
+                    })
+                end, is_cancelled, cb)
             end
         )
     end

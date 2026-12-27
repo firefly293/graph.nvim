@@ -526,6 +526,8 @@ end
 ---@return table
 function M.scan(ctx)
     ctx = ctx or {}
+    local scanner = require("graph.scanner")
+    local yield = ctx.yield or function() end
     local cfg = ctx.config or require("graph.config").get()
     local obs_cfg = cfg.obsidian or {}
     local root = norm_abs(ctx.root or M.find_root(ctx.active_path))
@@ -548,13 +550,11 @@ function M.scan(ctx)
         atts_by_rel = {},
         atts_by_name = {},
     }
-    -- Kept for `find_references` (filled in below as files are indexed).
-    M._last = { root = root, idx = idx }
-
     local parsed_notes = {}
     local att_files = {}
 
     for _, rel in ipairs(files) do
+        yield()
         local ext, stem = split_ext_stem(rel)
         local abs_path = root .. "/" .. rel
         if NOTE_EXTS[ext] then
@@ -566,19 +566,27 @@ function M.scan(ctx)
             if text == nil then
                 text = read_file(abs_path, max_read) or ""
             end
-            local fm_tags, aliases, body = parse_frontmatter_and_body(text)
-            local tags, wikis, mds = extract_note_refs(body, fm_tags)
-            for _, alias in ipairs(aliases) do
+            local refs = scanner.memo(ctx, rel, text, function()
+                local fm_tags, found, body = parse_frontmatter_and_body(text)
+                local tags, wikis, mds = extract_note_refs(body, fm_tags)
+                return {
+                    tags = tags,
+                    aliases = found,
+                    wikis = wikis,
+                    mds = mds,
+                }
+            end)
+            for _, alias in ipairs(refs.aliases) do
                 put_shortest(idx.notes_by_alias, alias, rel)
             end
             table.insert(parsed_notes, {
                 rel = rel,
                 abs = abs_path,
                 stem = stem,
-                tags = tags,
-                aliases = aliases,
-                wikis = wikis,
-                mds = mds,
+                tags = refs.tags,
+                aliases = refs.aliases,
+                wikis = refs.wikis,
+                mds = refs.mds,
             })
         else
             idx.atts_by_rel[rel:lower()] = rel
@@ -591,6 +599,9 @@ function M.scan(ctx)
             })
         end
     end
+
+    -- Kept for `find_references`.
+    M._last = { root = root, idx = idx }
 
     local project = require("graph.providers.project")
     local active_rel = project.to_relative(root, ctx.active_path)
@@ -621,6 +632,7 @@ function M.scan(ctx)
     end
 
     for _, note in ipairs(parsed_notes) do
+        yield()
         local top = note.rel:match("^([^/]+)/")
         table.insert(nodes, {
             id = note.rel,
