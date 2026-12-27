@@ -36,6 +36,9 @@ const TERM: Rect = Rect {
 /// rather than the initial random scatter.
 const WARM_STEPS: usize = 15;
 
+/// Physics steps after which clusters have formed and links are short.
+const SETTLED_STEPS: usize = 300;
+
 /// File extensions cycled across generated nodes.
 const EXTS: [&str; 4] = ["rs", "lua", "ts", "md"];
 
@@ -307,6 +310,19 @@ fn render_frame(c: &mut Criterion) {
         app.camera.y = before_y;
         app.groups = color_groups();
         group.bench_function(format!("groups/{n}"), |b| {
+            b.iter(|| frame(&mut app, &mut buf));
+        });
+
+        // The other cases draw a layout that has barely started moving,
+        // with links stretched across the whole view. This is the shape
+        // people actually look at.
+        for _ in WARM_STEPS..SETTLED_STEPS {
+            app.sim.step(&app.graph, None);
+        }
+        app.refresh_edge_len();
+        app.groups.clear();
+        app.fit();
+        group.bench_function(format!("settled/{n}"), |b| {
             b.iter(|| frame(&mut app, &mut buf));
         });
 
