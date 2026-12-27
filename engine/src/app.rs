@@ -160,6 +160,8 @@ pub struct App {
     /// Instant of the previous [`Self::tick`], for frame-rate independent
     /// easing.
     last_tick: Instant,
+    /// Whether anything on screen may have changed since the last frame.
+    redraw: bool,
     /// Mean world length of visible edges, refreshed after physics steps and
     /// graph changes; drives [`Self::zoom_detail`].
     pub(crate) edge_len: f32,
@@ -244,6 +246,7 @@ impl App {
             drag_target: None,
             pan_target: None,
             last_tick: Instant::now(),
+            redraw: true,
             edge_len: 0.0,
             path: None,
         };
@@ -456,6 +459,8 @@ impl App {
     /// while settling or dragging, stopping early (after at least one step)
     /// once half the frame budget is spent so large graphs stay responsive.
     pub fn tick(&mut self) {
+        // Checked before advancing, so the final state is drawn too.
+        self.redraw |= self.is_animating();
         self.ease_pointer();
         let fps = u64::from(self.ui.active_fps.clamp(1, 240));
         let budget = Duration::from_micros(500_000 / fps);
@@ -623,9 +628,25 @@ impl App {
     pub fn handle_event(&mut self, event: Event) {
         match event {
             Event::Key(key) => self.handle_key(key),
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Mouse(mouse) => {
+                // Moving the pointer only shows through what it hovers.
+                let hover = (self.hovered, self.hovered_edge);
+                self.handle_mouse(mouse);
+                if mouse.kind == MouseEventKind::Moved
+                    && hover == (self.hovered, self.hovered_edge)
+                {
+                    return;
+                }
+            }
             _ => {}
         }
+        self.redraw = true;
+    }
+
+    /// Returns whether a new frame is needed, i.e. anything on screen may
+    /// have changed since the last call that returned `true`.
+    pub fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.redraw)
     }
 
     /// Starts a path view anchored at the focused node, or clears the
@@ -1088,6 +1109,7 @@ impl App {
     /// positions, velocities, and pin states for surviving nodes.
     pub fn apply_command(&mut self, cmd: EngineCommand) {
         self.apply_command_inner(cmd);
+        self.redraw = true;
         self.refresh_edge_len();
         if let Some(view) = &mut self.path {
             view.dirty = true;
@@ -1795,6 +1817,61 @@ mod tests {
         app.apply_command(cmd(r#"{"cmd":"show_path","from":"a","to":"d"}"#));
         app.apply_command(cmd(r#"{"cmd":"show_path"}"#));
         assert!(app.path.is_none(), "no anchor clears");
+    }
+
+    /// Verifies frames are requested for input, commands, and animation
+    /// (including its last step), but not while idle or for pointer moves
+    /// that change nothing.
+    #[test]
+    fn redraws_only_when_something_changed() {
+        let mut app = app_from_json(
+            json!({
+                "nodes": [{ "id": "a" }, { "id": "b" }],
+                "edges": [{ "source": "a", "target": "b" }],
+                "config": { "physics": { "pre_settle_steps": 0 } }
+            }),
+            true,
+        );
+        app.fit();
+        assert!(app.take_redraw(), "first frame");
+        let mut frames = 0;
+        while app.is_animating() {
+            app.tick();
+            assert!(app.take_redraw(), "every animated frame");
+            frames += 1;
+            assert!(frames < 10_000, "settles");
+        }
+        assert!(frames > 1);
+        app.tick();
+        assert!(!app.take_redraw(), "idle once settled");
+
+        let moved = |c, r| Event::Mouse(mouse_ev(MouseEventKind::Moved, c, r));
+        app.fit();
+        let (x, y) = app.sim.pos(0);
+        let on_node = (0..80)
+            .flat_map(|c| (0..24).map(move |r| (c, r)))
+            .find(|&(c, r)| app.node_at(c, r) == Some(0))
+            .unwrap_or_else(|| panic!("node visible at {x},{y}"));
+        app.handle_event(moved(0, 0));
+        app.take_redraw();
+        app.handle_event(moved(1, 0));
+        assert!(!app.take_redraw(), "nothing hovered before or after");
+        app.handle_event(moved(on_node.0, on_node.1));
+        assert!(app.take_redraw(), "hover starts");
+        app.handle_event(moved(0, 0));
+        assert!(app.take_redraw(), "hover ends");
+
+        app.handle_event(Event::Resize(80, 24));
+        assert!(app.take_redraw(), "resize");
+        app.handle_event(Event::Key(key_press(KeyCode::Char('g'))));
+        assert!(app.take_redraw(), "key");
+        app.apply_command(EngineCommand::FocusNode {
+            id: "a".to_string(),
+            center: false,
+        });
+        assert!(app.take_redraw(), "command");
+        app.tick();
+        assert!(!app.take_redraw(), "idle again");
     }
 
     /// Constructs a [`MouseEvent`] with empty modifiers.

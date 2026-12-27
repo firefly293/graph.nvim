@@ -214,13 +214,15 @@ fn run_loop(
             break;
         }
 
-        guard
-            .terminal_mut()
-            .draw(|frame| {
-                let area = frame.area();
-                render(app, area, frame.buffer_mut());
-            })
-            .map_err(|e| format!("failed to draw terminal frame: {e}"))?;
+        if app.take_redraw() {
+            guard
+                .terminal_mut()
+                .draw(|frame| {
+                    let area = frame.area();
+                    render(app, area, frame.buffer_mut());
+                })
+                .map_err(|e| format!("failed to draw terminal frame: {e}"))?;
+        }
 
         let timeout = app.frame_interval();
         if event::poll(timeout)
