@@ -351,7 +351,7 @@ impl Simulation {
 
             let mut vx = (self.vel[i].0 + fx * self.temperature) * damping;
             let mut vy = (self.vel[i].1 + fy * self.temperature) * damping;
-            let speed = vx.hypot(vy);
+            let speed = (vx * vx + vy * vy).sqrt();
             if speed > max_speed {
                 let scale = max_speed / speed;
                 vx *= scale;
