@@ -1052,13 +1052,15 @@ impl<'a> Frame<'a> {
     fn disc_nodes<D: DotPainter>(&self, d: &mut D, range: Range<usize>) {
         let app = self.app;
         let mut cache = GroupCache::default();
+        // Resolved once: it depends on the zoom, not the node.
+        let radius_factor = app.visual_radius_factor();
         for i in range {
             let node = &app.graph.nodes[i];
-            if app.is_visible(i) && self.near_view(i, app.node_visual_radius(i))
-            {
+            let radius = app.node_radius(i) * radius_factor;
+            if app.is_visible(i) && self.near_view(i, radius) {
                 let color = self.node_color(i, node, &mut cache);
                 let ring = Some(i) == self.focus || self.marks.is_end(i);
-                draw_disc_node(d, app, i, color, ring, self.dot_res);
+                draw_disc_node(d, app, (i, radius), color, ring, self.dot_res);
             }
         }
     }
@@ -1738,7 +1740,7 @@ fn disc_edge_gap(app: &App) -> f32 {
 fn draw_disc_node<D: DotPainter>(
     d: &mut D,
     app: &App,
-    idx: usize,
+    (idx, radius): (usize, f32),
     color: Color,
     ring: bool,
     dot_res: (f64, f64),
@@ -1746,7 +1748,7 @@ fn draw_disc_node<D: DotPainter>(
     let node = &app.graph.nodes[idx];
     let (x, y) = app.sim.pos(idx);
     let (x, y) = (f64::from(x), f64::from(y));
-    let r = f64::from(app.node_visual_radius(idx));
+    let r = f64::from(radius);
     let (sub_x, _) = app.ui.marker.sub_cells();
     let dot = f64::from(app.camera.scale) / f64::from(sub_x);
     let half_line = dot * 0.5;
@@ -2018,6 +2020,7 @@ fn draw_labels_layer(
     let view_w = f64::from(canvas_area.width.saturating_sub(1));
     let view_h = f64::from(canvas_area.height.saturating_sub(1));
     let mut candidates = Vec::new();
+    let radius_factor = app.visual_radius_factor();
 
     for (i, node) in app.graph.nodes.iter().enumerate() {
         if !app.is_visible(i) {
@@ -2049,7 +2052,7 @@ fn draw_labels_layer(
         }
 
         let (x, y) = app.sim.pos(i);
-        let r = app.node_visual_radius(i);
+        let r = app.node_radius(i) * radius_factor;
         // Cull by row before measuring text: most candidates sit off-screen
         // when zoomed in.
         let label_y = match app.ui.label_position {

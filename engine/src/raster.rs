@@ -189,8 +189,10 @@ impl DotPainter for BrailleRaster {
         if width <= 0.0 || height <= 0.0 {
             return None;
         }
-        let x = ((x - left) * (self.res.0 - 1.0) / width).round() as usize;
-        let y = ((top - y) * (self.res.1 - 1.0) / height).round() as usize;
+        // Neither is negative here, so adding a half rounds like `round`,
+        // which is a library call on baseline x86-64.
+        let x = ((x - left) * (self.res.0 - 1.0) / width + 0.5) as usize;
+        let y = ((top - y) * (self.res.1 - 1.0) / height + 0.5) as usize;
         Some((x, y))
     }
 
@@ -207,13 +209,22 @@ impl DotPainter for BrailleRaster {
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, color: Color) {
         let [xmin, xmax] = self.x_bounds;
         let [ymin, ymax] = self.y_bounds;
-        let Some(clipped) = cohen_sutherland::clip_line(
-            LineSegment::new(Point::new(x1, y1), Point::new(x2, y2)),
+        let inside = |x: f64, y: f64| {
+            (xmin..=xmax).contains(&x) && (ymin..=ymax).contains(&y)
+        };
+        let whole = LineSegment::new(Point::new(x1, y1), Point::new(x2, y2));
+        // Most lines need no clipping when the whole graph is in view.
+        let segment = if inside(x1, y1) && inside(x2, y2) {
+            whole
+        } else if let Some(clipped) = cohen_sutherland::clip_line(
+            whole,
             Window::new(xmin, xmax, ymin, ymax),
-        ) else {
+        ) {
+            clipped
+        } else {
             return;
         };
-        let (p, q) = (clipped.p1, clipped.p2);
+        let (p, q) = (segment.p1, segment.p2);
         let (Some(a), Some(b)) =
             (self.get_point(p.x, p.y), self.get_point(q.x, q.y))
         else {
