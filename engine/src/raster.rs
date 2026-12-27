@@ -6,6 +6,8 @@
 //! instead, with the same projection, clipping, line rasterization, and
 //! layer semantics, and writes the result straight into the buffer.
 
+use std::collections::HashMap;
+
 use line_clipping::{LineSegment, Point, Window, cohen_sutherland};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -26,6 +28,118 @@ pub trait DotPainter {
 
     /// Draws a world-space line, clipped to the bounds.
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, color: Color);
+
+    /// Paints `stamp` around dot `(cx, cy)` on a surface of `res` dots.
+    /// Returns `false` when all of it falls outside.
+    fn stamp(
+        &mut self,
+        (cx, cy): (i64, i64),
+        stamp: &Stamp,
+        color: Color,
+        res: (f64, f64),
+    ) -> bool {
+        let (width, height) = (res.0 as i64, res.1 as i64);
+        let mut painted = false;
+        for &(dx, dy) in &stamp.dots {
+            let (x, y) = (cx + dx, cy + dy);
+            if (0..width).contains(&x) && (0..height).contains(&y) {
+                self.paint(x as usize, y as usize, color);
+                painted = true;
+            }
+        }
+        painted
+    }
+}
+
+/// Dots of a disc or ring relative to its center, reusable for every node
+/// of the same size.
+#[derive(Default)]
+pub struct Stamp {
+    /// Dot offsets `(dx, dy)`.
+    dots: Vec<(i64, i64)>,
+    /// The same dots as Braille cells `(column, row, pattern)`, for each
+    /// position of the center within its cell (see [`phase_of`]). Filled in
+    /// on first use.
+    cells: [Vec<(i64, i64, u8)>; 8],
+}
+
+impl Stamp {
+    /// Dots whose distance from the center lies in `inner..=outer`, with
+    /// dots `step` world units apart.
+    fn ring(outer: f64, inner: f64, step: (f64, f64)) -> Self {
+        let mut stamp = Self::default();
+        let reach_x = (outer / step.0).ceil() as i64;
+        let reach_y = (outer / step.1).ceil() as i64;
+        let (outer2, inner2) = (outer * outer, inner.max(0.0).powi(2));
+        for dy in -reach_y..=reach_y {
+            let wy = dy as f64 * step.1;
+            for dx in -reach_x..=reach_x {
+                let wx = dx as f64 * step.0;
+                let d2 = wx * wx + wy * wy;
+                if d2 <= outer2 && d2 >= inner2 {
+                    stamp.dots.push((dx, dy));
+                }
+            }
+        }
+        stamp
+    }
+
+    /// Groups the dots into cells for a center at `phase`, unless done.
+    fn prepare(&mut self, phase: usize) {
+        let cells = &mut self.cells[phase];
+        if !cells.is_empty() {
+            return;
+        }
+        let (px, py) = ((phase % 2) as i64, (phase / 2) as i64);
+        for &(dx, dy) in &self.dots {
+            let (x, y) = (px + dx, py + dy);
+            let (col, row) = (x >> 1, y >> 2);
+            let bit = 1u8 << ((x & 1) | ((y & 3) << 1));
+            match cells.iter_mut().find(|c| (c.0, c.1) == (col, row)) {
+                Some(cell) => cell.2 |= bit,
+                None => cells.push((col, row, bit)),
+            }
+        }
+    }
+}
+
+/// Position of dot `(x, y)` within its Braille cell: `x % 2 + 2 * (y % 4)`.
+fn phase_of((x, y): (i64, i64)) -> usize {
+    ((x & 1) | ((y & 3) << 1)) as usize
+}
+
+/// Stamps already built for one canvas, by size.
+#[derive(Default)]
+pub struct Stamps {
+    /// Built stamps.
+    built: Vec<Stamp>,
+    /// Index into `built` by the bits of `(outer, inner)`.
+    by_size: HashMap<(u64, u64), usize>,
+    /// Size and index of the last stamp used.
+    last: Option<((u64, u64), usize)>,
+}
+
+impl Stamps {
+    /// Returns the stamp for a ring (see [`Stamp::ring`]) around `center`,
+    /// building it on first use. `step` must not change between calls.
+    pub fn ring(
+        &mut self,
+        center: (i64, i64),
+        (outer, inner): (f64, f64),
+        step: (f64, f64),
+    ) -> &Stamp {
+        let size = (outer.to_bits(), inner.to_bits());
+        let index = match self.last {
+            Some((last, index)) if last == size => index,
+            _ => *self.by_size.entry(size).or_insert_with(|| {
+                self.built.push(Stamp::ring(outer, inner, step));
+                self.built.len() - 1
+            }),
+        };
+        self.last = Some((size, index));
+        self.built[index].prepare(phase_of(center));
+        &self.built[index]
+    }
 }
 
 impl DotPainter for Painter<'_, '_> {
@@ -325,6 +439,30 @@ impl DotPainter for BrailleRaster {
             cell.color = color;
             self.dirty = true;
         }
+    }
+
+    fn stamp(
+        &mut self,
+        (cx, cy): (i64, i64),
+        stamp: &Stamp,
+        color: Color,
+        _res: (f64, f64),
+    ) -> bool {
+        let width = self.width as i64;
+        let height = (self.current.len() / self.width.max(1)) as i64;
+        let (col, row) = (cx >> 1, cy >> 2);
+        let mut painted = false;
+        for &(dc, dr, pattern) in &stamp.cells[phase_of((cx, cy))] {
+            let (c, r) = (col + dc, row + dr);
+            if (0..width).contains(&c) && (0..height).contains(&r) {
+                let cell = &mut self.current[(r * width + c) as usize];
+                cell.pattern |= pattern;
+                cell.color = color;
+                painted = true;
+            }
+        }
+        self.dirty |= painted;
+        painted
     }
 
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, color: Color) {

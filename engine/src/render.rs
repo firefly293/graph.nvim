@@ -5,6 +5,7 @@
 //! and labels), and a
 //! centered help overlay.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -29,7 +30,7 @@ use crate::drawer;
 use crate::path::Hop;
 use crate::physics::worker_threads;
 use crate::query::{CompiledGroups, resolve_group_color};
-use crate::raster::{BrailleRaster, DotPainter};
+use crate::raster::{BrailleRaster, DotPainter, Stamps};
 use crate::search::search_nodes;
 use crate::theme::mix;
 
@@ -107,8 +108,13 @@ const FLOW_BOOST: f32 = 0.45;
 /// Minimum edges per thread before an edge layer is painted in parallel.
 const PAR_EDGES_PER_THREAD: usize = 4096;
 
-/// Lines needed before a [`DotMask`] is worth allocating and converting.
-const MASK_MIN_LINES: usize = 256;
+/// Largest node radius in dots drawn from a reusable
+/// [`Stamp`](crate::raster::Stamp).
+const MAX_STAMP_DOTS: f64 = 16.0;
+
+/// Dots painted, as a share of the canvas, before a
+/// [`DotMask`](crate::raster::DotMask) is worth allocating and converting.
+const MASK_MIN_FILL: f32 = 0.5;
 
 /// Edge classification and disc nodes need this many times
 /// [`PAR_EDGES_PER_THREAD`] items per thread before running in parallel:
@@ -619,7 +625,7 @@ fn render_canvas(app: &App, canvas_area: Rect, buf: &mut Buffer) {
         flow_t: app.flow_seconds(),
         threads: app.ui.render_threads,
         par_min: PAR_EDGES_PER_THREAD,
-        mask_min: MASK_MIN_LINES,
+        mask_min: MASK_MIN_FILL,
     };
     render_canvas_with(app, canvas_area, buf, opts);
 }
@@ -637,8 +643,9 @@ struct CanvasOpts {
     threads: usize,
     /// Minimum edges per thread for parallel line painting.
     par_min: usize,
-    /// Minimum lines before a single-color tier goes through a [`DotMask`].
-    mask_min: usize,
+    /// Minimum share of the canvas's dots a single-color tier must paint
+    /// (counting repeats) to go through a mask.
+    mask_min: f32,
 }
 
 /// One dot-painted canvas layer, drawable on any [`DotPainter`].
@@ -745,6 +752,8 @@ struct EdgeClassifier<'a> {
     app: &'a App,
     /// Per-frame edge geometry constants.
     consts: EdgeConsts,
+    /// Drawn radius of every node.
+    radii: &'a [f32],
     /// Viewport `[left, right, bottom, top]` grown by the cull margin.
     cull: [f32; 4],
     /// Focused node.
@@ -791,7 +800,8 @@ impl EdgeClassifier<'_> {
             {
                 continue;
             }
-            let Some(geom) = edge_geometry(app, &self.consts, edge) else {
+            let Some(geom) = edge_geometry(app, &self.consts, self.radii, edge)
+            else {
                 continue;
             };
             let hovered = self.edge_hover == Some((edge.a, edge.b));
@@ -850,6 +860,9 @@ struct Frame<'a> {
     groups: CompiledGroups,
     /// Viewport `[left, right, bottom, top]` grown by the cull margin.
     cull: [f32; 4],
+    /// Drawn radius of every node ([`App::node_visual_radius`]). Every link
+    /// and pass needs these, and a dense list spares them the node records.
+    radii: Vec<f32>,
 }
 
 impl<'a> Frame<'a> {
@@ -891,9 +904,14 @@ impl<'a> Frame<'a> {
             (y_bounds[0] - margin) as f32,
             (y_bounds[1] + margin) as f32,
         ];
+        let radius_factor = app.visual_radius_factor();
+        let radii: Vec<f32> = (0..app.graph.nodes.len())
+            .map(|i| app.node_radius(i) * radius_factor)
+            .collect();
         let classifier = EdgeClassifier {
             app,
             consts: EdgeConsts::new(app),
+            radii: &radii,
             cull,
             focus,
             edge_hover,
@@ -942,6 +960,7 @@ impl<'a> Frame<'a> {
             marks,
             groups: CompiledGroups::new(&app.groups),
             cull,
+            radii,
         }
     }
 
@@ -1035,9 +1054,11 @@ impl<'a> Frame<'a> {
             }
             Pass::Markers(tier) => {
                 let mut marked = false;
+                let mut stamps = Stamps::default();
                 for item in self.tiers.get(tier) {
                     marked |= draw_edge_markers(
                         d,
+                        &mut stamps,
                         app,
                         item,
                         self.flow_t,
@@ -1058,15 +1079,15 @@ impl<'a> Frame<'a> {
     fn disc_nodes<D: DotPainter>(&self, d: &mut D, range: Range<usize>) {
         let app = self.app;
         let mut cache = GroupCache::default();
-        // Resolved once: it depends on the zoom, not the node.
-        let radius_factor = app.visual_radius_factor();
+        let mut stamps = Stamps::default();
         for i in range {
-            let node = &app.graph.nodes[i];
-            let radius = app.node_radius(i) * radius_factor;
+            let radius = self.radii[i];
             if app.is_visible(i) && self.near_view(i, radius) {
+                let node = &app.graph.nodes[i];
                 let color = self.node_color(i, node, &mut cache);
                 let ring = Some(i) == self.focus || self.marks.is_end(i);
-                draw_disc_node(d, app, (i, radius), color, ring, self.dot_res);
+                let (node, res) = ((i, radius), self.dot_res);
+                draw_disc_node(d, &mut stamps, app, node, color, ring, res);
             }
         }
     }
@@ -1088,8 +1109,7 @@ impl<'a> Frame<'a> {
         let per_thread = opts.par_min.max(1) * per_thread;
         let threads = worker_threads(opts.threads, len / per_thread);
         if let Pass::Lines(tier) = pass
-            && len >= opts.mask_min
-            && let Some(color) = self.single_color(tier)
+            && let Some(color) = self.mask_color(tier, opts.mask_min)
         {
             self.mask_lines(tier, color, raster, threads);
             return true;
@@ -1113,18 +1133,25 @@ impl<'a> Frame<'a> {
         true
     }
 
-    /// The color every line of `tier` is drawn in, if there is just one.
-    fn single_color(&self, tier: Tier) -> Option<Color> {
+    /// The color of `tier`'s lines, if they share one and paint at least
+    /// `min_fill` of the canvas's dots.
+    fn mask_color(&self, tier: Tier, min_fill: f32) -> Option<Color> {
         let items = self.tiers.get(tier);
         let color = items.first()?.color;
         let taper = self.app.ui.edge_taper;
-        items
-            .iter()
-            .all(|e| e.color == color && !(taper && e.geom.directed))
-            .then_some(color)
+        let mut length = 0.0;
+        for item in items {
+            if item.color != color || (taper && item.geom.directed) {
+                return None;
+            }
+            length += item.geom.len;
+        }
+        let dots = length / dot_size(self.app).max(1e-6);
+        let canvas = (self.dot_res.0 * self.dot_res.1) as f32;
+        (dots >= min_fill * canvas).then_some(color)
     }
 
-    /// Paints `tier`'s lines in `color` through a [`DotMask`].
+    /// Paints `tier`'s lines in `color` through a dot mask.
     fn mask_lines(
         &self,
         tier: Tier,
@@ -1164,6 +1191,7 @@ impl<'a> Frame<'a> {
             return false;
         }
         let mut any = false;
+        let stamps = &mut Stamps::default();
         let dot = dot_size(app);
         for (i, node) in app.graph.nodes.iter().enumerate() {
             if !app.is_visible(i) {
@@ -1177,7 +1205,7 @@ impl<'a> Frame<'a> {
             if !show_diag && !show_git {
                 continue;
             }
-            let r = app.node_visual_radius(i);
+            let r = self.radii[i];
             if !self.near_view(i, r) {
                 continue;
             }
@@ -1197,7 +1225,7 @@ impl<'a> Frame<'a> {
                     color,
                     res: self.dot_res,
                 }
-                .raster(d);
+                .raster(d, stamps);
                 any = true;
             }
             if show_git {
@@ -1218,7 +1246,7 @@ impl<'a> Frame<'a> {
                     color,
                     res: self.dot_res,
                 }
-                .raster(d);
+                .raster(d, stamps);
                 any = true;
             }
         }
@@ -1230,13 +1258,14 @@ impl<'a> Frame<'a> {
         let app = self.app;
         let focus = self.focus;
         let mut cache = GroupCache::default();
+        let stamps = RefCell::new(Stamps::default());
         for (i, node) in app.graph.nodes.iter().enumerate() {
             if !app.is_visible(i) {
                 continue;
             }
             let color = self.node_color(i, node, &mut cache);
             let (x, y) = app.sim.pos(i);
-            let radius = app.node_visual_radius(i);
+            let radius = self.radii[i];
             let xf = f64::from(x);
             let yf = f64::from(y);
             let rf = f64::from(radius);
@@ -1253,14 +1282,15 @@ impl<'a> Frame<'a> {
                 } else {
                     0.0
                 };
-                ctx.draw(&Disc {
+                let disc = Disc {
                     x: xf,
                     y: yf,
                     outer: rf,
                     inner,
                     color,
                     res: self.dot_res,
-                });
+                };
+                ctx.draw(&CanvasDisc(disc, &stamps));
                 continue;
             }
 
@@ -1441,15 +1471,7 @@ fn render_canvas_with(
                 run_on_canvas(&frame, Pass::Badges, ctx);
             }
             // Labels (priority-ordered + optional de-collision).
-            draw_labels_layer(
-                ctx,
-                app,
-                canvas_area,
-                (x_bounds, y_bounds),
-                frame.focus,
-                frame.edge_hover,
-                &frame.marks,
-            );
+            draw_labels_layer(ctx, &frame, canvas_area, (x_bounds, y_bounds));
         });
 
     canvas.render(canvas_area, buf);
@@ -1489,8 +1511,6 @@ fn dot_size(app: &App) -> f32 {
 
 /// Per-frame constants for [`edge_geometry`].
 struct EdgeConsts {
-    /// [`App::visual_radius_factor`].
-    radius_factor: f32,
     /// World units per sub-cell point.
     dot: f32,
     /// Edges shorter than this are skipped.
@@ -1510,7 +1530,6 @@ impl EdgeConsts {
     fn new(app: &App) -> Self {
         let dot = dot_size(app);
         Self {
-            radius_factor: app.visual_radius_factor(),
             dot,
             // Sub-dot edges paint nothing meaningful; with LOD on, skip them.
             min_len: if app.ui.lod { dot } else { 1e-4 },
@@ -1529,7 +1548,12 @@ impl EdgeConsts {
 
 /// Computes the visible segment of `edge`, oriented source -> target for
 /// directed edges, trimmed clear of disc nodes and of end arrowheads.
-fn edge_geometry(app: &App, k: &EdgeConsts, edge: &Edge) -> Option<EdgeGeom> {
+fn edge_geometry(
+    app: &App,
+    k: &EdgeConsts,
+    radii: &[f32],
+    edge: &Edge,
+) -> Option<EdgeGeom> {
     let directed = edge.directed && edge.dir_from.is_some();
     let (src, dst) = match edge.dir_from {
         Some(from) if directed => {
@@ -1546,7 +1570,7 @@ fn edge_geometry(app: &App, k: &EdgeConsts, edge: &Edge) -> Option<EdgeGeom> {
     }
     let dir = (dx / full, dy / full);
 
-    let radius = |idx: usize| app.node_radius(idx) * k.radius_factor;
+    let radius = |idx: usize| radii[idx];
     let node_trim = |idx: usize| {
         if k.disc {
             radius(idx) + k.gap
@@ -1652,6 +1676,7 @@ fn draw_edge_line<D: DotPainter>(d: &mut D, app: &App, item: &EdgeDraw) {
 /// if anything was painted.
 fn draw_edge_markers<D: DotPainter>(
     d: &mut D,
+    stamps: &mut Stamps,
     app: &App,
     item: &EdgeDraw,
     flow_t: f64,
@@ -1690,7 +1715,7 @@ fn draw_edge_markers<D: DotPainter>(
                 color,
                 res: dot_res,
             }
-            .raster(d);
+            .raster(d, stamps);
             painted = true;
             s += spacing;
         }
@@ -1803,6 +1828,7 @@ fn disc_edge_gap(app: &App) -> f32 {
 /// when focused or active, so no cell mixes two node colors.
 fn draw_disc_node<D: DotPainter>(
     d: &mut D,
+    stamps: &mut Stamps,
     app: &App,
     (idx, radius): (usize, f32),
     color: Color,
@@ -1832,7 +1858,7 @@ fn draw_disc_node<D: DotPainter>(
         color,
         res: dot_res,
     }
-    .raster(d);
+    .raster(d, stamps);
 
     if ring || node.active {
         let ring = r + dot * DISC_RING_GAP_DOTS;
@@ -1844,7 +1870,7 @@ fn draw_disc_node<D: DotPainter>(
             color,
             res: dot_res,
         }
-        .raster(d);
+        .raster(d, stamps);
     }
 }
 
@@ -1866,15 +1892,9 @@ struct Disc {
     res: (f64, f64),
 }
 
-impl Shape for Disc {
-    fn draw(&self, painter: &mut Painter<'_, '_>) {
-        self.raster(painter);
-    }
-}
-
 impl Disc {
-    /// Paints the disc onto `painter`.
-    fn raster<D: DotPainter>(&self, painter: &mut D) {
+    /// Paints the disc onto `painter`, taking its shape from `stamps`.
+    fn raster<D: DotPainter>(&self, painter: &mut D, stamps: &mut Stamps) {
         let ([left, right], [bottom, top]) = painter.bounds();
         let (res_x, res_y) = self.res;
         if res_x < 2.0 || res_y < 2.0 || right <= left || top <= bottom {
@@ -1884,50 +1904,69 @@ impl Disc {
         let step_x = (right - left) / (res_x - 1.0);
         let step_y = (top - bottom) / (res_y - 1.0);
         // Sub-point discs (common when zoomed out) are a single dot.
-        if self.inner <= 0.0 && self.outer < 0.5 * step_x.min(step_y) {
-            if let Some((gx, gy)) = painter.get_point(self.x, self.y) {
-                painter.paint(gx, gy, self.color);
-            }
-            return;
-        }
-        let gx0 = ((self.x - self.outer - left) / step_x).floor().max(0.0);
-        let gx1 = ((self.x + self.outer - left) / step_x)
-            .ceil()
-            .min(res_x - 1.0);
-        let gy0 = ((top - self.y - self.outer) / step_y).floor().max(0.0);
-        let gy1 = ((top - self.y + self.outer) / step_y)
-            .ceil()
-            .min(res_y - 1.0);
-
-        // Snap the center to the nearest grid point so a moving node keeps a
-        // stable, symmetric dot pattern instead of shimmering between shapes.
-        let cx = ((self.x - left) / step_x).round();
-        let cy = ((top - self.y) / step_y).round();
-
-        let mut painted = false;
-        let outer2 = self.outer * self.outer;
-        let inner2 = if self.inner > 0.0 {
-            self.inner * self.inner
-        } else {
-            0.0
-        };
-        if gx0 <= gx1 && gy0 <= gy1 {
-            for gy in gy0 as usize..=gy1 as usize {
-                let wy = (gy as f64 - cy) * step_y;
-                for gx in gx0 as usize..=gx1 as usize {
-                    let wx = (gx as f64 - cx) * step_x;
-                    let d2 = wx * wx + wy * wy;
-                    if d2 <= outer2 && d2 >= inner2 {
-                        painter.paint(gx, gy, self.color);
-                        painted = true;
-                    }
-                }
+        let tiny = self.inner <= 0.0 && self.outer < 0.5 * step_x.min(step_y);
+        if !tiny {
+            // Snap the center to the nearest grid point so a moving node
+            // keeps a stable, symmetric dot pattern instead of shimmering
+            // between shapes.
+            let center = (
+                ((self.x - left) / step_x).round() as i64,
+                ((top - self.y) / step_y).round() as i64,
+            );
+            let step = (step_x, step_y);
+            // Few nodes are large, so their shape is not worth keeping.
+            let painted = if self.outer <= MAX_STAMP_DOTS * step_x.min(step_y) {
+                let size = (self.outer, self.inner);
+                let shape = stamps.ring(center, size, step);
+                painter.stamp(center, shape, self.color, self.res)
+            } else {
+                self.fill(painter, center, step)
+            };
+            if painted {
+                return;
             }
         }
         // Sub-point radii still mark the node with its nearest point.
-        if !painted && let Some((gx, gy)) = painter.get_point(self.x, self.y) {
+        if let Some((gx, gy)) = painter.get_point(self.x, self.y) {
             painter.paint(gx, gy, self.color);
         }
+    }
+
+    /// Paints the disc's on-screen dots around dot `center`, with dots
+    /// `step` world units apart. Returns `false` when there are none.
+    fn fill<D: DotPainter>(
+        &self,
+        painter: &mut D,
+        (cx, cy): (i64, i64),
+        step: (f64, f64),
+    ) -> bool {
+        let reach = |step: f64| (self.outer / step).ceil() as i64;
+        let (reach_x, reach_y) = (reach(step.0), reach(step.1));
+        let (width, height) = (self.res.0 as i64, self.res.1 as i64);
+        let (outer2, inner2) =
+            (self.outer * self.outer, self.inner.max(0.0).powi(2));
+        let mut painted = false;
+        for y in (cy - reach_y).max(0)..=(cy + reach_y).min(height - 1) {
+            let wy = (y - cy) as f64 * step.1;
+            for x in (cx - reach_x).max(0)..=(cx + reach_x).min(width - 1) {
+                let wx = (x - cx) as f64 * step.0;
+                let d2 = wx * wx + wy * wy;
+                if d2 <= outer2 && d2 >= inner2 {
+                    painter.paint(x as usize, y as usize, self.color);
+                    painted = true;
+                }
+            }
+        }
+        painted
+    }
+}
+
+/// A [`Disc`] drawable on ratatui's canvas.
+struct CanvasDisc<'a>(Disc, &'a RefCell<Stamps>);
+
+impl Shape for CanvasDisc<'_> {
+    fn draw(&self, painter: &mut Painter<'_, '_>) {
+        self.0.raster(painter, &mut self.1.borrow_mut());
     }
 }
 
@@ -2068,13 +2107,19 @@ struct LabelCandidate<'a> {
 /// Draws visible node labels onto `ctx` with priority-based de-collision.
 fn draw_labels_layer(
     ctx: &mut ratatui::widgets::canvas::Context<'_>,
-    app: &App,
+    frame: &Frame<'_>,
     canvas_area: Rect,
     (x_bounds, y_bounds): ([f64; 2], [f64; 2]),
-    focus: Option<usize>,
-    edge_hover: Option<(usize, usize)>,
-    marks: &PathMarks,
 ) {
+    let Frame {
+        app,
+        focus,
+        edge_hover,
+        marks,
+        radii,
+        ..
+    } = frame;
+    let (app, focus, edge_hover) = (*app, *focus, *edge_hover);
     let label_dim = mix(app.theme.fg, app.theme.bg, app.theme.label_dim_factor);
     let aspect = app.camera.aspect_ratio();
     let x_span = (x_bounds[1] - x_bounds[0]).max(1e-6);
@@ -2084,12 +2129,29 @@ fn draw_labels_layer(
     let view_w = f64::from(canvas_area.width.saturating_sub(1));
     let view_h = f64::from(canvas_area.height.saturating_sub(1));
     let mut candidates = Vec::new();
-    let radius_factor = app.visual_radius_factor();
 
     for (i, node) in app.graph.nodes.iter().enumerate() {
         if !app.is_visible(i) {
             continue;
         }
+        let (x, y) = app.sim.pos(i);
+        let r = radii[i];
+        // Cull by row first: most nodes sit off-screen when zoomed in.
+        let label_y = match app.ui.label_position {
+            LabelPosition::Below => f64::from(
+                y - r
+                    - app.camera.scale
+                        * aspect
+                        * 0.65
+                        * app.ui.label_offset_scale,
+            ),
+            LabelPosition::Right => f64::from(y),
+        };
+        let row = (((y_bounds[1] - label_y) / y_span) * view_h).floor() as i32;
+        if row < 0 || row >= i32::from(canvas_area.height) {
+            continue;
+        }
+
         let is_focus = Some(i) == focus;
         let is_edge_end = edge_hover.is_some_and(|(a, b)| i == a || i == b);
         let is_neighbor = focus.is_some_and(|f| app.graph.are_neighbors(f, i));
@@ -2112,25 +2174,6 @@ fn draw_labels_layer(
             }
         };
         if !visible {
-            continue;
-        }
-
-        let (x, y) = app.sim.pos(i);
-        let r = app.node_radius(i) * radius_factor;
-        // Cull by row before measuring text: most candidates sit off-screen
-        // when zoomed in.
-        let label_y = match app.ui.label_position {
-            LabelPosition::Below => f64::from(
-                y - r
-                    - app.camera.scale
-                        * aspect
-                        * 0.65
-                        * app.ui.label_offset_scale,
-            ),
-            LabelPosition::Right => f64::from(y),
-        };
-        let row = (((y_bounds[1] - label_y) / y_span) * view_h).floor() as i32;
-        if row < 0 || row >= i32::from(canvas_area.height) {
             continue;
         }
 
@@ -2559,7 +2602,7 @@ mod tests {
                 flow_t: 1.25,
                 threads,
                 par_min: 1,
-                mask_min: 1,
+                mask_min: 0.0,
             };
             render_canvas_with(app, area, &mut fast, opts(true, true, 3));
             render_canvas_with(app, area, &mut slow, opts(false, false, 1));
@@ -2626,6 +2669,44 @@ mod tests {
                     let what = format!("{style:?} zoom {zoom} opts {opts}");
                     check(&app, &format!("{what} single color"));
                     app.graph.edges = colored;
+                }
+            }
+        }
+    }
+
+    /// Verifies stamped discs and rings paint exactly the dots of ones
+    /// filled directly, at every position within a cell and across edges.
+    #[test]
+    fn stamped_discs_match_filled_ones() {
+        let area = Rect::new(0, 0, 20, 12);
+        let (xb, yb) = ([0.0, 39.0], [0.0, 51.7]);
+        let step = (1.0, 1.1);
+        let mut stamps = Stamps::default();
+        for (outer, inner) in
+            [(0.6, 0.0), (1.0, 0.0), (2.3, 0.0), (6.5, 3.1), (15.9, 14.8)]
+        {
+            for cx in -3..44 {
+                for cy in -3..52 {
+                    let disc = Disc {
+                        x: 0.0,
+                        y: 0.0,
+                        outer,
+                        inner,
+                        color: Color::Red,
+                        res: (40.0, 48.0),
+                    };
+                    let mut stamped = BrailleRaster::new(area, xb, yb);
+                    let mut filled = BrailleRaster::new(area, xb, yb);
+                    let shape = stamps.ring((cx, cy), (outer, inner), step);
+                    let a =
+                        stamped.stamp((cx, cy), shape, disc.color, disc.res);
+                    let b = disc.fill(&mut filled, (cx, cy), step);
+                    let mut got = Buffer::empty(area);
+                    let mut want = Buffer::empty(area);
+                    stamped.flush(area, &mut got);
+                    filled.flush(area, &mut want);
+                    assert_eq!(got, want, "r {outer}/{inner} at {cx},{cy}");
+                    assert_eq!(a, b, "r {outer}/{inner} at {cx},{cy}");
                 }
             }
         }
@@ -2991,14 +3072,16 @@ mod tests {
                 .x_bounds([0.0, 39.0])
                 .y_bounds([0.0, 39.0])
                 .paint(|ctx| {
-                    ctx.draw(&Disc {
+                    let disc = Disc {
                         x: 20.2,
                         y: 18.9,
                         outer,
                         inner,
                         color: Color::White,
                         res,
-                    });
+                    };
+                    let stamps = RefCell::new(Stamps::default());
+                    ctx.draw(&CanvasDisc(disc, &stamps));
                 })
                 .render(area, &mut buf);
             braille_dots(&buf)
