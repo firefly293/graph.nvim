@@ -30,13 +30,14 @@ Architecture:
 
 Requirements:
 - Neovim >= 0.10.0
-- Rust & Cargo (to compile `graph-engine`, or provide `binary_path`)
+- `curl` and `tar` to download `graph-engine`, or Rust & Cargo to compile it
+  (or provide `binary_path`)
 - Optional: `git` on `$PATH` for `.gitignore`-aware project file discovery
 
 Installation with `lazy.nvim`: >lua
     {
         "firefly293/graph.nvim",
-        build = "cargo build --release --manifest-path engine/Cargo.toml",
+        version = "*",
         cmd = {
             "Graph",
             "GraphToggle",
@@ -48,11 +49,15 @@ Installation with `lazy.nvim`: >lua
             "GraphRefresh",
             "GraphPreset",
             "GraphDemo",
+            "GraphInstall",
             "GraphBuild",
         },
         opts = {},
     }
 <
+`lazy.nvim` runs the plugin's `build.lua`, which does what |:GraphInstall| does.
+With other plugin managers, run |:GraphInstall| after installing or updating.
+
 Run `:checkhealth graph` to verify Neovim version, engine binary resolution,
 mouse support, and registered providers.
 
@@ -108,6 +113,12 @@ mouse support, and registered providers.
 
                                                                   *:GraphDemo*
 :GraphDemo              Open the built-in multi-cluster demo graph in a float.
+
+                                                               *:GraphInstall*
+:GraphInstall           Download the `graph-engine` release matching the plugin
+                        and check it against its published checksum. Compiles
+                        it with Cargo instead if there is no such download, or
+                        if the engine's source differs from that release.
 
                                                                  *:GraphBuild*
 :GraphBuild             Compile `graph-engine` asynchronously with Cargo in

@@ -23,14 +23,13 @@ Obsidian's graph view, but for code and notes, and in the terminal.
 
 ## Install
 
-Needs Neovim 0.10+, a terminal with true color, and
-[Rust](https://rustup.rs) to build the viewer. With
+Needs Neovim 0.10+ and a terminal with true color. With
 [lazy.nvim](https://github.com/folke/lazy.nvim):
 
 ```lua
 {
     "firefly293/graph.nvim",
-    build = "cargo build --release --manifest-path engine/Cargo.toml",
+    version = "*",
     cmd = {
         "Graph",
         "GraphToggle",
@@ -42,6 +41,7 @@ Needs Neovim 0.10+, a terminal with true color, and
         "GraphRefresh",
         "GraphPreset",
         "GraphDemo",
+        "GraphInstall",
         "GraphBuild",
     },
     keys = {
@@ -53,18 +53,30 @@ Needs Neovim 0.10+, a terminal with true color, and
 }
 ```
 
+lazy.nvim also downloads the viewer (about 1 MB) that matches the plugin, and
+checks it against the release's published checksum. With other plugin managers,
+run `:GraphInstall` after installing or updating.
+
 Then run `:Graph` in a project, or `:GraphDemo` to just play with one.
 `:checkhealth graph` helps if something is off, and `:help graph` has the full
 manual.
 
 <details>
-<summary>Without Rust</summary>
+<summary>Compiling it yourself, and other systems</summary>
 
-Download the viewer for your system from the
-[latest release](https://github.com/firefly293/graph.nvim/releases/latest)
-(Linux, macOS, or Windows), put `graph-engine` on your `PATH` or point
-`binary_path` at it, and leave out the `build` line. Use the release that
-matches your plugin version. The plugin itself is tested on Linux and macOS.
+To compile the viewer instead of downloading it, install
+[Rust](https://rustup.rs) and add this to the plugin spec:
+
+```lua
+build = "cargo build --release --manifest-path engine/Cargo.toml",
+```
+
+With Rust installed, this also happens by itself where there is no download for
+your system, or when you follow `main` and its viewer has changed since the
+last release. Downloads exist for Linux and macOS (x86-64 and ARM) and Windows
+(x86-64). The plugin itself is tested on Linux and macOS.
+
+To use a viewer from somewhere else, set `binary_path`.
 
 </details>
 
@@ -80,7 +92,8 @@ matches your plugin version. The plugin itself is tested on Linux and macOS.
 | `:GraphPath [from] {to}` | Shortest connection between two files in the open graph |
 | `:GraphCalls [depth] [direction]` | Callers and callees of the function under the cursor |
 | `:GraphPreset {name}` | Open a [saved view](#save-a-view) |
-| `:GraphRefresh`, `:GraphBuild`, `:GraphDemo` | Rescan, rebuild the viewer, show a demo |
+| `:GraphRefresh`, `:GraphDemo` | Rescan, show a demo |
+| `:GraphInstall`, `:GraphBuild` | Download the viewer, or compile it |
 
 ## Controls
 

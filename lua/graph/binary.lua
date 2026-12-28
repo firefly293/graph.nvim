@@ -59,7 +59,7 @@ function M.find(cfg)
     end
 
     return nil,
-        "graph-engine binary not found. Run :GraphBuild or set binary_path."
+        "graph-engine binary not found. Run :GraphInstall or set binary_path."
 end
 
 --- Queries `bin_path --version` and returns its trimmed single-line output.

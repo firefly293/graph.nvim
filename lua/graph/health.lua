@@ -24,17 +24,24 @@ function M.check()
     if bin_path then
         local ver = binary.version(bin_path) or "unknown version"
         vim.health.ok(string.format("graph-engine: %s (%s)", bin_path, ver))
+        local wanted = require("graph.install").version(binary.plugin_root())
+        if wanted and ver ~= "graph-engine " .. wanted then
+            vim.health.warn(
+                "the plugin is version " .. wanted .. ", unlike its engine",
+                { "Run :GraphInstall" }
+            )
+        end
     else
         vim.health.error(
             bin_err or "graph-engine binary not found",
-            { "Run :GraphBuild or cargo build --release" }
+            { "Run :GraphInstall" }
         )
     end
 
     if vim.fn.executable("cargo") == 1 then
         vim.health.ok("cargo available on $PATH")
     else
-        vim.health.warn("cargo not found (needed only for :GraphBuild)")
+        vim.health.info("cargo not found (needed only to compile the engine)")
     end
 
     if vim.fn.executable("git") == 1 then
