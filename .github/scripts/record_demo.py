@@ -98,6 +98,7 @@ class Terminal:
         self.output, self.mouse, self.captions = [], [], []
         self.pointer = (COLS * 0.3, ROWS * 0.7)
         self.start = time.time()
+        self.live = Emulator(self.output)
         pid, self.fd = pty.fork()
         if pid == 0:
             os.chdir(workdir)
@@ -133,9 +134,14 @@ class Terminal:
 
     def screen(self):
         """Returns the current screen's lines."""
-        emulator = Emulator(self.output)
-        emulator.advance(float("inf"))
-        return emulator.screen.display
+        self.live.advance(float("inf"))
+        return self.live.screen.display
+
+    def wait(self, seconds):
+        """Sleeps, catching up on output so that `find` causes no pause."""
+        end = self.now() + seconds
+        self.live.advance(float("inf"))
+        time.sleep(max(0, end - self.now()))
 
     def find(self, *labels):
         """Returns the cell of the first of `labels` shown in the graph.
@@ -191,7 +197,7 @@ class Emulator:
     def __init__(self, output):
         self.screen = pyte.Screen(COLS, ROWS)
         self.stream = pyte.ByteStream(self.screen)
-        self.output, self.index, self.tail = list(output), 0, b""
+        self.output, self.index, self.tail = output, 0, b""
 
     def advance(self, until):
         chunks = [self.tail]
@@ -380,7 +386,7 @@ def settle(term, seconds):
     end = term.now() + seconds
     while term.now() < end:
         term.send("f")
-        time.sleep(0.05)
+        term.wait(0.05)
 
 
 def record_hero(term, painter, out):
@@ -388,34 +394,34 @@ def record_hero(term, painter, out):
     time.sleep(1.2)
     begin = term.now()
     term.caption(":GraphSidebar", "your project as a live graph")
-    time.sleep(0.5)
-    term.type(":GraphSidebar")
-    time.sleep(0.3)
+    time.sleep(0.2)
+    term.type(":GraphSidebar", 0.03)
+    time.sleep(0.15)
     term.send("\r")
-    time.sleep(0.6)
-    settle(term, 3.6)
+    term.wait(0.4)
+    settle(term, 1.5)
 
     term.caption("hover", "see what each file is connected to")
-    term.move(term.find("render.rs", "app.rs", "lib.rs"), 0.9)
-    time.sleep(1.1)
-    term.move(term.find("session.lua"), 0.9)
-    time.sleep(1.1)
+    term.move(term.find("render.rs", "app.rs", "lib.rs"), 0.5)
+    term.wait(0.7)
+    term.move(term.find("session.lua"), 0.5)
+    term.wait(0.6)
 
     term.caption("drag", "pull it apart, and it springs back")
     x, y = term.pointer
-    term.drag((x - 14, y - 7), 1.0)
-    time.sleep(0.2)
+    term.drag((x - 14, y - 7), 0.7)
+    term.wait(0.1)
     x, y = term.find("render.rs", "app.rs", "lib.rs")
-    term.move((x, y), 0.8)
-    time.sleep(0.3)
-    term.drag((x + 10, y + 6), 1.0)
-    settle(term, 1.2)
+    term.move((x, y), 0.45)
+    term.wait(0.1)
+    term.drag((x + 10, y + 6), 0.7)
+    settle(term, 0.6)
 
-    term.move(term.find("lib.rs", "physics.rs", "app.rs"), 0.9)
     term.caption("click", "open the file")
-    time.sleep(0.7)
+    term.move(term.find("lib.rs", "physics.rs", "app.rs"), 0.5)
+    term.wait(0.3)
     term.click()
-    time.sleep(2.2)
+    time.sleep(1.5)
     render_gif(term, term.close(), begin, painter, out / "hero.gif", 20)
 
 
