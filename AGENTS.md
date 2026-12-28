@@ -55,6 +55,9 @@ nvim --headless -u NONE -l tests/run.lua
 
 ## Things that have gone wrong before
 
+- **Hostile projects:** `.graph.nvim.json` and file names come from whatever
+  repository was cloned. They must never decide what is executed, become a
+  command-line option, or reach `vim.fn.expand` or a shell.
 - **Symlinked paths:** on macOS `/var` is `/private/var`, so compare real
   paths (`fs_realpath`) when matching buffers, roots, or git output.
 - **Neovim 0.10:** use the wrappers in `window.start_terminal` and `lsp.lua`

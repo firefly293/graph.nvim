@@ -153,6 +153,23 @@ function M.normalize(raw)
     return out
 end
 
+--- Like `normalize`, for the project's own file. It comes with whatever
+--- repository was cloned, so it must not choose what gets executed.
+---@param raw table|nil
+---@return table
+local function normalize_untrusted(raw)
+    local out = M.normalize(raw)
+    if out.binary_path ~= nil then
+        out.binary_path = nil
+        vim.notify(
+            "graph.nvim: ignoring binary_path in .graph.nvim.json; "
+                .. "set it in setup() or the global config",
+            vim.log.levels.WARN
+        )
+    end
+    return out
+end
+
 --- Loads layered external JSON overrides (`global < project < preset`).
 ---@param root string|nil
 ---@param preset_name? string
@@ -162,10 +179,13 @@ function M.load(root, preset_name)
     local proj_raw = root and M.read_json(M.path(root)) or {}
 
     local overlay = M.normalize(global_raw)
-    overlay = vim.tbl_deep_extend("force", overlay, M.normalize(proj_raw))
+    overlay =
+        vim.tbl_deep_extend("force", overlay, normalize_untrusted(proj_raw))
 
     if preset_name and preset_name ~= "" then
         local presets = proj_raw.presets or global_raw.presets
+        local from_project = presets == proj_raw.presets
+        local normalize = from_project and normalize_untrusted or M.normalize
         if
             type(presets) == "table"
             and type(presets[preset_name]) == "table"
@@ -173,7 +193,7 @@ function M.load(root, preset_name)
             overlay = vim.tbl_deep_extend(
                 "force",
                 overlay,
-                M.normalize(presets[preset_name])
+                normalize(presets[preset_name])
             )
         end
     end

@@ -214,6 +214,9 @@ function M.diff_files(root, base)
         or root == ""
         or type(base) ~= "string"
         or base == ""
+        -- May come from a project's config: never let it become an option,
+        -- such as `--output=<file>`.
+        or base:sub(1, 1) == "-"
     then
         return out
     end
@@ -223,6 +226,7 @@ function M.diff_files(root, base)
         "--relative",
         "-z",
         base,
+        "--",
     })
     if not stdout or stdout == "" then
         return out
