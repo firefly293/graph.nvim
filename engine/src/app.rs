@@ -1,6 +1,6 @@
 //! Application state, input handling, and simulation/camera orchestration.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -17,7 +17,7 @@ use crate::data::{
     merge_json,
 };
 use crate::drawer::{self, DrawerState};
-use crate::path::{Path, shortest_path};
+use crate::path::{Path, impact_path, shortest_path};
 use crate::physics::Simulation;
 use crate::query::compute_visibility;
 use crate::rng::Rng;
@@ -48,24 +48,50 @@ const LOD_MIN_NODE_SCALE: f32 = 0.3;
 /// Fraction of [`App::node_radius`] used when drawing [`NodeStyle::Disc`].
 pub(crate) const DISC_RADIUS_SCALE: f32 = 0.75;
 
+/// Start of a [`PathView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathAnchor {
+    /// A node by ID (stable across graph rebuilds).
+    Node(String),
+    /// Whichever git-changed node is nearest to the target.
+    Changes,
+}
+
+impl Default for PathAnchor {
+    fn default() -> Self {
+        Self::Node(String::new())
+    }
+}
+
+impl PathView {
+    /// Whether this shows how changes reach the target.
+    pub fn is_impact(&self) -> bool {
+        self.anchor == PathAnchor::Changes
+    }
+}
+
 /// Active `P` path view: a shortest path from an anchor node to the last
 /// hovered or selected node.
 #[derive(Debug, Clone, Default)]
 pub struct PathView {
-    /// Anchor node ID (stable across graph rebuilds).
-    from_id: String,
+    /// Where the path starts.
+    anchor: PathAnchor,
     /// Target node ID, once one has been hovered or selected.
     to_id: Option<String>,
-    /// Resolved anchor index.
-    pub from: usize,
+    /// First node of the path: the anchor, or the nearest changed node.
+    pub from: Option<usize>,
+    /// Visible changed nodes, for [`PathAnchor::Changes`].
+    pub changed: Vec<usize>,
     /// Resolved, visible target index.
     pub to: Option<usize>,
     /// Shortest path from `from` to `to`, `None` when unreachable.
     pub path: Option<Path>,
     /// Selection seen at the last refresh, so a new selection retargets.
     last_selected: Option<usize>,
-    /// Inputs of the cached `path`.
-    key: Option<(usize, usize, PathDirection)>,
+    /// Whether to fit the camera once a path is first found.
+    fit: bool,
+    /// Target and direction of the cached `path`.
+    key: Option<(usize, PathDirection)>,
     /// Whether the graph or visibility changed since `path` was computed.
     dirty: bool,
 }
@@ -162,6 +188,8 @@ pub struct App {
     last_tick: Instant,
     /// Whether anything on screen may have changed since the last frame.
     redraw: bool,
+    /// Whether nodes moved or were pinned since the last reported layout.
+    layout_changed: bool,
     /// Mean world length of visible edges, refreshed after physics steps and
     /// graph changes; drives [`Self::zoom_detail`].
     pub(crate) edge_len: f32,
@@ -182,6 +210,7 @@ impl App {
     /// Initializes application state from `input`, running initial physics
     /// pre-settling and configuring camera, theme, and selection.
     pub fn new(input: GraphInput, keep_open: bool) -> Self {
+        let input_temperature = input.temperature;
         let (graph, config) = Graph::from_input(input);
         let mut rng = config
             .physics
@@ -189,6 +218,9 @@ impl App {
             .map(Rng::seeded)
             .unwrap_or_else(Rng::from_clock);
         let mut sim = Simulation::new(&graph, config.physics, &mut rng);
+        if let Some(temperature) = input_temperature {
+            sim.set_temperature(temperature);
+        }
         let budget_ms = sim.config().pre_settle_budget_ms;
         let started = Instant::now();
         for _ in 0..sim.config().pre_settle_steps {
@@ -247,9 +279,12 @@ impl App {
             pan_target: None,
             last_tick: Instant::now(),
             redraw: true,
+            // A restored layout is already known to the host.
+            layout_changed: input_temperature.is_none(),
             edge_len: 0.0,
             path: None,
         };
+        app.clear_start_positions();
         app.refresh_edge_len();
         app
     }
@@ -478,6 +513,10 @@ impl App {
         }
         if stepped {
             self.refresh_edge_len();
+            self.layout_changed = true;
+        }
+        if self.layout_changed && !self.physics_active() {
+            self.report_layout();
         }
     }
 
@@ -652,15 +691,14 @@ impl App {
     /// Starts a path view anchored at the focused node, or clears the
     /// active one.
     pub fn toggle_path(&mut self) {
-        if self.path.take().is_some() {
+        if self.path.take().is_some_and(|view| !view.is_impact()) {
             return;
         }
         let Some(from) = self.focus_node() else {
             return;
         };
         self.path = Some(PathView {
-            from_id: self.graph.nodes[from].id.clone(),
-            from,
+            anchor: PathAnchor::Node(self.graph.nodes[from].id.clone()),
             last_selected: self.selected,
             dirty: true,
             ..PathView::default()
@@ -668,17 +706,35 @@ impl App {
         self.refresh_path();
     }
 
-    /// Shows the path view from node `from` to node `to` (IDs), fitting the
-    /// camera to the path when `fit`. An unknown or missing `from` clears
-    /// the view.
+    /// Starts an impact view showing how the nearest git-changed node
+    /// reaches the focused node (then whatever is hovered or selected), or
+    /// clears the active one.
+    pub fn toggle_impact(&mut self) {
+        if self.path.take().is_some_and(|view| view.is_impact()) {
+            return;
+        }
+        self.path = Some(PathView {
+            anchor: PathAnchor::Changes,
+            to_id: self.focus_node().map(|i| self.graph.nodes[i].id.clone()),
+            last_selected: self.selected,
+            dirty: true,
+            ..PathView::default()
+        });
+        self.refresh_path();
+    }
+
+    /// Shows the path view from `anchor` to node `to` (ID), fitting the
+    /// camera to the path when `fit`. A missing or unknown anchor node
+    /// clears the view.
     pub fn show_path(
         &mut self,
-        from: Option<&str>,
+        anchor: Option<PathAnchor>,
         to: Option<&str>,
         fit: bool,
     ) {
-        let Some((from_id, from)) = from.and_then(|id| {
-            self.graph.id_to_index.get(id).map(|&i| (id.to_string(), i))
+        let Some(anchor) = anchor.filter(|anchor| match anchor {
+            PathAnchor::Node(id) => self.graph.id_to_index.contains_key(id),
+            PathAnchor::Changes => true,
         }) else {
             self.path = None;
             return;
@@ -687,22 +743,14 @@ impl App {
         self.hovered = None;
         self.hovered_edge = None;
         self.path = Some(PathView {
-            from_id,
+            anchor,
             to_id: to.map(str::to_string),
-            from,
             last_selected: self.selected,
+            fit,
             dirty: true,
             ..PathView::default()
         });
         self.refresh_path();
-        let nodes = self
-            .path
-            .as_ref()
-            .and_then(|v| v.path.as_ref())
-            .map(|p| p.nodes.clone());
-        if fit && let Some(nodes) = nodes {
-            self.fit_nodes(&nodes);
-        }
     }
 
     /// Sends the shown path to the host as [`EngineEvent::PathAction`]
@@ -739,10 +787,54 @@ impl App {
                 PathActionHop { kind, direction }
             })
             .collect();
-        self.pending_events
-            .push(EngineEvent::PathAction { nodes, hops });
+        self.push_action(EngineEvent::PathAction { nodes, hops });
+    }
+
+    /// Queues an event handing over to the host, which ends the viewer
+    /// unless [`Self::keep_open`] is set.
+    fn push_action(&mut self, event: EngineEvent) {
         if !self.keep_open {
+            // First, since hosts stop listening once they act.
+            self.report_layout();
             self.should_quit = true;
+        }
+        self.pending_events.push(event);
+    }
+
+    /// Queues the current layout for the host if it changed since the last
+    /// report.
+    fn report_layout(&mut self) {
+        if !std::mem::take(&mut self.layout_changed)
+            || !self.ui.remember_layout
+            || self.graph.nodes.is_empty()
+        {
+            return;
+        }
+        // Tenths of a dot at any useful zoom; keeps saved files small.
+        let round = |v: f32| (v * 100.0).round() / 100.0;
+        let mut positions = BTreeMap::new();
+        let mut pinned = Vec::new();
+        for (i, node) in self.graph.nodes.iter().enumerate() {
+            let (x, y) = self.sim.pos(i);
+            if x.is_finite() && y.is_finite() {
+                positions.insert(node.id.clone(), (round(x), round(y)));
+            }
+            if self.sim.is_pinned(i) {
+                pinned.push(node.id.clone());
+            }
+        }
+        self.pending_events.push(EngineEvent::Layout {
+            positions,
+            pinned,
+            temperature: self.sim.temperature(),
+        });
+    }
+
+    /// Forgets explicit start positions once the simulation has used them,
+    /// so later graph updates don't move nodes back.
+    fn clear_start_positions(&mut self) {
+        for node in &mut self.graph.nodes {
+            node.initial_pos = None;
         }
     }
 
@@ -755,21 +847,30 @@ impl App {
         let visible = &self.visible;
         let shown = |i: usize| visible.get(i).copied().unwrap_or(true);
         let index = &self.graph.id_to_index;
-        let Some(from) =
-            index.get(&view.from_id).copied().filter(|&i| shown(i))
-        else {
-            self.path = None;
-            return;
+        let from = match &view.anchor {
+            PathAnchor::Changes => None,
+            PathAnchor::Node(id) => {
+                let from = index.get(id).copied().filter(|&i| shown(i));
+                if from.is_none() {
+                    self.path = None;
+                    return;
+                }
+                from
+            }
         };
-        view.from = from;
+        // While a requested target is still loading, selections come from
+        // the graph appearing, not from someone picking another target.
+        let waiting = view.to_id.is_some() && view.to.is_none();
         let picked = if self.selected != view.last_selected {
             view.last_selected = self.selected;
-            self.selected
+            self.selected.filter(|_| !waiting)
         } else {
             None
         };
-        if let Some(target) =
-            self.hovered.or(picked).filter(|&i| i != from && shown(i))
+        if let Some(target) = self
+            .hovered
+            .or(picked)
+            .filter(|&i| Some(i) != from && shown(i))
         {
             view.to_id = Some(self.graph.nodes[target].id.clone());
         }
@@ -777,22 +878,38 @@ impl App {
             .to_id
             .as_deref()
             .and_then(|id| index.get(id).copied())
-            .filter(|&i| i != from && shown(i));
-        let key = view.to.map(|to| (from, to, self.ui.path_direction));
+            .filter(|&i| Some(i) != from && shown(i));
+        let direction = self.ui.path_direction;
+        let key = view.to.map(|to| (to, direction));
         if key == view.key && !view.dirty {
             return;
         }
         view.key = key;
         view.dirty = false;
-        view.path = view.to.and_then(|to| {
-            shortest_path(
-                &self.graph,
-                &self.visible,
-                from,
-                to,
-                self.ui.path_direction,
-            )
-        });
+        let (graph, visible) = (&self.graph, &self.visible);
+        if let Some(from) = from {
+            view.path = view.to.and_then(|to| {
+                shortest_path(graph, visible, from, to, direction)
+            });
+            view.from = Some(from);
+        } else {
+            view.changed = (0..graph.nodes.len())
+                .filter(|&i| shown(i) && graph.nodes[i].is_changed())
+                .collect();
+            view.path = view.to.and_then(|to| {
+                impact_path(graph, visible, &view.changed, to, direction)
+            });
+            view.from = view.path.as_ref().map(|p| p.nodes[0]);
+        }
+        // The graph or its git status may still be loading, so an outside
+        // request can take a while to find its path.
+        if view.fit
+            && let Some(path) = &view.path
+        {
+            view.fit = false;
+            let nodes = path.nodes.clone();
+            self.fit_nodes(&nodes);
+        }
     }
 
     /// Processes a terminal key event according to the active [`InputMode`].
@@ -943,6 +1060,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some(idx) = self.node_at(event.column, event.row) {
                     self.sim.toggle_pin(idx);
+                    self.layout_changed = true;
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -1013,6 +1131,7 @@ impl App {
                 }
             }
             KeyCode::Char('P') => self.toggle_path(),
+            KeyCode::Char('I') => self.toggle_impact(),
             KeyCode::Char('Q') => self.emit_path_action(),
             KeyCode::Char('/') => {
                 self.mode = InputMode::Search;
@@ -1051,6 +1170,7 @@ impl App {
             KeyCode::Char('p') => {
                 if let Some(idx) = self.focus_node() {
                     self.sim.toggle_pin(idx);
+                    self.layout_changed = true;
                     self.sim.reheat(self.sim.config().reheat_on_pin);
                 }
             }
@@ -1109,6 +1229,7 @@ impl App {
     /// positions, velocities, and pin states for surviving nodes.
     pub fn apply_command(&mut self, cmd: EngineCommand) {
         self.apply_command_inner(cmd);
+        self.clear_start_positions();
         self.redraw = true;
         self.refresh_edge_len();
         if let Some(view) = &mut self.path {
@@ -1137,8 +1258,18 @@ impl App {
                 }
                 self.recompute_visibility();
             }
-            EngineCommand::ShowPath { from, to, fit } => {
-                self.show_path(from.as_deref(), to.as_deref(), fit);
+            EngineCommand::ShowPath {
+                from,
+                changes,
+                to,
+                fit,
+            } => {
+                let anchor = if changes {
+                    Some(PathAnchor::Changes)
+                } else {
+                    from.map(PathAnchor::Node)
+                };
+                self.show_path(anchor, to.as_deref(), fit);
             }
             EngineCommand::FocusNode { id, center } => {
                 if let Some(&idx) = self.graph.id_to_index.get(&id) {
@@ -1324,6 +1455,7 @@ impl App {
                 initial_focus,
                 reheat,
                 fit,
+                temperature,
             } => {
                 let focus_ids = self.snapshot_focus_ids();
                 let mut config = self.current_graph_config();
@@ -1333,6 +1465,7 @@ impl App {
                     edges,
                     config,
                     initial_focus,
+                    temperature,
                 });
                 self.sim.reconcile(
                     &self.graph,
@@ -1340,6 +1473,10 @@ impl App {
                     &mut self.rng,
                     reheat.unwrap_or(default_reheat),
                 );
+                if let Some(temperature) = temperature {
+                    self.sim.set_temperature(temperature);
+                    self.layout_changed = false;
+                }
                 self.graph = new_graph;
                 self.restore_focus_ids(focus_ids);
                 if fit {
@@ -1456,6 +1593,7 @@ impl App {
 
     /// Emits [`EngineEvent::Quit`] and marks the application for exit.
     fn quit(&mut self) {
+        self.report_layout();
         self.pending_events.push(EngineEvent::Quit);
         self.should_quit = true;
     }
@@ -1467,15 +1605,12 @@ impl App {
             return;
         };
         self.selected = Some(idx);
-        self.pending_events.push(EngineEvent::NodeAction {
+        self.push_action(EngineEvent::NodeAction {
             action,
             id: node.id.clone(),
             label: node.label.clone(),
             metadata: node.metadata.clone(),
         });
-        if !self.keep_open {
-            self.should_quit = true;
-        }
     }
 
     /// Activates the hovered edge when no node is hovered, otherwise the
@@ -1513,7 +1648,7 @@ impl App {
         else {
             return;
         };
-        self.pending_events.push(EngineEvent::EdgeAction {
+        self.push_action(EngineEvent::EdgeAction {
             action,
             source: s.id.clone(),
             target: t.id.clone(),
@@ -1522,9 +1657,6 @@ impl App {
             source_metadata: s.metadata.clone(),
             target_metadata: t.metadata.clone(),
         });
-        if !self.keep_open {
-            self.should_quit = true;
-        }
     }
 
     /// Clears active search query, match list, and cursor.
@@ -1872,6 +2004,229 @@ mod tests {
         assert!(app.take_redraw(), "command");
         app.tick();
         assert!(!app.take_redraw(), "idle again");
+    }
+
+    /// Runs the simulation to rest and returns the layout reported.
+    fn settle(app: &mut App) -> Vec<EngineEvent> {
+        for _ in 0..5_000 {
+            app.tick();
+            if !app.is_animating() {
+                return app.take_events();
+            }
+        }
+        panic!("never settled");
+    }
+
+    /// Verifies layouts are reported once when they settle, after pins and
+    /// on early exits, but not when unchanged, restored, or turned off.
+    #[test]
+    fn layout_is_reported_when_it_settles() {
+        let graph = json!({
+            "nodes": [{ "id": "a" }, { "id": "b" }, { "id": "c" }],
+            "edges": [{ "source": "a", "target": "b" }],
+        });
+        let mut app = app_from_json(graph.clone(), true);
+        let events = settle(&mut app);
+        let [
+            EngineEvent::Layout {
+                positions,
+                pinned,
+                temperature,
+            },
+        ] = events.as_slice()
+        else {
+            panic!("one layout expected: {events:?}");
+        };
+        assert_eq!(positions.len(), 3);
+        let (x, y) = positions["b"];
+        let (bx, by) = app.sim.pos(app.graph.id_to_index["b"]);
+        assert!((x - bx).abs() < 0.01 && (y - by).abs() < 0.01);
+        assert!(pinned.is_empty());
+        assert!(*temperature < app.sim.config().settled_threshold);
+
+        app.tick();
+        assert!(app.take_events().is_empty(), "nothing moved since");
+        app.hovered = Some(0);
+        app.handle_key(key_press(KeyCode::Char('p')));
+        let events = settle(&mut app);
+        assert!(matches!(
+            events.as_slice(),
+            [EngineEvent::Layout { pinned, .. }] if pinned == &["a"]
+        ));
+
+        // Leaving mid-way reports first, with the heat left to continue.
+        app.handle_key(key_press(KeyCode::Char('R')));
+        app.sim.reheat(1.0);
+        app.tick();
+        app.handle_key(key_press(KeyCode::Char('q')));
+        let events = app.take_events();
+        assert!(matches!(
+            events.as_slice(),
+            [EngineEvent::Layout { temperature, .. }, EngineEvent::Quit]
+                if *temperature > app.sim.config().settled_threshold
+        ));
+
+        let mut off = graph.clone();
+        off["config"] = json!({ "ui": { "remember_layout": false } });
+        assert!(settle(&mut app_from_json(off, true)).is_empty());
+    }
+
+    /// Verifies a restored layout opens exactly as saved and at rest, with
+    /// pins, puts unknown nodes near their neighbors, and does not pull
+    /// nodes back on later updates.
+    #[test]
+    fn restored_layouts_open_as_saved() {
+        let nodes = json!([
+            { "id": "a", "x": 10.0, "y": -4.0, "pinned": true },
+            { "id": "b", "x": 30.5, "y": 8.0 },
+            { "id": "c", "x": -20.0, "y": 6.0 },
+        ]);
+        let edges = json!([{ "source": "a", "target": "b" }]);
+        let saved = [(10.0, -4.0), (30.5, 8.0), (-20.0, 6.0)];
+        let mut opened = app_from_json(
+            json!({ "nodes": nodes, "edges": edges, "temperature": 0.0 }),
+            true,
+        );
+        // The same through an empty viewer filled in later, as with
+        // asynchronous scans; it is still hot from starting up.
+        let mut filled = app_from_json(json!({ "nodes": [] }), true);
+        filled.sim.reheat(1.0);
+        filled.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "replace_graph", "nodes": nodes, "edges": edges,
+                "temperature": 0.0, "fit": true
+            }))
+            .expect("command"),
+        );
+        for app in [&mut opened, &mut filled] {
+            for _ in 0..5 {
+                app.tick();
+            }
+            assert_eq!(app.sim.positions(), saved);
+            assert!(app.sim.is_pinned(0) && !app.sim.is_pinned(1));
+            assert!(app.take_events().is_empty(), "nothing new to save");
+        }
+
+        // Moved by hand, then the host sends an unrelated update.
+        let app = &mut opened;
+        app.sim.set_pos(1, (50.0, 50.0));
+        app.apply_command(
+            serde_json::from_value(json!({
+                "cmd": "upsert_nodes", "nodes": [{ "id": "d" }], "reheat": 0.0
+            }))
+            .expect("command"),
+        );
+        assert_eq!(app.sim.pos(1), (50.0, 50.0));
+
+        let app = app_from_json(
+            json!({
+                "nodes": [
+                    { "id": "new" }, { "id": "far" },
+                    { "id": "a", "x": 500.0, "y": 500.0 },
+                    { "id": "b", "x": 520.0, "y": 500.0 }
+                ],
+                "edges": [
+                    { "source": "new", "target": "a" },
+                    { "source": "new", "target": "b" }
+                ],
+                "temperature": 0.0
+            }),
+            true,
+        );
+        let (x, y) = app.sim.pos(0);
+        assert!((x - 510.0).abs() < 10.0 && (y - 500.0).abs() < 10.0);
+        let (x, y) = app.sim.pos(1);
+        assert!((x - 510.0).hypot(y - 500.0) < 60.0, "beside the rest");
+    }
+
+    /// Verifies the impact view follows git status and hover, starts from
+    /// the nearest change, swaps with the path view, and fits once its path
+    /// appears even when the graph loads after the request.
+    #[test]
+    fn impact_view_starts_at_the_nearest_change() {
+        // app -> lib -> util, and other -> util.
+        let nodes = json!([
+            { "id": "app", "x": 20.0, "y": 0.0 },
+            { "id": "lib", "x": 10.0, "y": 0.0 },
+            { "id": "util", "x": 0.0, "y": 0.0 },
+            { "id": "other", "x": 0.0, "y": 30.0 },
+            { "id": "alone", "x": 400.0, "y": 0.0, "active": true }
+        ]);
+        let edges = json!([
+            { "source": "app", "target": "lib", "directed": true },
+            { "source": "lib", "target": "util", "directed": true },
+            { "source": "other", "target": "util", "directed": true }
+        ]);
+        let cmd = |raw: serde_json::Value| -> EngineCommand {
+            serde_json::from_value(raw).expect("valid command")
+        };
+        let ids = |app: &App| -> Vec<String> {
+            let path = app.path.as_ref().and_then(|v| v.path.as_ref());
+            path.map_or_else(Vec::new, |p| {
+                p.nodes
+                    .iter()
+                    .map(|&i| app.graph.nodes[i].id.clone())
+                    .collect()
+            })
+        };
+        let changed = |ids: &[&str]| {
+            let statuses: serde_json::Map<_, _> = ids
+                .iter()
+                .map(|id| (id.to_string(), json!({ "modified": true })))
+                .collect();
+            cmd(json!({ "cmd": "set_git_status", "statuses": statuses }))
+        };
+
+        let mut app = app_from_json(json!({ "nodes": [] }), true);
+        app.apply_command(cmd(
+            json!({ "cmd": "show_path", "changes": true, "to": "app" }),
+        ));
+        app.apply_command(cmd(
+            json!({ "cmd": "replace_graph", "nodes": nodes, "edges": edges,
+                    "fit": true, "temperature": 0.0 }),
+        ));
+        let view = app.path.as_ref().expect("waits for the graph");
+        assert!(view.changed.is_empty() && view.path.is_none());
+        let wide = app.camera.scale;
+        app.apply_command(changed(&["util"]));
+        assert_eq!(ids(&app), ["util", "lib", "app"]);
+        let hops = &app.path.as_ref().unwrap().path.as_ref().unwrap().hops;
+        assert_eq!(hops, &[crate::path::Hop::Backward; 2]);
+        assert!(app.camera.scale < wide, "fits once found");
+
+        app.apply_command(changed(&["util", "lib"]));
+        assert_eq!(ids(&app), ["lib", "app"], "nearest change");
+        app.hovered = Some(3);
+        app.refresh_path();
+        assert_eq!(ids(&app), ["util", "other"]);
+        app.hovered = Some(1);
+        app.refresh_path();
+        assert_eq!(ids(&app), ["lib"], "changed itself");
+        app.apply_command(changed(&["app"]));
+        assert!(ids(&app).is_empty(), "what a change uses is not affected");
+        app.apply_command(changed(&["util", "lib"]));
+        app.hovered = Some(4);
+        app.refresh_path();
+        assert!(ids(&app).is_empty(), "unaffected");
+
+        app.handle_key(key_press(KeyCode::Char('P')));
+        let view = app.path.as_ref().expect("swapped to a path from `alone`");
+        assert!(!view.is_impact() && view.from == Some(4));
+        app.hovered = Some(0);
+        app.handle_key(key_press(KeyCode::Char('I')));
+        assert_eq!(ids(&app), ["lib", "app"], "swapped back, to the hovered");
+        app.handle_key(key_press(KeyCode::Char('I')));
+        assert!(app.path.is_none());
+
+        // Files changed against a base branch are tagged, not modified.
+        app.apply_command(changed(&[]));
+        app.apply_command(cmd(json!({
+            "cmd": "upsert_nodes",
+            "nodes": [{ "id": "other", "tags": ["git:changed"] }]
+        })));
+        app.hovered = Some(3);
+        app.handle_key(key_press(KeyCode::Char('I')));
+        assert_eq!(ids(&app), ["other"]);
     }
 
     /// Constructs a [`MouseEvent`] with empty modifiers.
@@ -2458,6 +2813,7 @@ mod tests {
             }),
             false,
         );
+        app.ui.remember_layout = false;
         let (col, row) = world_to_cell(&app, 0.0, 0.0);
 
         // Plain click: Down + Up on same node activates Open.
@@ -2607,6 +2963,7 @@ mod tests {
             }),
             false,
         );
+        app.ui.remember_layout = false;
 
         app.handle_key(key_press(KeyCode::Char('/')));
         assert_eq!(app.mode, InputMode::Search);
@@ -2663,6 +3020,7 @@ mod tests {
             }),
             false,
         );
+        app.ui.remember_layout = false;
 
         // Release events must be ignored.
         let mut release_q = key_press(KeyCode::Char('q'));

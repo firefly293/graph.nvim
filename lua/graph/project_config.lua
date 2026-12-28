@@ -21,6 +21,7 @@ local PLUGIN_SECTIONS = {
     "live",
     "git",
     "edge_action",
+    "path_quickfix",
     "lsp",
     "project",
     "obsidian",

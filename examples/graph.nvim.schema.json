@@ -226,6 +226,7 @@
                 "lod": { "type": "boolean" },
                 "show_diagnostics": { "type": "boolean" },
                 "show_git_status": { "type": "boolean" },
+                "remember_layout": { "type": "boolean" },
                 "query_hints": { "type": "boolean" },
                 "render_threads": { "type": "integer", "minimum": 0 },
                 "path_direction": { "type": "string", "enum": ["auto", "directed", "any"] },

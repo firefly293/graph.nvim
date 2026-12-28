@@ -8,6 +8,7 @@ local providers = require("graph.providers")
 local refs_mod = require("graph.refs")
 local diagnostics = require("graph.diagnostics")
 local git_mod = require("graph.git")
+local layout_mod = require("graph.layout")
 local scanner = require("graph.scanner")
 local theme_mod = require("graph.theme")
 local window_mod = require("graph.window")
@@ -49,6 +50,7 @@ local GIT_DEBOUNCE_MS = 250
 ---@field scan_gen integer Generation token cancelling stale async scans.
 ---@field last_graph table|nil Last sent GraphInput snapshot for diffing.
 ---@field dirty_paths table<string, boolean> Queued relative paths from save.
+---@field restore_layout boolean Place the next full graph as last saved.
 ---@field stopped boolean Guard preventing double cleanup.
 
 ---@type GraphSession|nil
@@ -273,6 +275,16 @@ local function handle_engine_event(session, ev)
         vim.schedule(function()
             refs_mod.present_path(items, opts)
         end)
+    elseif ev.event == "layout" then
+        if not session.demo then
+            layout_mod.save(
+                session.root,
+                session.provider,
+                session.cfg,
+                session.last_graph,
+                ev
+            )
+        end
     elseif ev.event == "save_config" then
         local scope = ev.scope == "global" and "global" or "project"
         local extra = nil
@@ -309,6 +321,7 @@ local function handle_engine_event(session, ev)
         end
         session.provider = next_prov
         session.demo = false
+        session.restore_layout = true
         session.last_graph = nil
         session.scan_cache = scanner.new_cache()
         session.dirty_paths = {}
@@ -470,6 +483,25 @@ local function resolve_node(session, value)
     return rel or value
 end
 
+--- Returns the file being edited: the current buffer, or the graph's origin
+--- window when a special buffer (such as the graph itself) is focused.
+---@param session GraphSession|nil
+---@return string
+local function current_file(session)
+    local buf = vim.api.nvim_get_current_buf()
+    local origin = session
+        and session.win_handle
+        and session.win_handle.origin_win
+    if
+        vim.bo[buf].buftype ~= ""
+        and origin
+        and vim.api.nvim_win_is_valid(origin)
+    then
+        buf = vim.api.nvim_win_get_buf(origin)
+    end
+    return vim.api.nvim_buf_get_name(buf)
+end
+
 ---@class GraphShowPathOpts
 ---@field from? string Anchor file path or node ID (default: the current
 ---buffer, or the sidebar's origin window when the graph is focused).
@@ -490,20 +522,7 @@ function M.show_path(to, opts)
     if to == nil or to == "" then
         return M.send({ cmd = "show_path" })
     end
-    local from = opts.from
-    if from == nil then
-        local buf = vim.api.nvim_get_current_buf()
-        local origin = session.win_handle and session.win_handle.origin_win
-        if
-            vim.bo[buf].buftype ~= ""
-            and origin
-            and vim.api.nvim_win_is_valid(origin)
-        then
-            buf = vim.api.nvim_win_get_buf(origin)
-        end
-        from = vim.api.nvim_buf_get_name(buf)
-    end
-    local from_id = resolve_node(session, from)
+    local from_id = resolve_node(session, opts.from or current_file(session))
     if not from_id then
         vim.notify(
             "graph.nvim: no path start (open a file or pass `from`)",
@@ -515,6 +534,33 @@ function M.show_path(to, opts)
         cmd = "show_path",
         from = from_id,
         to = resolve_node(session, to),
+        fit = opts.fit ~= false,
+    })
+end
+
+--- Shows how the nearest git-changed file reaches `to` (a file path or node
+--- ID, default the current file), opening a graph sidebar if none is open.
+---@param to string|nil
+---@param opts? { fit?: boolean } `fit` the view to the path (default `true`).
+---@return boolean sent
+function M.show_impact(to, opts)
+    opts = opts or {}
+    if to == nil or to == "" then
+        to = current_file(active_session)
+    end
+    if to ~= "" and uv.fs_stat(vim.fn.fnamemodify(to, ":p")) then
+        -- Opening the graph can change the current directory's meaning.
+        to = vim.fn.fnamemodify(to, ":p")
+    end
+    if
+        not M.is_open() and not M.start({ mode = "vsplit", keep_open = true })
+    then
+        return false
+    end
+    return M.send({
+        cmd = "show_path",
+        changes = true,
+        to = resolve_node(active_session, to),
         fit = opts.fit ~= false,
     })
 end
@@ -619,11 +665,20 @@ function M.refresh(opts)
                 M.send(cmd_tbl)
             end
         else
+            local nodes, temperature = next_graph.nodes, nil
+            if session.restore_layout then
+                session.restore_layout = false
+                nodes, temperature = layout_mod.apply(
+                    nodes,
+                    layout_mod.load(session.root, session.provider, session.cfg)
+                )
+            end
             M.send({
                 cmd = "replace_graph",
-                nodes = next_graph.nodes,
+                nodes = nodes,
                 edges = next_graph.edges,
                 initial_focus = next_graph.initial_focus,
+                temperature = temperature,
                 fit = fit,
             })
         end
@@ -980,7 +1035,19 @@ function M.start(opts)
         table.insert(cmd, "--demo")
     else
         paths.input = base_tmp .. ".input.json"
-        write_text(paths.input, vim.json.encode(graph_input))
+        local nodes, temperature = layout_mod.apply(
+            graph_input.nodes or {},
+            layout_mod.load(root, provider, cfg)
+        )
+        write_text(
+            paths.input,
+            vim.json.encode({
+                nodes = nodes,
+                edges = graph_input.edges or {},
+                initial_focus = graph_input.initial_focus,
+                temperature = temperature,
+            })
+        )
         table.insert(cmd, "--input")
         table.insert(cmd, paths.input)
     end
@@ -1020,6 +1087,7 @@ function M.start(opts)
         scan_gen = 0,
         last_graph = (not async_boot and graph_input) or nil,
         dirty_paths = {},
+        restore_layout = async_boot,
         stopped = false,
     }
     active_session = session

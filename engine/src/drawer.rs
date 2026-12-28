@@ -190,7 +190,7 @@ pub fn row_count(app: &App) -> usize {
     match app.drawer.tab {
         DrawerTab::Filters => 4 + app.graph.kinds.len(),
         DrawerTab::Groups => 1 + app.groups.len(),
-        DrawerTab::Display => 23,
+        DrawerTab::Display => 24,
         DrawerTab::Forces => 5,
         DrawerTab::Provider => {
             app.provider_meta.available.len() + app.provider_meta.options.len()
@@ -819,6 +819,7 @@ fn adjust_display_row(app: &mut App, row: usize, dir: i32) {
             app.ui.path_direction =
                 cycle_value(&DIRS, app.ui.path_direction, dir);
         }
+        23 => app.ui.remember_layout = !app.ui.remember_layout,
         22 => app.ui.show_git_status = !app.ui.show_git_status,
         _ => {}
     }
@@ -1502,6 +1503,10 @@ fn build_tab_rows(app: &App) -> Vec<Line<'static>> {
                 check(app.ui.show_git_status),
                 Span::styled("Git status", fg),
             ]));
+            out.push(Line::from(vec![
+                check(app.ui.remember_layout),
+                Span::styled("Remember layout", fg),
+            ]));
         }
         DrawerTab::Forces => {
             let p = app.sim.config();
@@ -1785,6 +1790,33 @@ mod tests {
         edit.cursor = edit.buffer.len();
         click_prompt(&mut edit, 1, 10);
         assert_eq!(edit.cursor, 18);
+    }
+
+    /// Verifies every on/off row of the Display tab toggles the setting it
+    /// is labeled with.
+    #[test]
+    fn display_toggles_match_their_labels() {
+        let mut app = test_app();
+        app.drawer.open = true;
+        app.drawer.tab = DrawerTab::Display;
+        let rows = |app: &App| -> Vec<String> {
+            build_tab_rows(app)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let before = rows(&app);
+        assert_eq!(before.len(), row_count(&app));
+        for (row, text) in before.iter().enumerate() {
+            app.drawer.selected = row;
+            press(&mut app, KeyCode::Right);
+            let after = rows(&app);
+            for (i, (old, new)) in before.iter().zip(&after).enumerate() {
+                assert_eq!(old != new, i == row, "row {row} ({text}): {i}");
+            }
+            press(&mut app, KeyCode::Left);
+            assert_eq!(rows(&app), before, "row {row} ({text}) toggles back");
+        }
     }
 
     /// Verifies an invalid regex in the filter query is flagged in the

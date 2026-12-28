@@ -58,6 +58,16 @@ fn spread_for(count: usize, config: PhysicsConfig) -> f32 {
         + 1.0
 }
 
+/// Bounding box `(min_x, min_y, max_x, max_y)` of `points`.
+fn bounds_of(
+    mut points: impl Iterator<Item = (f32, f32)>,
+) -> Option<(f32, f32, f32, f32)> {
+    let (x, y) = points.next()?;
+    Some(points.fold((x, y, x, y), |b, (x, y)| {
+        (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y))
+    }))
+}
+
 /// Stateful velocity-Verlet-style force-directed layout simulation.
 #[derive(Debug, Clone)]
 pub struct Simulation {
@@ -75,28 +85,17 @@ pub struct Simulation {
 
 impl Simulation {
     /// Initializes a simulation for `graph` using `config` and `rng` for any
-    /// node lacking an explicit `initial_pos`.
+    /// node lacking an explicit `initial_pos` and positioned neighbors.
     pub fn new(graph: &Graph, config: PhysicsConfig, rng: &mut Rng) -> Self {
-        let count = graph.nodes.len();
-        let spread = spread_for(count, config);
-        let pos = graph
-            .nodes
-            .iter()
-            .map(|node| {
-                node.initial_pos.unwrap_or_else(|| {
-                    (rng.range(-spread, spread), rng.range(-spread, spread))
-                })
-            })
-            .collect();
-        let vel = vec![(0.0, 0.0); count];
-        let pinned = graph.nodes.iter().map(|n| n.initial_pinned).collect();
-        Self {
-            pos,
-            vel,
-            pinned,
+        let mut sim = Self {
+            pos: Vec::new(),
+            vel: Vec::new(),
+            pinned: Vec::new(),
             temperature: 1.0,
             config,
-        }
+        };
+        sim.reconcile_mapped(graph, &[], rng, 1.0);
+        sim
     }
 
     /// Returns a copy of the simulation's active [`PhysicsConfig`].
@@ -157,6 +156,11 @@ impl Simulation {
         self.temperature
     }
 
+    /// Sets the temperature exactly (clamped to `[0.0, 1.0]`).
+    pub fn set_temperature(&mut self, temperature: f32) {
+        self.temperature = temperature.clamp(0.0, 1.0);
+    }
+
     /// Raises temperature to at least `min_temp` (clamped to `[0.0, 1.0]`).
     pub fn reheat(&mut self, min_temp: f32) {
         self.temperature = self.temperature.max(min_temp.clamp(0.0, 1.0));
@@ -212,7 +216,15 @@ impl Simulation {
         let prev_of =
             |i: usize| prev.get(i).copied().flatten().filter(|&o| o < old_len);
 
-        let old_bounds = self.bounds();
+        // Nodes with a known position: survivors and explicitly placed ones.
+        let known = |i: usize| {
+            new_graph.nodes[i]
+                .initial_pos
+                .or_else(|| prev_of(i).map(|old| self.pos[old]))
+        };
+        let old_bounds = self.bounds().or_else(|| {
+            bounds_of(new_graph.nodes.iter().filter_map(|n| n.initial_pos))
+        });
         let new_len = new_graph.nodes.len();
         let spread = spread_for(new_len, self.config);
         let jitter = (self.config.link_length.max(1.0) * 0.35).max(0.5);
@@ -237,14 +249,14 @@ impl Simulation {
             let spawn = if let Some(explicit) = node.initial_pos {
                 explicit
             } else {
-                // Average the previous positions of surviving neighbors.
+                // Average the known positions of neighbors.
                 let mut sum_x = 0.0_f32;
                 let mut sum_y = 0.0_f32;
                 let mut nb_count = 0usize;
                 for &nb_idx in &new_graph.neighbors[i] {
-                    if let Some(old) = prev_of(nb_idx) {
-                        sum_x += self.pos[old].0;
-                        sum_y += self.pos[old].1;
+                    if let Some((x, y)) = known(nb_idx) {
+                        sum_x += x;
+                        sum_y += y;
                         nb_count += 1;
                     }
                 }
@@ -403,16 +415,7 @@ impl Simulation {
     /// Returns the axis-aligned bounding box `(min_x, min_y, max_x, max_y)` of
     /// all node positions, or `None` when the simulation has no nodes.
     pub fn bounds(&self) -> Option<(f32, f32, f32, f32)> {
-        let first = *self.pos.first()?;
-        let (mut min_x, mut min_y, mut max_x, mut max_y) =
-            (first.0, first.1, first.0, first.1);
-        for &(x, y) in &self.pos[1..] {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-        }
-        Some((min_x, min_y, max_x, max_y))
+        bounds_of(self.pos.iter().copied())
     }
 }
 

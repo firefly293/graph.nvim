@@ -145,6 +145,14 @@ end, {
     desc = "Show the graph path from the current file (or [from]) to {to}",
 })
 
+vim.api.nvim_create_user_command("GraphImpact", function(opts)
+    require("graph").impact(opts.fargs[1])
+end, {
+    nargs = "?",
+    complete = "file",
+    desc = "Show how changed files reach {file} (default: the current file)",
+})
+
 vim.api.nvim_create_user_command("GraphPreset", function(opts)
     require("graph").preset(opts.args)
 end, {

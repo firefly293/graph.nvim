@@ -18,6 +18,11 @@ vim.opt.rtp:prepend(ROOT)
 package.path = ROOT .. "/lua/?.lua;" .. ROOT .. "/lua/?/init.lua;"
     .. package.path
 
+-- Layouts are saved here instead of the user's real state directory.
+local STATE_DIR = vim.fn.tempname()
+vim.env.XDG_STATE_HOME = STATE_DIR
+assert(vim.startswith(vim.fn.stdpath("state"), STATE_DIR))
+
 local passed = 0
 local failed = 0
 
@@ -1366,6 +1371,219 @@ test("show_path resolves files and node IDs into engine commands", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("layouts save exact graphs and patch changed ones", function()
+    local layout = require("graph.layout")
+    local config = require("graph.config")
+    local root = vim.fn.tempname()
+    vim.fn.mkdir(root, "p")
+    local cfg = config.merge({})
+    local project = { name = "project" }
+    local function graph(...)
+        local nodes = {}
+        for _, id in ipairs({ ... }) do
+            table.insert(nodes, { id = id, label = id:upper() })
+        end
+        return { nodes = nodes, edges = {} }
+    end
+    local ev = {
+        positions = { a = { 1.5, -2 }, b = { 3, 4 }, c = { 5, 6 } },
+        pinned = { "b" },
+        temperature = 0.01,
+    }
+    assert(layout.load(root, project, cfg) == nil, "nothing saved yet")
+
+    -- Reports about any other set of nodes are from a previous graph.
+    assert(not layout.save(root, project, cfg, graph("a", "b"), ev))
+    assert(not layout.save(root, project, cfg, graph("a", "b", "c", "d"), ev))
+    assert(not layout.save(root, project, cfg, nil, ev))
+    assert(layout.load(root, project, cfg) == nil)
+    assert(layout.save(root, project, cfg, graph("a", "b", "c"), ev))
+    assert(vim.startswith(layout.path(root, project), STATE_DIR))
+
+    local saved = layout.load(root, project, cfg)
+    local input = graph("a", "b", "c")
+    local nodes, temperature = layout.apply(input.nodes, saved)
+    assert(temperature == 0.01, "at rest when nothing changed")
+    assert(nodes[1].x == 1.5 and nodes[1].y == -2 and nodes[1].label == "A")
+    assert(nodes[2].pinned and not nodes[1].pinned)
+    assert(input.nodes[1].x == nil and input.nodes[2].pinned == nil, "copies")
+
+    -- New nodes warm the graph up a little; mostly new graphs start over.
+    nodes, temperature = layout.apply(graph("a", "b", "new").nodes, saved)
+    assert(nodes[1].x and not nodes[3].x and temperature > 0.1)
+    nodes, temperature = layout.apply(graph("a", "x", "y").nodes, saved)
+    assert(not nodes[1].x and temperature == nil)
+    assert(select(2, layout.apply({}, saved)) == nil)
+
+    -- Separate per provider and project; damaged files are ignored.
+    local other = vim.fn.tempname()
+    assert(layout.load(root, { name = "obsidian" }, cfg) == nil)
+    assert(layout.load(other, project, cfg) == nil)
+    write_file(layout.path(root, project), '{"positions": {"a": [1')
+    assert(layout.load(root, project, cfg) == nil, "damaged")
+    write_file(layout.path(root, project), "[]")
+    assert(layout.load(root, project, cfg) == nil, "wrong shape")
+
+    -- Not for one-off graphs, nor when turned off.
+    local full = graph("a", "b", "c")
+    assert(not layout.save(root, { name = "lsp" }, cfg, full, ev))
+    local symbols = { name = "symbols" }
+    local file_cfg = config.merge({ symbols = { scope = "current_file" } })
+    assert(layout.save(root, symbols, cfg, full, ev))
+    assert(not layout.save(root, symbols, file_cfg, full, ev))
+    local off = config.merge({ engine = { ui = { remember_layout = false } } })
+    assert(not layout.save(root, symbols, off, full, ev))
+    assert(layout.load(root, symbols, off) == nil)
+    vim.fn.delete(root, "rf")
+end)
+
+test("graphs reopen in the shape they were left in", function()
+    vim.cmd("silent! %bwipeout!")
+    local graph = require("graph")
+    local layout = require("graph.layout")
+    local project = require("graph.providers.project")
+    local dir = vim.fn.tempname()
+    for i = 1, 12 do
+        write_file(
+            ("%s/lua/m%d.lua"):format(dir, i),
+            ('require("m%d")\n'):format(math.floor(i / 2) + 1)
+        )
+    end
+    local file = layout.path(dir, project)
+    local opts = {
+        root = dir,
+        provider = "project",
+        config = { project = { use_git = false } },
+    }
+    --- Opens the graph and returns the full graph sent to the engine.
+    local function open(extra)
+        local session = assert(graph.sidebar(vim.tbl_extend(
+            "force",
+            opts,
+            extra or {}
+        )))
+        local path = extra and session.paths.input or session.paths.commands
+        local sent
+        assert(vim.wait(5000, function()
+            for _, line in ipairs(vim.fn.readfile(path)) do
+                local data = vim.json.decode(line)
+                if data.cmd == "replace_graph" or extra then
+                    sent = data
+                end
+            end
+            return sent ~= nil
+        end, 20), "graph sent")
+        return sent
+    end
+    local function read()
+        return vim.json.decode(table.concat(vim.fn.readfile(file), "\n"))
+    end
+
+    local first = open()
+    assert(first.temperature == nil and first.nodes[1].x == nil)
+    assert(vim.wait(20000, function()
+        return uv.fs_stat(file) ~= nil
+    end, 50), "saved once settled")
+    graph.close()
+    local saved = read()
+    assert(vim.tbl_count(saved.positions) == 12)
+
+    -- Both ways of loading the graph restore it, without moving anything:
+    -- a layout that changed would be saved again.
+    for _, extra in ipairs({ false, { sync = true } }) do
+        local again = open(extra or nil)
+        assert(again.temperature == saved.temperature)
+        for _, node in ipairs(again.nodes) do
+            local pos = saved.positions[node.id]
+            assert(node.x == pos[1] and node.y == pos[2], node.id)
+        end
+        local before = uv.fs_stat(file)
+        vim.wait(1200)
+        local after = uv.fs_stat(file)
+        assert(vim.deep_equal(before.mtime, after.mtime), "stays put")
+
+        -- Rescans describe the same nodes, so there is nothing to send.
+        local cmds = require("graph.session")
+        assert(cmds.refresh({ sync = true }))
+        vim.wait(300)
+        assert(vim.deep_equal(read(), saved), "rescans leave it alone")
+        graph.close()
+    end
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(dir, "rf")
+end)
+
+test("impact requests open a graph and target files or nodes", function()
+    vim.cmd("silent! %bwipeout!")
+    local session_mod = require("graph.session")
+    local graph = require("graph")
+    local dir = vim.fn.tempname()
+    write_file(dir .. "/lua/a.lua", "return 1\n")
+    write_file(dir .. "/lua/b.lua", "return 2\n")
+    local commands = dir .. "/commands.ndjson"
+    write_file(commands, "")
+    local function sent()
+        local out = {}
+        for _, line in ipairs(vim.fn.readfile(commands)) do
+            table.insert(out, vim.json.decode(line))
+        end
+        vim.fn.writefile({}, commands)
+        return out
+    end
+    vim.cmd("silent! edit " .. vim.fn.fnameescape(dir .. "/lua/a.lua"))
+    local function fake()
+        return {
+            id = "test",
+            root = dir,
+            paths = { commands = commands },
+            win_handle = { origin_win = vim.api.nvim_get_current_win() },
+        }
+    end
+    session_mod._set_active(fake())
+    local want = { cmd = "show_path", changes = true, fit = true }
+
+    assert(graph.impact())
+    want.to = "lua/a.lua"
+    assert(vim.deep_equal(sent(), { want }), "current file by default")
+    graph.impact(dir .. "/lua/b.lua", { fit = false })
+    want.to, want.fit = "lua/b.lua", false
+    assert(vim.deep_equal(sent(), { want }))
+    graph.impact("s::main")
+    assert(sent()[1].to == "s::main", "node IDs pass through")
+
+    if vim.fn.exists(":GraphImpact") == 0 then
+        vim.cmd("source " .. vim.fn.fnameescape(ROOT .. "/plugin/graph.lua"))
+    end
+    vim.cmd("GraphImpact " .. vim.fn.fnameescape(dir .. "/lua/b.lua"))
+    vim.cmd("GraphImpact")
+    local got = sent()
+    assert(got[1].to == "lua/b.lua" and got[2].to == "lua/a.lua")
+
+    -- Without a graph, one is opened first; the target is still the file
+    -- being edited, not the new graph window.
+    session_mod._set_active(nil)
+    local start = session_mod.start
+    local opened
+    session_mod.start = function(opts)
+        opened = opts
+        local session = fake()
+        vim.cmd("new")
+        vim.bo.buftype = "nofile"
+        session_mod._set_active(session)
+        return session
+    end
+    local ok = graph.impact()
+    session_mod.start = function() end
+    session_mod._set_active(nil)
+    local failed_open = graph.impact()
+    session_mod.start = start
+    assert(ok and opened.mode == "vsplit" and opened.keep_open)
+    assert(sent()[1].to == "lua/a.lua")
+    assert(failed_open == false, "reports when no graph could open")
+    vim.cmd("silent! %bwipeout!")
+    vim.fn.delete(dir, "rf")
+end)
+
 --- Starts an in-process fake language server for the current buffer. Each
 --- `handlers[method](params)` returns the result for that request.
 ---@param root string
@@ -2233,6 +2451,7 @@ test("diff provider filters blast radius and delegates refs", function()
     vim.fn.delete(dir, "rf")
 end)
 
+vim.fn.delete(STATE_DIR, "rf")
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     vim.cmd("cq 1")

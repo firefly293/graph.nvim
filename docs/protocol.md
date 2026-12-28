@@ -201,6 +201,7 @@ are ignored/merged (keeping the strongest weight) when building the graph.
 | `show_git_status` | `boolean` | `true` | Draw git working-tree status badges (modified, staged, untracked, conflict) beside nodes updated via `set_git_status`, and show status in the footer. |
 | `query_hints` | `boolean` | `true` | While editing a drawer query, suggest field prefixes and graph values (kinds, tags, groups, file names, parents, `has:` states) for the token being typed, plus a live match count. `Tab` (or a click) fills the highlighted suggestion, `↑`/`↓` (or `Ctrl-n`/`Ctrl-p`) pick. |
 | `render_threads` | `integer` | `0` | Threads painting large edge layers (`0` = all available cores, `1` = single-threaded). Only frames with thousands of visible edges split the work; the output is identical either way. |
+| `remember_layout` | `boolean` | `true` | Report layouts to the host with `layout` events once they settle, so it can restore them. |
 | `path_direction` | `string` | `"auto"` | How the `P` path view treats directed edges: `"auto"` (follow direction, falling back to ignoring it when no directed path exists), `"directed"`, or `"any"`. |
 | `lod` | `boolean` | `true` | Zoom level of detail, driven by the measured on-screen edge length (full at ~5+ columns, minimal at ~1): nodes shrink toward dots (hubs stay larger), edges stop short of nodes and fade, sub-dot edges are skipped, and hub labels are capped. Applies to every `node_style`; `solid`/`ring` keep their classic look at full detail and adopt the `disc` geometry once zoomed out. |
 
@@ -308,12 +309,12 @@ if disconnected) and gently reheat physics for smooth morphing.
 | --- | --- | --- |
 | `"set_active"` | `id?: string`, `center?: bool` | Marks `id` as active (or clears active if `null`), optionally centering camera. |
 | `"focus_node"` | `id: string`, `center?: bool` | Selects `id` (defaults `center: true`) and optionally centers camera. |
-| `"show_path"` | `from?: string`, `to?: string`, `fit?: bool` | Shows the `P` path view from node `from` to node `to`, fitting the camera to the path (`fit` defaults `true`). Without `to` it waits for a hover/selection; a missing or unknown `from` clears the view. |
+| `"show_path"` | `from?: string`, `changes?: bool`, `to?: string`, `fit?: bool` | Shows the `P` path view from node `from` to node `to`, fitting the camera to the path (`fit` defaults `true`). Without `to` it waits for a hover/selection; a missing or unknown `from` clears the view. With `changes: true` it shows the `I` impact view instead: how the nearest changed node (`set_git_status`, or tagged `git:changed`) reaches `to`, against edge direction. The path is fitted once it is found, even if the graph loads later. |
 | `"upsert_nodes"` | `nodes: NodeInput[]`, `reheat?: number` | Adds new nodes or updates metadata/group/label of existing nodes in place. |
 | `"remove_nodes"` | `ids: string[]`, `reheat?: number` | Removes nodes and incident edges while preserving remaining layout. |
 | `"upsert_edges"` | `edges: EdgeInput[]`, `reheat?: number` | Inserts or updates edges by node ID and reheats gently. |
 | `"remove_edges"` | `edges: {source, target}[]`, `reheat?: number` | Removes edges and reheats gently. |
-| `"replace_graph"` | `nodes`, `edges`, `initial_focus?`, `reheat?`, `fit?` | Replaces topology while preserving positions of surviving IDs. |
+| `"replace_graph"` | `nodes`, `edges`, `initial_focus?`, `reheat?`, `fit?`, `temperature?` | Replaces topology while preserving positions of surviving IDs. `temperature` sets the simulation's temperature exactly, for restored layouts (see `layout`). |
 | `"update_config"` | `config: object` | Deep-merges partial `GraphConfig` overrides live. |
 | `"fit"` | — | Fits the camera viewport to current graph bounds. |
 | `"set_diagnostics"` | `counts: { [id]: { errors, warnings } }` | Replaces per-node diagnostic counts (unlisted nodes are cleared); shown as badges and footer counts when `ui.show_diagnostics`. |
@@ -392,6 +393,24 @@ is set, the engine exits afterwards.
         { "id": "lua/b.lua", "label": "b.lua", "metadata": { "path": "/repo/lua/b.lua" } }
     ],
     "hops": [{ "kind": "import", "direction": "forward" }]
+}
+```
+
+### 5.1d `layout`
+
+Emitted once the layout settles after moving, when a node is pinned, and just
+before the engine exits, unless `ui.remember_layout` is off. Restore it by
+giving the nodes `x`, `y`, and `pinned`, and passing `temperature` at the top
+level of the input JSON or in `replace_graph`; the simulation then continues
+from there instead of computing a new layout. Nodes without a position are
+placed next to their neighbors.
+
+```json
+{
+    "event": "layout",
+    "positions": { "lua/a.lua": [12.5, -3.25], "lua/b.lua": [20.0, 4.1] },
+    "pinned": ["lua/a.lua"],
+    "temperature": 0.004
 }
 ```
 

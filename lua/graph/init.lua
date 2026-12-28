@@ -122,6 +122,15 @@ function M.path(to, opts)
     return session.show_path(to, opts)
 end
 
+--- Shows how the nearest git-changed file reaches `to` (a file path or node
+--- ID, default the current file), opening a graph sidebar if none is open.
+---@param to? string
+---@param opts? { fit?: boolean }
+---@return boolean
+function M.impact(to, opts)
+    return session.show_impact(to, opts)
+end
+
 --- Opens the graph using a named preset from `.graph.nvim.json`.
 ---@param name string
 ---@param opts? table
