@@ -1,0 +1,29 @@
+version: 2
+
+# Actions are pinned to exact commits, so updates only arrive through these
+# pull requests. New versions wait a week, so that a hijacked release is
+# likely caught before it is suggested here.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: cargo
+    directory: /engine
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      crates:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore
