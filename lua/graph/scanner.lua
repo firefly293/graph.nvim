@@ -1,5 +1,7 @@
 --- Asynchronous non-blocking workspace file discovery and mtime-cached reads.
 
+local git_mod = require("graph.git")
+
 local M = {}
 
 local uv = vim.uv or vim.loop
@@ -305,15 +307,12 @@ function M.async_list_files(provider_name, root, cfg, is_cancelled, cb)
 
     if use_git then
         vim.system(
-            {
-                "git",
-                "-C",
-                clean_root,
+            git_mod.argv(clean_root, {
                 "ls-files",
                 "--cached",
                 "--others",
                 "--exclude-standard",
-            },
+            }),
             { text = true },
             function(res)
                 vim.schedule(function()

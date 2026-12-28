@@ -485,6 +485,122 @@ test("a cloned project's config cannot run or overwrite anything", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("a cloned project's files cannot run code or escape it", function()
+    local pc = require("graph.project_config")
+    local git = require("graph.git")
+    local obsidian = require("graph.providers.obsidian")
+    local win_mod = require("graph.window")
+    local dir = vim.fn.tempname()
+    local project = dir .. "/project"
+    local proof = dir .. "/proof"
+    vim.fn.mkdir(project .. "/.obsidian", "p")
+
+    -- A file name holding a line break, then an Ex command.
+    local evil = project
+        .. "/x\nlua(rawset)(vim.g,string.char(112,119,110),1)--\n.lua"
+    write_file(evil, "return 1\n")
+    for _, action in ipairs({ "open", "vsplit", "split", "tab" }) do
+        win_mod.open_file(vim.api.nvim_get_current_win(), evil, action)
+        assert(vim.g.pwn == nil, action .. " ran the file name")
+        assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] == "return 1")
+    end
+    vim.cmd("silent! tabonly! | silent! only! | enew!")
+    vim.fn.delete(evil)
+
+    -- A planted repository whose own config names a program to run.
+    local function gcmd(...)
+        local res = vim.system({ "git", "-C", project, ... }):wait(4000)
+        assert(res.code == 0, res.stderr)
+    end
+    write_file(project .. "/a.lua", "return 1\n")
+    gcmd("init", "-q")
+    gcmd("add", "a.lua")
+    for name in vim.fs.dir(project .. "/.git") do
+        local from = project .. "/.git/" .. name
+        assert(uv.fs_rename(from, project .. "/" .. name))
+    end
+    assert(uv.fs_rmdir(project .. "/.git"))
+    write_file(
+        project .. "/config",
+        "[core]\nrepositoryformatversion = 0\nbare = false\nworktree = .\n"
+            .. ('fsmonitor = "touch \'%s\'; false"\n'):format(proof)
+    )
+    -- Git's default, whatever this machine is configured with.
+    vim.env.GIT_CONFIG_COUNT = "1"
+    vim.env.GIT_CONFIG_KEY_0 = "safe.bareRepository"
+    vim.env.GIT_CONFIG_VALUE_0 = "all"
+    gcmd("status")
+    assert(uv.fs_stat(proof), "plain git runs it, so this test means something")
+    assert(uv.fs_unlink(proof))
+    git.status(project)
+    local done = false
+    git.status_async(project, function()
+        done = true
+    end)
+    assert(vim.wait(4000, function()
+        return done
+    end))
+    git.diff_files(project, "HEAD")
+    git.churn(project)
+    local cfg = require("graph.config").get()
+    require("graph.providers.project").scan({ root = project, config = cfg })
+    local scanned = false
+    require("graph.scanner").async_list_files(
+        "project",
+        project,
+        cfg,
+        function()
+            return false
+        end,
+        function()
+            scanned = true
+        end
+    )
+    vim.wait(4000, function()
+        return scanned
+    end)
+    vim.env.GIT_CONFIG_COUNT = nil
+    vim.env.GIT_CONFIG_KEY_0 = nil
+    vim.env.GIT_CONFIG_VALUE_0 = nil
+    assert(scanned, "the scan finished")
+    assert(uv.fs_stat(proof) == nil, "planted git config ran a program")
+
+    -- Links out of the project, to existing and to missing files.
+    write_file(dir .. "/victim", "precious\n")
+    local config_path = project .. "/.graph.nvim.json"
+    for _, target in ipairs({ "victim", "missing" }) do
+        assert(uv.fs_symlink(dir .. "/" .. target, config_path))
+        local saved, err = pc.save("project", project, { ui = {} })
+        assert(saved == nil and err:find("outside"), tostring(err))
+        assert(uv.fs_unlink(config_path))
+    end
+    assert(vim.fn.readfile(dir .. "/victim")[1] == "precious", "left alone")
+    assert(uv.fs_symlink(project .. "/a.lua", config_path))
+    assert(pc.save("project", project, { ui = {} }), "links inside are fine")
+
+    vim.fn.mkdir(dir .. "/elsewhere", "p")
+    assert(uv.fs_symlink(dir .. "/missing.md", project .. "/dangling.md"))
+    assert(uv.fs_symlink(dir .. "/elsewhere", project .. "/linked"))
+    local notify = vim.notify
+    vim.notify = function() end
+    local function create(target)
+        obsidian.on_action({
+            id = "unresolved:" .. target,
+            action = "open",
+            metadata = { node_kind = "unresolved", target = target },
+        }, { session = { root = project }, send = function() end })
+    end
+    create("dangling")
+    create("linked/sub/note")
+    create("fresh/note")
+    vim.notify = notify
+    assert(uv.fs_stat(dir .. "/missing.md") == nil, "through a file link")
+    assert(uv.fs_stat(dir .. "/elsewhere/sub") == nil, "through a folder link")
+    assert(uv.fs_stat(project .. "/fresh/note.md"), "ordinary notes work")
+    vim.cmd("enew!")
+    vim.fn.delete(dir, "rf")
+end)
+
 test("window.open_file jumps to exact line and column", function()
     local win_mod = require("graph.window")
     local dir = vim.fn.tempname()

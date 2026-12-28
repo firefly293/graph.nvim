@@ -4,6 +4,8 @@
 --- fallback) and extracts inter-file dependency links across Rust, Lua,
 --- JavaScript/TypeScript, Python, C/C++, Markdown, and Go.
 
+local git_mod = require("graph.git")
+
 local M = {
     name = "project",
 }
@@ -147,15 +149,12 @@ local function list_via_git(root, ext_set, max_files)
         return nil
     end
     local res = vim.system(
-        {
-            "git",
-            "-C",
-            root,
+        git_mod.argv(root, {
             "ls-files",
             "--cached",
             "--others",
             "--exclude-standard",
-        },
+        }),
         { text = true }
     ):wait()
     if res.code ~= 0 or type(res.stdout) ~= "string" then

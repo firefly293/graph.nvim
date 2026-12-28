@@ -24,12 +24,22 @@ local function norm_root(root)
     return root:gsub("\\", "/"):gsub("/+$", "")
 end
 
---- Builds the `git -C <root> ...` argv list.
+--- Builds the `git -C <root> ...` argv list. A cloned project may contain a
+--- planted bare repository, whose config could name programs for git to run:
+--- refuse those, and never run a file monitor.
 ---@param root string
 ---@param args string[]
 ---@return string[]
-local function git_argv(root, args)
-    local cmd = { "git", "-C", root }
+function M.argv(root, args)
+    local cmd = {
+        "git",
+        "-c",
+        "safe.bareRepository=explicit",
+        "-c",
+        "core.fsmonitor=false",
+        "-C",
+        root,
+    }
     for _, a in ipairs(args) do
         table.insert(cmd, a)
     end
@@ -50,7 +60,7 @@ local function run_git(root, args, timeout)
         return nil
     end
     local ok, res = pcall(function()
-        return vim.system(git_argv(root, args), { text = false })
+        return vim.system(M.argv(root, args), { text = false })
             :wait(timeout or 2000)
     end)
     if not ok or type(res) ~= "table" or res.code ~= 0 then
@@ -176,7 +186,7 @@ function M.status_async(root, cb)
     local function run(args, on_stdout)
         local ok = pcall(
             vim.system,
-            git_argv(root, args),
+            M.argv(root, args),
             { text = false },
             vim.schedule_wrap(function(res)
                 if type(res) ~= "table" or res.code ~= 0 then
