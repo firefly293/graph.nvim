@@ -58,6 +58,7 @@ Requires **Neovim >= 0.10** and **Rust/Cargo** to build `graph-engine`:
         "GraphCalls",
         "GraphDiff",
         "GraphPath",
+        "GraphImpact",
         "GraphRefresh",
         "GraphPreset",
         "GraphDemo",
@@ -83,6 +84,7 @@ full Neovim manual via `:help graph`.
 | `:GraphCalls [depth] [dir]` | LSP call graph from the function under the cursor (`dir`: `both`/`incoming`/`outgoing`). |
 | `:GraphDiff [depth] [base]` | Blast-radius graph of git-changed files plus their N-hop import neighbors (`base`: optional git ref). |
 | `:GraphPath [from] {to}`   | Show the shortest path from the current file (or `from`) to `to` in the open graph; no args clears. Also `require("graph").path(to, { from, fit })`. |
+| `:GraphImpact [file]`      | Show how your git changes reach `file` (default: the current one), opening a sidebar if needed. Also `require("graph").impact(file, { fit })`. |
 | `:GraphRefresh`            | Re-scan the workspace and update the active live graph.                         |
 | `:GraphPreset <name>`      | Launch the graph using a named preset from `.graph.nvim.json` or global config. |
 | `:GraphDemo`               | Launch the built-in multi-cluster demo graph (4 components + orphans).          |
@@ -139,6 +141,7 @@ full Neovim manual via `:help graph`.
 | `S` / `W`                 | Save drawer settings to `.graph.nvim.json` / global config      |
 | `p`                       | Pin / unpin focused node                                        |
 | `P`                       | Shortest path from the focused node to whatever you hover/select (`P`/`Esc` clear) |
+| `I`                       | Impact: how the nearest git-changed file reaches the focused node, then whatever you hover/select (`I`/`Esc` clear) |
 | `Q`                       | Send the shown path to quickfix, one entry per hop (see below)  |
 | `L`                       | Cycle label mode (`auto` -> `all` -> `focus`)                   |
 | `g`                       | Toggle background dot grid                                      |
@@ -294,6 +297,22 @@ One reference jumps straight there. Several fill the quickfix list and open a
 `vim.ui.select` picker; set `edge_action = { multiple = "quickfix" }` (open the
 first, step with `:cnext`) or `"first"` to skip the picker.
 
+### Impact of changes
+
+`I` in the graph, or `:GraphImpact [file]`, answers "do my changes affect this
+file, and how?" It shows the shortest chain from the nearest changed file to
+the target, following imports backwards: a change affects the files that
+import it. Before you pick a target, every changed file is highlighted.
+
+```
+⤳ app.rs ← lib.rs ← main.rs · 2 hops
+```
+
+Here `app.rs` changed, `lib.rs` imports it, and `main.rs` imports that. If
+nothing you changed affects the target, it says so. Changed files are those
+`git status` reports, plus files that differ from the base in
+`:GraphDiff 1 main`. `Q` sends the chain to quickfix.
+
 ### Paths to quickfix
 
 With a path shown (`P`), `Q` turns it into a walkable trail: one quickfix
@@ -310,6 +329,22 @@ path_quickfix = {
 
 Hops without a reference fall back to the hop's node (its file, or its line
 for symbols).
+
+## Remembered Layouts
+
+Graphs reopen in the shape you left them, including pinned nodes. Layouts are
+saved per project and provider under `stdpath("state")`, never in your repo,
+once the graph settles or when you leave it. New files appear next to their
+neighbors; if less than half the graph is known, it is laid out afresh, and
+`R` starts over any time.
+
+Turn it off in the drawer (Display → Remember layout) or with:
+
+```lua
+engine = { ui = { remember_layout = false } }
+```
+
+Call graphs (`:GraphCalls`) and single-file symbol graphs are not remembered.
 
 ## Per-Project Config & Presets (`.graph.nvim.json`)
 

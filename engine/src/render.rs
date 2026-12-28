@@ -528,7 +528,15 @@ fn path_line(app: &App, bg: Color) -> Option<Line<'static>> {
     let text = Style::new().fg(app.theme.fg).bg(bg);
     let dim = Style::new().fg(app.theme.dim).bg(bg);
     let mut spans = vec![Span::styled(" ⤳ ", color)];
+    let files = |n: usize| if n == 1 { "file" } else { "files" };
     match (view.to, &view.path) {
+        _ if view.is_impact() && view.changed.is_empty() => {
+            spans.push(Span::styled("no changed files in this graph", text));
+        }
+        (Some(to), Some(path)) if path.hops.is_empty() => {
+            spans.push(Span::styled(label(to), text));
+            spans.push(Span::styled(" · changed itself", dim));
+        }
         (Some(_), Some(path)) => {
             let n = path.nodes.len();
             let elide = n > PATH_FOOTER_NODES;
@@ -559,23 +567,29 @@ fn path_line(app: &App, bg: Color) -> Option<Line<'static>> {
             spans.push(Span::styled(" · Q quickfix", dim));
         }
         (Some(to), None) => {
-            spans.push(Span::styled(
-                format!("no path {} ⇢ {}", label(view.from), label(to)),
-                text,
-            ));
+            let what = match view.from {
+                Some(from) => {
+                    format!("no path {} ⇢ {}", label(from), label(to))
+                }
+                None => format!("no change reaches {}", label(to)),
+            };
+            spans.push(Span::styled(what, text));
             if app.ui.path_direction == PathDirection::Directed {
                 spans.push(Span::styled(" (directed)", dim));
             }
         }
         (None, _) => {
-            spans.push(Span::styled(
-                format!("path from {}", label(view.from)),
-                text,
-            ));
+            let n = view.changed.len();
+            let what = match view.from {
+                Some(from) => format!("path from {}", label(from)),
+                None => format!("impact of {n} changed {}", files(n)),
+            };
+            spans.push(Span::styled(what, text));
             spans.push(Span::styled(" · hover or select a target", dim));
         }
     }
-    spans.push(Span::styled(" · P clear ", dim));
+    let key = if view.is_impact() { "I" } else { "P" };
+    spans.push(Span::styled(format!(" · {key} clear "), dim));
     Some(Line::from(spans))
 }
 
@@ -707,7 +721,7 @@ impl Tiers {
 #[derive(Default)]
 struct PathMarks {
     /// Anchor and (once chosen) target.
-    ends: Option<(usize, Option<usize>)>,
+    ends: Option<(Option<usize>, Option<usize>)>,
     /// Path nodes, including both ends.
     nodes: FnvSet<usize>,
     /// Path edges as `(min, max)` node pairs.
@@ -724,7 +738,11 @@ impl PathMarks {
             return marks;
         };
         marks.ends = Some((view.from, view.to));
-        marks.nodes.insert(view.from);
+        marks.nodes.extend(view.from);
+        if view.from.is_none() {
+            // An impact view without a path yet points out the changes.
+            marks.nodes.extend(view.changed.iter().copied());
+        }
         if let Some(to) = view.to {
             marks.nodes.insert(to);
             marks.shown = true;
@@ -741,7 +759,7 @@ impl PathMarks {
     /// Whether `i` is the path's anchor or target.
     fn is_end(&self, i: usize) -> bool {
         self.ends
-            .is_some_and(|(from, to)| i == from || to == Some(i))
+            .is_some_and(|(from, to)| from == Some(i) || to == Some(i))
     }
 }
 
@@ -2412,7 +2430,7 @@ fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
     let max_w = area.width.saturating_sub(2);
     let max_h = area.height.saturating_sub(2);
     let popup_w = max_w.min(60);
-    let popup_h = max_h.min(20);
+    let popup_h = max_h.min(21);
     if popup_w < 8 || popup_h < 5 {
         return;
     }
@@ -2458,6 +2476,7 @@ fn render_help_overlay(app: &App, area: Rect, buf: &mut Buffer) {
         entry("c", "Toggle control drawer"),
         entry("p / L / g", "Pin / label mode / toggle grid"),
         entry("P / Q", "Path to hover / selection; to quickfix"),
+        entry("I", "Impact: how changed files reach a node"),
         entry("r / R", "Reheat physics / re-scatter"),
         entry("? / q / Esc", "Toggle help / quit"),
     ];

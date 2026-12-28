@@ -181,6 +181,7 @@ fn build_app(shape: Shape, n: usize, warm: bool) -> App {
         edges,
         config: bench_config(0),
         initial_focus: None,
+        temperature: None,
     };
     let mut app = App::new(input, true);
     if warm {
@@ -249,6 +250,7 @@ fn layout_settle(c: &mut Criterion) {
                     edges: edges.clone(),
                     config: bench_config(pre_settle),
                     initial_focus: None,
+                    temperature: None,
                 },
                 |input| App::new(input, true),
                 BatchSize::LargeInput,
@@ -373,6 +375,7 @@ fn live_update(c: &mut Criterion) {
                     nodes: nodes.clone(),
                     edges: edges.clone(),
                     initial_focus: None,
+                    temperature: None,
                     reheat: None,
                     fit: false,
                 });

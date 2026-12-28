@@ -44,6 +44,7 @@ Installation with `lazy.nvim`: >lua
             "GraphCalls",
             "GraphDiff",
             "GraphPath",
+            "GraphImpact",
             "GraphRefresh",
             "GraphPreset",
             "GraphDemo",
@@ -96,6 +97,11 @@ mouse support, and registered providers.
                         the open graph, fitting the view to it. Without
                         arguments, clears the path.
 
+                                                                *:GraphImpact*
+:GraphImpact [file]     Show how the nearest git-changed file reaches {file}
+                        (default: the current one) through the files that
+                        import it. Opens a sidebar when no graph is open.
+
                                                                 *:GraphPreset*
 :GraphPreset {name}     Launch the graph using a named preset from
                         `<root>/.graph.nvim.json` or global `graph.nvim.json`.
@@ -133,6 +139,10 @@ Canvas Keyboard ~
                              shortest path (hop chain in the footer). `P` or
                              `Esc` clears. Direction: drawer Display ->
                              Path dir (`engine.ui.path_direction`)
+- `I`                        Impact view: how the nearest git-changed file
+                             reaches the focused node, then whatever is
+                             hovered or selected, following imports
+                             backwards. `I` or `Esc` clears.
 - `Q`                        Send the shown path to quickfix: one entry per
                              hop where each node references the next, then
                              the target (`path_quickfix.references`:
@@ -162,6 +172,12 @@ Control Drawer (`c`) ~
 - `J` / `K`                  Reorder selected group rule priority
 - `S`                        Save drawer settings to `<root>/.graph.nvim.json`
 - `W`                        Save drawer settings to global `graph.nvim.json`
+
+Remembered layouts ~
+Graphs reopen in the shape you left them, pins included. Layouts are saved per
+project and provider under `stdpath("state")` once the graph settles or when
+you leave it. `R` starts over. Turn it off with Display -> Remember layout or
+`engine.ui.remember_layout = false`.
 
 ==============================================================================
 5. PROVIDERS                                                 *graph-providers*
@@ -319,6 +335,11 @@ Query DSL syntax (`engine.filters.query` and `engine.groups[*].query`):
     Show the path to `to` (file path or node ID) from `opts.from` (default:
     the current buffer) in the open graph; `opts.fit = false` keeps the
     view. `to = nil` clears it. Returns `false` when no graph is open.
+
+`require("graph").impact(to, opts)`                     *graph.impact()*
+    Show how the nearest git-changed file reaches `to` (file path or node ID,
+    default: the current file), opening a sidebar if needed. `opts.fit =
+    false` keeps the view.
 
 `require("graph").send(cmd_tbl)`                        *graph.send()*
     Send an `EngineCommand` JSON table to the live engine.

@@ -5,7 +5,7 @@
 //! built-in multi-cluster [`demo_graph`] for standalone previews.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use ratatui::style::Color;
@@ -461,6 +461,8 @@ pub struct UiConfig {
     pub render_threads: usize,
     /// How `P` path finding treats directed edges.
     pub path_direction: PathDirection,
+    /// Report settled layouts to the host so it can restore them.
+    pub remember_layout: bool,
     /// Zoom level of detail: when zoomed out, shrink `disc` nodes toward dots
     /// and fade resting edges so dense graphs stay legible.
     pub lod: bool,
@@ -519,6 +521,7 @@ impl Default for UiConfig {
             query_hints: true,
             render_threads: 0,
             path_direction: PathDirection::Auto,
+            remember_layout: true,
         }
     }
 }
@@ -709,6 +712,9 @@ pub struct GraphInput {
     /// Optional ID of the node that should begin active if none sets `active`.
     #[serde(alias = "active_id", alias = "focus")]
     pub initial_focus: Option<String>,
+    /// Starting simulation temperature of a restored layout (`0.0` = at
+    /// rest). Without it, the layout is computed from scratch.
+    pub temperature: Option<f32>,
 }
 
 /// Runtime graph node with resolved display properties and initial placement.
@@ -767,6 +773,15 @@ pub struct DiagnosticCounts {
     pub errors: u32,
     /// Number of warning diagnostics.
     pub warnings: u32,
+}
+
+impl Node {
+    /// Whether the node's file changed: by git status, or tagged by the
+    /// host (e.g. compared with a base branch in `:GraphDiff`).
+    pub fn is_changed(&self) -> bool {
+        self.git_status.is_changed()
+            || self.tags.iter().any(|tag| tag == "git:changed")
+    }
 }
 
 /// Git working-tree status flags attached to a node by the host.
@@ -1302,7 +1317,7 @@ pub struct PathActionHop {
 }
 
 /// Structured JSON event emitted by the engine on stdout.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EngineEvent {
     /// Emitted when the user activates a node via keyboard or pointer.
@@ -1341,6 +1356,17 @@ pub enum EngineEvent {
         nodes: Vec<PathActionNode>,
         /// Hops `nodes[i] -> nodes[i + 1]`.
         hops: Vec<PathActionHop>,
+    },
+    /// Emitted when the layout has settled after moving (or on exit), so the
+    /// host can restore it next time.
+    Layout {
+        /// `[x, y]` position by node ID.
+        positions: BTreeMap<String, (f32, f32)>,
+        /// IDs of pinned nodes.
+        pinned: Vec<String>,
+        /// Simulation temperature; above the settled threshold when the
+        /// viewer closed before settling.
+        temperature: f32,
     },
     /// Emitted when the user requests persisting config changes.
     SaveConfig {
@@ -1400,6 +1426,9 @@ pub enum EngineCommand {
         /// Anchor node ID.
         #[serde(default)]
         from: Option<String>,
+        /// Start from the nearest git-changed node instead of `from`.
+        #[serde(default)]
+        changes: bool,
         /// Target node ID.
         #[serde(default)]
         to: Option<String>,
@@ -1463,6 +1492,10 @@ pub enum EngineCommand {
         /// Whether to refit the viewport after replacing the graph.
         #[serde(default)]
         fit: bool,
+        /// Exact simulation temperature to continue at, for restored
+        /// layouts (overrides `reheat`).
+        #[serde(default)]
+        temperature: Option<f32>,
     },
     /// Deep-merges partial `GraphConfig` JSON into live engine settings.
     UpdateConfig {
@@ -1630,6 +1663,7 @@ pub fn demo_graph() -> GraphInput {
         edges,
         config: GraphConfig::default(),
         initial_focus: Some("engine/src/lib.rs".to_string()),
+        temperature: None,
     }
 }
 
@@ -1759,6 +1793,7 @@ mod tests {
             ],
             config: GraphConfig::default(),
             initial_focus: Some("b".into()),
+            temperature: None,
         };
 
         let (graph, _) = Graph::from_input(input);
