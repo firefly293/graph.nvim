@@ -62,6 +62,9 @@ nvim --headless -u NONE -l tests/run.lua
   check `paths.is_inside` before writing into a project: it may hold links.
 - **Symlinked paths:** on macOS `/var` is `/private/var`, so compare real
   paths (`fs_realpath`) when matching buffers, roots, or git output.
+- **Installing:** `build.lua` downloads the engine of the version in
+  `engine/Cargo.toml`, or compiles it if `engine/src` differs from that tag.
+  Release asset names must match `install.lua`.
 - **Neovim 0.10:** use the wrappers in `window.start_terminal` and `lsp.lua`
   rather than newer APIs directly.
 - **Random layouts:** Rust tests that depend on positions must set them.

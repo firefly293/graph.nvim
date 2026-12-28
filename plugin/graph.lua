@@ -106,6 +106,12 @@ end, {
     desc = "Open built-in multi-cluster demo graph",
 })
 
+vim.api.nvim_create_user_command("GraphInstall", function()
+    require("graph.install").install()
+end, {
+    desc = "Download graph-engine, or compile it if there is no download",
+})
+
 vim.api.nvim_create_user_command("GraphBuild", function()
     require("graph").build()
 end, {

@@ -279,6 +279,103 @@ test("project.scan output encodes valid GraphInput for graph.nvim", function()
     assert(type(decoded.edges) == "table")
 end)
 
+test("install downloads the matching release, or compiles", function()
+    local install = require("graph.install")
+    assert(install.asset("Linux", "riscv64") == nil)
+    assert(install.asset("Windows_NT", "x86_64"):find("%.zip$"))
+
+    local dir = vim.fn.tempname()
+    local root, release = dir .. "/plugin", dir .. "/release"
+    local sys = uv.os_uname()
+    local asset = assert(install.asset(sys.sysname, sys.machine))
+    local installed = root .. "/engine/target/release/graph-engine"
+    local notify = vim.notify
+    vim.notify = function() end
+
+    local function sh(...)
+        local res = vim.system({ ... }):wait(4000)
+        assert(res.code == 0, res.stderr)
+    end
+    local function publish(version)
+        write_file(
+            release .. "/graph-engine",
+            "#!/bin/sh\necho graph-engine " .. version .. "\n"
+        )
+        assert(uv.fs_chmod(release .. "/graph-engine", 493))
+        local archive = release .. "/" .. asset
+        sh("tar", "-czf", archive, "-C", release, "graph-engine")
+        local tool = vim.fn.executable("sha256sum") == 1 and { "sha256sum" }
+            or { "shasum", "-a", "256" }
+        table.insert(tool, archive)
+        local hash = vim.system(tool):wait().stdout:match("%x+")
+        write_file(
+            release .. "/SHA256SUMS.txt",
+            ("0000  other.zip\n%s  %s\n"):format(hash, asset)
+        )
+    end
+    --- Installs and returns "download", "build", or the error.
+    local function run()
+        vim.fn.delete(root .. "/engine/target", "rf")
+        local result, built
+        install.install({
+            root = root,
+            fetch = function(url, path)
+                assert(url:find("/v1.2.3/", 1, true), url)
+                local from = release .. "/" .. vim.fs.basename(url)
+                return uv.fs_copyfile(from, path) ~= nil, "404"
+            end,
+            build = function(opts)
+                built = true
+                opts.on_done(true, "")
+            end,
+            on_done = function(ok)
+                result = ok
+            end,
+        })
+        assert(vim.wait(4000, function()
+            return result ~= nil
+        end))
+        assert(built or uv.fs_stat(installed), "something was installed")
+        assert(not (built and uv.fs_stat(installed)), "not a rejected download")
+        return built and "build" or "download"
+    end
+
+    write_file(root .. "/engine/Cargo.toml", "version = \"1.2.3\"\n")
+    write_file(root .. "/engine/Cargo.lock", "")
+    write_file(root .. "/engine/src/main.rs", "")
+    publish("1.2.3")
+    assert(run() == "download", "without git")
+
+    write_file(release .. "/SHA256SUMS.txt", "0000  " .. asset .. "\n")
+    assert(run() == "build", "wrong checksum")
+    write_file(release .. "/SHA256SUMS.txt", "")
+    assert(run() == "build", "missing checksum")
+    publish("1.2.2")
+    assert(run() == "build", "wrong version")
+    assert(uv.fs_unlink(release .. "/" .. asset))
+    assert(run() == "build", "no download")
+
+    publish("1.2.3")
+    local function git(...)
+        sh("git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", ...)
+    end
+    git("init", "-q")
+    git("add", "engine/src", "engine/Cargo.lock", "engine/Cargo.toml")
+    git("commit", "-qm", "release")
+    assert(run() == "build", "untagged")
+    git("tag", "-a", "v1.2.3", "-m", "release")
+    assert(run() == "download", "at the release")
+    git("commit", "-q", "--allow-empty", "-m", "docs")
+    assert(run() == "download", "same engine as the release")
+    write_file(root .. "/engine/src/main.rs", "changed")
+    assert(run() == "build", "edited engine")
+    git("commit", "-qam", "change")
+    assert(run() == "build", "engine changed since the release")
+
+    vim.notify = notify
+    vim.fn.delete(dir, "rf")
+end)
+
 test("binary.find detects compiled graph-engine binary", function()
     local binary = require("graph.binary")
     local cfg = require("graph.config").get()
