@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "graph-engine"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "criterion",
  "crossterm",
