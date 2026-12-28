@@ -253,7 +253,8 @@ as for coding agents. The images above are recorded from a real session with
 [`record_demo.py`](.github/scripts/record_demo.py).
 
 Bug reports and pull requests are welcome. For a bug, please include the output
-of `:checkhealth graph`.
+of `:checkhealth graph`. Report security problems privately, as described in
+[SECURITY.md](SECURITY.md).
 
 ## License
 
