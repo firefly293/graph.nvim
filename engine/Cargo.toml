@@ -1,6 +1,6 @@
 [package]
 name = "graph-engine"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
 description = "Force-directed physics simulation and Braille terminal renderer for graph.nvim"
 license = "MIT"
