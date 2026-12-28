@@ -2,21 +2,7 @@
 
 use std::collections::VecDeque;
 
-use serde::{Deserialize, Serialize};
-
-use crate::data::{Graph, PathDirection};
-
-/// How one hop of a path relates to its edge's direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Hop {
-    /// Undirected edge.
-    Undirected,
-    /// Traversed along the edge's direction.
-    Forward,
-    /// Traversed against the edge's direction.
-    Backward,
-}
+use crate::data::{Graph, Hop, PathDirection};
 
 /// A shortest path between two nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]

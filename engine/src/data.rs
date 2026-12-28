@@ -13,7 +13,6 @@ use ratatui::symbols::Marker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::path::Hop;
 use crate::theme::{ThemeConfig, parse_hex_color};
 
 /// Controls which node labels are displayed on the canvas.
@@ -1305,6 +1304,18 @@ pub struct PathActionNode {
     pub label: String,
     /// Metadata attached to the node.
     pub metadata: Value,
+}
+
+/// How one hop of a path relates to its edge's direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hop {
+    /// Undirected edge.
+    Undirected,
+    /// Traversed along the edge's direction.
+    Forward,
+    /// Traversed against the edge's direction.
+    Backward,
 }
 
 /// One hop of a [`EngineEvent::PathAction`] path.

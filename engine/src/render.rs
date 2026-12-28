@@ -23,11 +23,10 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode};
 use crate::data::{
-    ArrowPosition, BorderStyle, CanvasMarker, Edge, EdgeFlow, LabelMode,
+    ArrowPosition, BorderStyle, CanvasMarker, Edge, EdgeFlow, Hop, LabelMode,
     LabelPosition, Node, NodeStyle, PathDirection,
 };
 use crate::drawer;
-use crate::path::Hop;
 use crate::physics::worker_threads;
 use crate::query::{CompiledGroups, resolve_group_color};
 use crate::raster::{BrailleRaster, DotPainter, Stamps};

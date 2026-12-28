@@ -2191,7 +2191,7 @@ mod tests {
         app.apply_command(changed(&["util"]));
         assert_eq!(ids(&app), ["util", "lib", "app"]);
         let hops = &app.path.as_ref().unwrap().path.as_ref().unwrap().hops;
-        assert_eq!(hops, &[crate::path::Hop::Backward; 2]);
+        assert_eq!(hops, &[crate::data::Hop::Backward; 2]);
         assert!(app.camera.scale < wide, "fits once found");
 
         app.apply_command(changed(&["util", "lib"]));
