@@ -788,6 +788,14 @@ function M.on_action(ev, ctx)
         end
         local abs_path = base_dir .. "/" .. rel
         if not uv.fs_stat(abs_path) then
+            if not require("graph.paths").is_inside(base_dir, abs_path) then
+                vim.notify(
+                    "graph.nvim: not creating a note outside the vault: "
+                        .. rel,
+                    vim.log.levels.WARN
+                )
+                return true
+            end
             vim.fn.mkdir(vim.fn.fnamemodify(abs_path, ":h"), "p")
             local fd = uv.fs_open(abs_path, "w", 420)
             if fd then

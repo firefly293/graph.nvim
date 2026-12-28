@@ -180,16 +180,15 @@ function M.open_file(origin_win, file_path, action, pos)
         vim.cmd("enew")
     end
 
-    local escaped = vim.fn.fnameescape(file_path)
-    if action == "vsplit" then
-        vim.cmd("vsplit " .. escaped)
-    elseif action == "split" then
-        vim.cmd("split " .. escaped)
-    elseif action == "tab" then
-        vim.cmd("tabedit " .. escaped)
-    else
-        vim.cmd("edit " .. escaped)
-    end
+    local commands = { vsplit = "vsplit", split = "split", tab = "tabedit" }
+    -- Never built as a command string: file names may contain line breaks,
+    -- which would end the command and run the rest of the name. Made absolute
+    -- so that a leading `+` is not read as an option.
+    vim.api.nvim_cmd({
+        cmd = commands[action] or "edit",
+        args = { vim.fn.fnamemodify(file_path, ":p") },
+        magic = { file = false, bar = false },
+    }, {})
 
     if
         type(pos) == "table"

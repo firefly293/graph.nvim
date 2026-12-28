@@ -1,6 +1,8 @@
 --- Per-project (`.graph.nvim.json`) and global (`graph.nvim.json`) config
 --- persistence, normalization, pretty formatting, and named presets.
 
+local paths = require("graph.paths")
+
 local M = {}
 
 local uv = vim.uv or vim.loop
@@ -235,6 +237,11 @@ function M.save(scope, root, payload, extra)
         or (root and M.path(root) or nil)
     if not target then
         return nil, "no project root available for saving project config"
+    end
+
+    -- A cloned project's file may be a link to one of the user's own.
+    if scope ~= "global" and not paths.is_inside(root, target) then
+        return nil, target .. " is a link to outside the project"
     end
 
     local parent = vim.fn.fnamemodify(target, ":h")
