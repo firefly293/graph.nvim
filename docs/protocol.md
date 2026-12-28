@@ -316,7 +316,7 @@ if disconnected) and gently reheat physics for smooth morphing.
 | `"remove_edges"` | `edges: {source, target}[]`, `reheat?: number` | Removes edges and reheats gently. |
 | `"replace_graph"` | `nodes`, `edges`, `initial_focus?`, `reheat?`, `fit?`, `temperature?` | Replaces topology while preserving positions of surviving IDs. `temperature` sets the simulation's temperature exactly, for restored layouts (see `layout`). |
 | `"update_config"` | `config: object` | Deep-merges partial `GraphConfig` overrides live. |
-| `"fit"` | — | Fits the camera viewport to current graph bounds. |
+| `"fit"` | — | Fits the camera to the graph, and keeps it fitted until the layout settles or the user moves the view. |
 | `"set_diagnostics"` | `counts: { [id]: { errors, warnings } }` | Replaces per-node diagnostic counts (unlisted nodes are cleared); shown as badges and footer counts when `ui.show_diagnostics`. |
 | `"set_git_status"` | `statuses: { [id]: { staged?, modified?, untracked?, conflict? } }` | Replaces per-node git working-tree flags (unlisted nodes are cleared); shown as badges and footer pills when `ui.show_git_status`. |
 | `"quit"` | — | Emits `quit` and exits cleanly. |

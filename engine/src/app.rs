@@ -163,6 +163,9 @@ pub struct App {
     pub canvas_area: Rect,
     /// Whether the camera should auto-fit once a non-empty canvas is set.
     pub needs_initial_fit: bool,
+    /// Camera `(x, y, scale)` as last fitted while the layout was moving.
+    /// The fit is renewed until the layout settles or the view is moved.
+    following: Option<(f32, f32, f32)>,
     /// Flag indicating the event loop should exit.
     pub should_quit: bool,
     /// When `true`, activating a node keeps the viewer open.
@@ -267,6 +270,7 @@ impl App {
             drawer: DrawerState::default(),
             canvas_area: Rect::default(),
             needs_initial_fit,
+            following: None,
             should_quit: false,
             keep_open,
             live_connected: false,
@@ -465,12 +469,35 @@ impl App {
         }
     }
 
-    /// Fits the camera viewport to the bounding box of currently visible nodes.
+    /// Fits the camera viewport to the bounding box of currently visible nodes,
+    /// and keeps them in view while the layout is still settling.
     pub fn fit(&mut self) {
         let visible: Vec<usize> = (0..self.graph.nodes.len())
             .filter(|&i| self.is_visible(i))
             .collect();
         self.fit_nodes(&visible);
+        self.following = self.physics_active().then(|| self.view());
+    }
+
+    /// Returns the camera's `(x, y, scale)`.
+    fn view(&self) -> (f32, f32, f32) {
+        (self.camera.x, self.camera.y, self.camera.scale)
+    }
+
+    /// Renews the last [`Self::fit`] after the layout moved, unless the user
+    /// has since moved the view or grabbed a node.
+    fn follow_layout(&mut self) {
+        let Some(fitted) = self.following else {
+            return;
+        };
+        if self.dragging.is_some()
+            || self.pan_target.is_some()
+            || fitted != self.view()
+        {
+            self.following = None;
+        } else {
+            self.fit();
+        }
     }
 
     /// Fits the camera around `nodes` (the whole layout when empty).
@@ -515,6 +542,7 @@ impl App {
             self.refresh_edge_len();
             self.layout_changed = true;
         }
+        self.follow_layout();
         if self.layout_changed && !self.physics_active() {
             self.report_layout();
         }
@@ -1767,6 +1795,74 @@ mod tests {
     /// Constructs a press [`KeyEvent`] with no extra modifiers.
     fn key_press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Verifies that everything stays in view while a new layout spreads
+    /// out, and that moving the view or grabbing a node stops that.
+    #[test]
+    fn fit_follows_the_layout_until_the_view_is_moved() {
+        let open = || {
+            let nodes: Vec<_> = (0..40)
+                .map(|i| {
+                    serde_json::json!({ "id": format!("n{i}"),
+                        "x": i % 7, "y": i / 7 })
+                })
+                .collect();
+            let edges: Vec<_> = (1..40)
+                .map(|i| {
+                    serde_json::json!({ "source": format!("n{i}"),
+                        "target": format!("n{}", i / 3) })
+                })
+                .collect();
+            let input = serde_json::json!({ "nodes": nodes, "edges": edges,
+                "config": { "physics": { "pre_settle_steps": 0 } } });
+            let mut app =
+                App::new(serde_json::from_value(input).unwrap(), true);
+            app.set_canvas_area(Rect::new(0, 0, 80, 30));
+            app
+        };
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let all_in_view = |app: &App| {
+            let ([x0, x1], [y0, y1]) =
+                app.camera.viewport_bounds(app.canvas_area);
+            (0..app.graph.nodes.len()).all(|i| {
+                let (x, y) = app.sim.pos(i);
+                (x0..=x1).contains(&f64::from(x))
+                    && (y0..=y1).contains(&f64::from(y))
+            })
+        };
+
+        let mut app = open();
+        let opened = app.view();
+        while app.physics_active() {
+            app.tick();
+            assert!(all_in_view(&app));
+        }
+        assert_ne!(app.view(), opened, "the layout did spread");
+        assert!(app.following.is_none(), "done once settled");
+        let settled = app.view();
+        app.handle_event(key(KeyCode::Char('r')));
+        app.tick();
+        assert_eq!(app.view(), settled, "later movement leaves the view");
+
+        for code in [KeyCode::Char('l'), KeyCode::Char('+')] {
+            let mut app = open();
+            app.tick();
+            app.handle_event(key(code));
+            let moved = app.view();
+            app.tick();
+            app.tick();
+            assert_eq!(app.view(), moved, "{code:?} takes over");
+        }
+
+        let mut app = open();
+        app.tick();
+        app.dragging = Some((0, app.sim.is_pinned(0)));
+        app.tick();
+        app.dragging = None;
+        let dropped = app.view();
+        app.tick();
+        assert_eq!(app.view(), dropped, "grabbing a node takes over");
     }
 
     /// Verifies `P` anchors a path at the focused node, follows hover and
