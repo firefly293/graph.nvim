@@ -14,7 +14,8 @@
             "description": "Default provider ('auto', 'project', 'diff', 'obsidian', 'symbols', 'lsp', or custom)."
         },
         "binary_path": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "description": "Only honored in the global config, not in a project's .graph.nvim.json."
         },
         "window": {
             "type": "object",

@@ -41,7 +41,8 @@ function M.find(cfg)
 
     local candidates = {}
     if cfg and type(cfg.binary_path) == "string" and cfg.binary_path ~= "" then
-        table.insert(candidates, vim.fn.expand(cfg.binary_path))
+        -- Expands `~` and `$VAR`. Unlike `expand()`, never runs `backticks`.
+        table.insert(candidates, vim.fs.normalize(cfg.binary_path))
     end
     table.insert(candidates, root .. "/engine/target/release/" .. exe)
     table.insert(candidates, root .. "/engine/target/debug/" .. exe)

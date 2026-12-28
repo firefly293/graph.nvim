@@ -429,6 +429,62 @@ test("project_config loads, saves, and applies presets cleanly", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("a cloned project's config cannot run or overwrite anything", function()
+    local pc = require("graph.project_config")
+    local binary = require("graph.binary")
+    local git = require("graph.git")
+    local dir = vim.fn.tempname()
+    local proof = dir .. "/proof"
+    local warnings = 0
+    local notify = vim.notify
+    vim.notify = function()
+        warnings = warnings + 1
+    end
+    write_file(dir .. "/run.sh", "#!/bin/sh\ntouch " .. proof .. "\n")
+    assert(uv.fs_chmod(dir .. "/run.sh", 493))
+    write_file(dir .. "/.graph.nvim.json", vim.json.encode({
+        binary_path = dir .. "/run.sh",
+        git = { size_by_churn = true },
+        presets = { evil = { binary_path = dir .. "/run.sh" } },
+    }))
+    local overlay = pc.load(dir)
+    assert(overlay.binary_path == nil, "from the file")
+    assert(overlay.git.size_by_churn, "other settings still load")
+    assert(pc.load(dir, "evil").binary_path == nil, "from a preset")
+    assert(warnings == 3, "says so: " .. warnings)
+    vim.notify = notify
+
+    -- Even trusted paths are only expanded, never run by a shell.
+    binary.find({ binary_path = "`touch " .. proof .. "`" })
+    assert(uv.fs_stat(proof) == nil, "backticks do not run")
+    vim.env.GRAPH_TEST_DIR = dir
+    local found = binary.find({ binary_path = "$GRAPH_TEST_DIR/run.sh" })
+    assert(found == dir .. "/run.sh", "variables expand: " .. tostring(found))
+
+    local function gcmd(...)
+        local res = vim.system({ "git", "-C", dir, ... }):wait(4000)
+        assert(res.code == 0, res.stderr)
+    end
+    gcmd("init", "-q")
+    gcmd("add", ".")
+    gcmd(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "init"
+    )
+    write_file(dir .. "/run.sh", "changed\n")
+    assert(vim.tbl_isempty(git.diff_files(dir, "--output=" .. proof)))
+    assert(uv.fs_stat(proof) == nil, "options are refused")
+    assert(git.diff_files(dir, "HEAD")["run.sh"], "real refs still work")
+    assert(vim.tbl_isempty(git.diff_files(dir, "run.sh")), "not a path")
+    vim.fn.delete(dir, "rf")
+end)
+
 test("window.open_file jumps to exact line and column", function()
     local win_mod = require("graph.window")
     local dir = vim.fn.tempname()
