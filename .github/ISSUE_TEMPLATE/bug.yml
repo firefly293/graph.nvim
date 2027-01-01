@@ -1,0 +1,58 @@
+name: Bug report
+description: Something is broken, slow, or looks wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. If it could let a project run code or change
+        files it shouldn't, please
+        [report it privately](https://github.com/firefly293/graph.nvim/security/advisories/new)
+        instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: >
+        Include what you expected instead, and any error from `:messages`. For
+        anything visual, a screenshot helps a lot.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can I reproduce it?
+      description: >
+        Does it also happen in `:GraphDemo`? If not, what kind of project is it
+        (language, rough number of files), or is there a public one that shows
+        it?
+      placeholder: |
+        1. Open a file in ...
+        2. Run :Graph
+        3. Press ...
+    validations:
+      required: true
+  - type: textarea
+    id: health
+    attributes:
+      label: Output of `:checkhealth graph`
+      description: >
+        Paste all of it. It includes the plugin's path, so edit out your user
+        name if you'd rather not share it.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and terminal
+      description: Mention tmux or SSH too, if you use them.
+      placeholder: macOS 15 (Apple silicon), Ghostty, tmux
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Your graph.nvim config
+      description: The plugin spec, and `.graph.nvim.json` if you have one.
+      render: lua
