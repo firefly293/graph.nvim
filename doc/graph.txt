@@ -59,7 +59,8 @@ Installation with `lazy.nvim`: >lua
 With other plugin managers, run |:GraphInstall| after installing or updating.
 
 Run `:checkhealth graph` to verify Neovim version, engine binary resolution,
-mouse support, and registered providers.
+mouse support, and registered providers. It also names your system and terminal,
+so include its output in bug reports.
 
 ==============================================================================
 3. COMMANDS                                                   *graph-commands*
