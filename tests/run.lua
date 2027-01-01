@@ -376,6 +376,57 @@ test("install downloads the matching release, or compiles", function()
     vim.fn.delete(dir, "rf")
 end)
 
+test("checkhealth describes the system and terminal", function()
+    local names = {
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "WT_SESSION",
+        "TMUX",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+    }
+    local saved = {}
+    for _, name in ipairs(names) do
+        saved[name] = vim.env[name]
+    end
+    local info = vim.health.info
+    --- Returns the reported terminal under exactly the variables `env`.
+    local function terminal(env)
+        for _, name in ipairs(names) do
+            vim.env[name] = env[name]
+        end
+        local lines = {}
+        vim.health.info = function(line)
+            table.insert(lines, line)
+        end
+        local ok, err = pcall(require("graph.health").check)
+        vim.health.info = info
+        assert(ok, err)
+        local text = table.concat(lines, "\n")
+        assert(text:find("System: " .. uv.os_uname().sysname, 1, true), text)
+        return text:match("Terminal: ([^\n]*)")
+    end
+    local plain = terminal({
+        TERM = "xterm-ghostty",
+        TERM_PROGRAM = "ghostty",
+        TERM_PROGRAM_VERSION = "1.2",
+    })
+    local nested = terminal({
+        TERM = "tmux-256color",
+        TERM_PROGRAM = "tmux",
+        TMUX = "/tmp/tmux,1,0",
+        SSH_TTY = "/dev/pts/1",
+    })
+    local bare = terminal({})
+    for _, name in ipairs(names) do
+        vim.env[name] = saved[name]
+    end
+    assert(plain == "TERM=xterm-ghostty, ghostty 1.2", plain)
+    assert(nested == "TERM=tmux-256color, in tmux, over SSH", nested)
+    assert(bare == "TERM=unset", bare)
+end)
+
 test("binary.find detects compiled graph-engine binary", function()
     local binary = require("graph.binary")
     local cfg = require("graph.config").get()

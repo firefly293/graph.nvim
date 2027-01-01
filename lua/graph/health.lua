@@ -6,6 +6,33 @@ local providers = require("graph.providers")
 
 local M = {}
 
+--- Describes the system and terminal, for bug reports.
+---@return string system, string terminal
+local function environment()
+    local sys = (vim.uv or vim.loop).os_uname()
+    local system = ("%s %s (%s)"):format(sys.sysname, sys.release, sys.machine)
+
+    local env = vim.env
+    local parts = { "TERM=" .. (env.TERM or "unset") }
+    -- Inside tmux, this names tmux rather than the terminal around it.
+    if env.TERM_PROGRAM and env.TERM_PROGRAM ~= "tmux" then
+        local version = env.TERM_PROGRAM_VERSION
+        table.insert(
+            parts,
+            env.TERM_PROGRAM .. (version and " " .. version or "")
+        )
+    elseif env.WT_SESSION then
+        table.insert(parts, "Windows Terminal")
+    end
+    if env.TMUX then
+        table.insert(parts, "in tmux")
+    end
+    if env.SSH_CONNECTION or env.SSH_TTY then
+        table.insert(parts, "over SSH")
+    end
+    return system, table.concat(parts, ", ")
+end
+
 --- Runs Neovim health checks for `graph.nvim`.
 function M.check()
     vim.health.start("graph.nvim")
@@ -18,6 +45,10 @@ function M.check()
     else
         vim.health.error("Neovim >= 0.10.0 is required")
     end
+
+    local system, terminal = environment()
+    vim.health.info("System: " .. system)
+    vim.health.info("Terminal: " .. terminal)
 
     local cfg = config.get()
     local bin_path, bin_err = binary.find(cfg)
